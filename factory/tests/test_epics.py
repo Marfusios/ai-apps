@@ -10,7 +10,7 @@ from factory import config as factory_config
 from factory import compose, epics, plan
 from factory.gitops import GitError, GitOutputTooLarge, MirrorReader
 from factory.tests.gitrepo import Repo
-from factory.snapshot import Bot, Comment, EpicDocuments, EpicState, Issue, PullRequest, Snapshot, StepLink
+from factory.snapshot import Bot, Comment, EpicDocuments, EpicState, Issue, PullRequest, Snapshot, StepLink, step_link
 
 CONFIG = factory_config.load()
 MAIN = "a" * 40
@@ -612,7 +612,7 @@ def step_issue(
     text = body if body is not None else compose.step_body(step, epic=epic, repository=REPOSITORY, plan_path=path)
     shown = title if title is not None else compose.step_title(step)
     return Issue(number, shown, text, BOT.login, open, labels, None, (), pull_request, unreadable=unreadable,
-                 kind="step", author_id=BOT.user_id, step=link or StepLink(epic, step.id, step.digest))
+                 kind="step", author_id=BOT.user_id, step=link or step_link(text, BOT.user_id, BOT))
 
 
 def issues_of(parsed: plan.Plan, *ids: str, first: int = 21, **options) -> list[Issue]:
@@ -975,6 +975,67 @@ class PlannedWritesTest(unittest.TestCase):
             with self.subTest(repository=repository):
                 writes = StepsOf(PLAN3, edited, repository=repository).writes()
                 self.assertEqual([w.kind for w in writes if w.kind in ("create", "rewrite")], [])
+
+
+class StepTextDiffersTest(unittest.TestCase):
+    STEP = PLAN3.step("S1")
+    TITLE = compose.step_title(STEP)
+    BODY = compose.step_body(STEP, epic=12, repository=REPOSITORY, plan_path=PLAN_PATH)
+
+    def stored(self, **changes) -> Issue:
+        return replace(step_issue(21, self.STEP), **changes)
+
+    def differs(self, issue: Issue) -> bool:
+        return epics.step_text_differs(issue, self.TITLE, self.BODY)
+
+    def test_the_text_the_split_writes_does_not_differ(self):
+        self.assertFalse(self.differs(self.stored()))
+
+    def test_a_body_stored_with_crlf_or_lone_cr_line_ends_does_not_differ(self):
+        for ending in ("\r\n", "\r"):
+            with self.subTest(ending=repr(ending)):
+                self.assertFalse(self.differs(self.stored(body=self.BODY.replace("\n", ending))))
+
+    def test_line_ends_of_the_wanted_body_are_read_as_line_feeds_too(self):
+        self.assertFalse(epics.step_text_differs(self.stored(), self.TITLE, self.BODY.replace("\n", "\r\n")))
+
+    def test_another_body_differs(self):
+        self.assertTrue(self.differs(self.stored(body=self.BODY + "More.")))
+        self.assertTrue(self.differs(self.stored(body=self.BODY.replace("\n", "\r\n") + "More.")))
+
+    def test_another_title_alone_differs(self):
+        self.assertTrue(self.differs(self.stored(title="My own title")))
+        self.assertTrue(self.differs(self.stored(title=self.TITLE + "\r\n")))
+
+
+class StepTextRewriteTest(unittest.TestCase):
+    """`planned_writes` rewrites a not started step issue only when `step_text_differs` says its text differs."""
+
+    def with_checklist_body(self, issues: list[Issue]) -> str:
+        return compose.with_checklist(FORM, checklist_of_issues(PLAN3, issues))
+
+    def rewrites(self, issues: list[Issue]) -> list[epics.Write]:
+        writes = StepsOf(PLAN3, issues, body=self.with_checklist_body(issues)).writes()
+        return [w for w in writes if w.kind == "rewrite"]
+
+    def test_bodies_stored_with_crlf_plan_no_rewrite_on_any_poll(self):
+        issues = [replace(i, body=i.body.replace("\n", "\r\n")) for i in issues_of(PLAN3, "S1", "S2", "S3")]
+        for poll in range(3):
+            with self.subTest(poll=poll):
+                self.assertEqual(self.rewrites(issues), [])
+
+    def test_equal_texts_with_lf_bodies_plan_no_rewrite(self):
+        self.assertEqual(self.rewrites(issues_of(PLAN3, "S1", "S2", "S3")), [])
+
+    def test_a_real_difference_in_the_body_plans_a_rewrite_even_with_crlf(self):
+        issues = issues_of(PLAN3, "S1", "S2", "S3")
+        issues[1] = replace(issues[1], body=issues[1].body.replace("\n", "\r\n") + "A person's note.")
+        self.assertEqual([(w.step_id, w.issue) for w in self.rewrites(issues)], [("S2", 22)])
+
+    def test_a_title_difference_alone_plans_a_rewrite(self):
+        issues = issues_of(PLAN3, "S1", "S2", "S3")
+        issues[2] = replace(issues[2], title="Another title")
+        self.assertEqual([(w.step_id, w.issue) for w in self.rewrites(issues)], [("S3", 23)])
 
 
 class SummaryEntriesTest(unittest.TestCase):

@@ -3,6 +3,7 @@
 import dataclasses
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
 from factory import config as factory_config
 from factory import compose, markers, plan
@@ -12,7 +13,7 @@ from factory.decide import (
 )
 from factory.epics import Write
 from factory.snapshot import (
-    Bot, Check, Comment, EpicDocuments, EpicState, Issue, PullRequest, Review, Snapshot, StepLink,
+    Bot, Check, Comment, EpicDocuments, EpicState, Issue, PullRequest, Review, Snapshot, step_link,
 )
 
 CONFIG = factory_config.load()
@@ -1584,7 +1585,7 @@ def step_issue(
     body = compose.step_body(step, epic=epic, repository=REPOSITORY, plan_path=plan_path(epic))
     if trigger == "auto":
         trigger = "Marfusios" if open and STEP in labels and linked and not unreadable else None
-    link = StepLink(epic, step_id, step.digest) if linked else None
+    link = step_link(body, BOT.user_id if linked else 0, BOT)
     return Issue(number, compose.step_title(step), body, author, open, labels, trigger, comments, pr,
                  unreadable=unreadable, kind="step", author_id=BOT.user_id if linked else 0, step=link)
 
@@ -1869,6 +1870,20 @@ class StepsDoneTest(unittest.TestCase):
         done = steps_epic(*steps, comments=(summary_comment(3, *self.entries()),), labels=("factory:epic", DONE))
         self.assertEqual(run_steps(done, *steps), [])
 
+    def test_a_summary_naming_the_same_pairs_in_another_order_counts(self):
+        """A clean-up of `PLAN.md` that drops a finished step reorders the list: no second summary."""
+        steps = self.closed_steps()
+        reordered = summary_comment(3, *reversed(self.entries()))
+        self.assertEqual(run_steps(steps_epic(*steps, comments=(reordered,)), *steps), [SetStatus(12, DONE, ())])
+
+    def test_a_summary_with_one_pair_more_or_fewer_does_not_count(self):
+        steps = self.closed_steps()
+        more = (*self.entries(), compose.SummaryEntry("S4", "Title S4", 24, 124, True))
+        for name, entries in (("more", more), ("fewer", self.entries()[:2])):
+            with self.subTest(name=name):
+                epic = steps_epic(*steps, comments=(summary_comment(3, *reversed(entries)),))
+                self.assertEqual(run_steps(epic, *steps)[0], FinishEpic(12, self.entries()))
+
     def test_a_summary_for_other_steps_does_not_count(self):
         steps = self.closed_steps()
         other = tuple(dataclasses.replace(e, issue=e.issue + 30) for e in self.entries())
@@ -1946,10 +1961,12 @@ class StepStartsTest(unittest.TestCase):
         steps = (step_issue(21, "S1"), step_issue(22, "S2", labels=(STEP, BUILDING)), step_issue(23, "S3"))
         self.assertEqual(run_steps(steps_epic(*steps), *steps), [EPIC_BUILDING, *starts_step(21), SetStatus(22, None, (BUILDING,))])
 
-    def test_an_issue_that_is_not_the_factorys_step_starts_nothing(self):
-        stranger = step_issue(21, "S1", linked=False, author="stranger", trigger=None)
-        unlabelled = step_issue(21, "S1", labels=())
-        other_epic = step_issue(21, "S1", epic=99)
+    def test_a_step_record_built_with_a_trigger_that_is_not_the_factorys_step_starts_nothing(self):
+        """The snapshot gives a trigger only to counting steps, so these records are built directly with one: the
+        step guards (the counting epic, the standing) are what keep each of them from starting, not rule 3."""
+        stranger = step_issue(21, "S1", linked=False, author="stranger", trigger="Marfusios")
+        unlabelled = step_issue(21, "S1", labels=(), trigger="Marfusios")
+        other_epic = step_issue(21, "S1", epic=99, trigger="Marfusios")
         for name, odd in (("created by another account", stranger), ("without the label", unlabelled),
                           ("naming another epic", other_epic)):
             with self.subTest(name=name):
@@ -2063,6 +2080,40 @@ class StepChangedTest(unittest.TestCase):
         step = self.started(old_notice, stage_comment(6, "step"), labels=(STEP, NEEDS_HUMAN))
         actions = run_steps(self.epic_of(step), step)
         self.assertIn(PostNotice(21, "step-changed", self.NEW_DIGEST), actions)
+
+    def test_text_that_went_on_to_b_and_back_to_a_is_not_waited_for_and_the_step_goes_on(self):
+        """The notice for B no longer names the plan's digest, which is the one the body was written from."""
+        notice = digest_notice(4, "step-changed", self.NEW_DIGEST)
+        step = self.started(notice, labels=(STEP, NEEDS_HUMAN))
+        self.assertEqual(run_steps(steps_epic(step, parsed=PLAN1), step),
+                         [EPIC_BUILDING, SetStatus(21, BUILDING, (NEEDS_HUMAN,))])
+
+    def test_text_back_to_a_hands_over_passing_checks_and_reads_a_reply_as_before_the_notice_was_posted(self):
+        notice = digest_notice(4, "step-changed", self.NEW_DIGEST)
+        passed = self.started(notice, labels=(STEP, NEEDS_HUMAN), pr=checks_pull("passed"))
+        self.assertEqual(run_steps(steps_epic(passed, parsed=PLAN1), passed), [EPIC_BUILDING, HandOff(21)])
+        failed = self.started(notice, labels=(STEP, BUILDING), pr=checks_pull("failed"))
+        self.assertEqual(run_steps(steps_epic(failed, parsed=PLAN1), failed),
+                         [EPIC_BUILDING, StartJob(21, "demo", "fix", 1)])
+
+    def test_text_that_went_on_from_b_to_c_looks_through_the_notice_for_b_and_is_told_once_for_c(self):
+        third = plan_of(("S1", "none"), criterion="A third text.")
+        for_b = digest_notice(4, "step-changed", self.NEW_DIGEST)
+        step = self.started(for_b, labels=(STEP, NEEDS_HUMAN))
+        self.assertEqual(run_steps(steps_epic(step, parsed=third), step),
+                         [EPIC_BUILDING, PostNotice(21, "step-changed", third.step("S1").digest)])
+        answered = self.started(for_b, comment(5), labels=(STEP, NEEDS_HUMAN))
+        self.assertIn(PostNotice(21, "step-changed", third.step("S1").digest),
+                      run_steps(steps_epic(answered, parsed=third), answered))
+        for_c = digest_notice(5, "step-changed", third.step("S1").digest)
+        told = self.started(for_b, for_c, labels=(STEP, NEEDS_HUMAN))
+        self.assertEqual(run_steps(steps_epic(told, parsed=third), told), [EPIC_BUILDING])
+
+    def test_a_trusted_reply_after_the_notice_for_the_current_text_starts_step_again(self):
+        notice = digest_notice(4, "step-changed", self.NEW_DIGEST)
+        step = self.started(notice, comment(5), labels=(STEP, NEEDS_HUMAN))
+        self.assertEqual(run_steps(self.epic_of(step), step),
+                         [EPIC_BUILDING, SetStatus(21, BUILDING, (NEEDS_HUMAN,)), StartJob(21, "demo", "step")])
 
     def test_a_trusted_reply_after_the_notice_starts_step_again(self):
         notice = digest_notice(4, "step-changed", self.NEW_DIGEST)
@@ -2233,6 +2284,124 @@ class JobsOfStepsTest(unittest.TestCase):
 
     def test_a_job_view_names_no_epic_unless_told(self):
         self.assertEqual(JobView("j", 21, "queued").epic, 0)
+
+    def test_the_jobs_of_a_step_issue_that_does_not_count_are_closed_by_rule_one(self):
+        """Its marker names an epic that does not list it (or none the snapshot holds): it has no rows."""
+        unlisted, queued = step_issue(21, "S1"), step_issue(22, "S2")
+        elsewhere = step_issue(23, "S3", epic=99)
+        jobs = [JobView("j1", 21, "finished", 12), JobView("j2", 22, "queued", 12), JobView("j3", 23, "queued", 99)]
+        actions = run_steps(steps_epic(), unlisted, queued, elsewhere, jobs=jobs)
+        self.assertEqual([a for a in actions if not isinstance(a, SyncSteps)],
+                         [CloseJob("j1", CLOSE_REASON), CloseJob("j2", CLOSE_REASON), CloseJob("j3", CLOSE_REASON),
+                          EPIC_BUILDING])
+
+    def test_the_jobs_of_a_step_issue_its_epic_lists_stay(self):
+        steps = three_steps()
+        jobs = [JobView("j1", 21, "finished", 12), JobView("j2", 22, "queued", 12)]
+        actions = run_steps(steps_epic(*steps), *steps, jobs=jobs)
+        self.assertIn(PublishRun("j1", 21), actions)
+        self.assertFalse(any(isinstance(a, CloseJob) for a in actions))
+
+
+def only_12(actions: list) -> list:
+    return [action for action in actions if getattr(action, "issue", 0) == 12]
+
+
+class UsageLimitReadTest(unittest.TestCase):
+    """The limit that holds every start is the newest run marker of an open trusted issue's whole stream."""
+
+    def limited_step(self, *later: Comment) -> Issue:
+        limit = stage_comment(4, "step", "usage_limit", retry_at=FUTURE)
+        return in_progress(21, "S1", PLAN1, limit, *later, labels=(STEP, QUEUED))
+
+    def test_a_notice_of_a_step_after_a_limit_does_not_lift_it(self):
+        """S1's change merges and `step-changed` is posted on its issue; a small change must still wait."""
+        changed = plan_of(("S1", "none"), criterion="Changed.")
+        notice = digest_notice(5, "step-changed", changed.step("S1").digest)
+        step = self.limited_step(notice)
+        actions = run_steps(steps_epic(step, parsed=changed), step, issue(30))
+        self.assertNotIn(StartJob(30, "demo"), actions)
+        self.assertIn(SetStatus(30, QUEUED, ()), actions)
+
+    def test_the_other_issue_starts_once_the_time_has_come(self):
+        changed = plan_of(("S1", "none"), criterion="Changed.")
+        notice = digest_notice(5, "step-changed", changed.step("S1").digest)
+        limit = stage_comment(4, "step", "usage_limit", retry_at=PAST)
+        step = in_progress(21, "S1", PLAN1, limit, notice, labels=(STEP, NEEDS_HUMAN))
+        actions = run_steps(steps_epic(step, parsed=changed), step, issue(30))
+        self.assertIn(StartJob(30, "demo"), actions)
+
+    def test_the_other_notices_and_the_summary_after_a_limit_do_not_lift_it_either(self):
+        for key in ("needs-app", "plan-invalid", "step-blocked", "untrusted-author", "pr-closed"):
+            with self.subTest(key=key):
+                waiting = issue(11, comments=(marker_comment(3, "usage_limit", retry_at=FUTURE), notice_comment(4, key)))
+                self.assertEqual(only_12(run(waiting, issue(12))), [SetStatus(12, QUEUED, ())])
+        summary = bot_comment(4, compose.epic_summary((compose.SummaryEntry("S1", "T", 21, 40, True),)))
+        held = issue(11, comments=(marker_comment(3, "usage_limit", retry_at=FUTURE), summary))
+        self.assertEqual(only_12(run(held, issue(12))), [SetStatus(12, QUEUED, ())])
+
+    def test_a_needs_app_notice_after_a_limit_on_an_epic_does_not_lift_it(self):
+        limited = dataclasses.replace(stage_comment(3, "design", "usage_limit", retry_at=FUTURE), created_at=BEFORE)
+        asked = dataclasses.replace(notice_comment(4, "needs-app"), created_at=LATER)
+        epic = epic_issue(5, comments=(limited, asked))
+        actions = run(epic, issue(12))
+        self.assertNotIn(StartJob(12, "demo"), actions)
+        self.assertIn(SetStatus(12, QUEUED, ()), actions)
+
+    def test_a_marker_of_an_unknown_kind_after_a_limit_is_skipped_too(self):
+        odd = odd_marker_comment(4, {"kind": "something-else", "outcome": "done"})
+        waiting = issue(11, comments=(marker_comment(3, "usage_limit", retry_at=FUTURE), odd))
+        self.assertEqual(only_12(run(waiting, issue(12))), [SetStatus(12, QUEUED, ())])
+
+    def test_a_newer_run_marker_with_another_outcome_lifts_the_limit(self):
+        for outcome in ("done", "failed", "needs_input"):
+            with self.subTest(outcome=outcome):
+                lifted = issue(11, comments=(marker_comment(3, "usage_limit", retry_at=FUTURE),
+                                             marker_comment(4, outcome)))
+                self.assertIn(StartJob(12, "demo"), run(lifted, issue(12)))
+
+    def test_a_newer_limit_that_has_passed_lifts_an_older_one_that_was_ahead(self):
+        lifted = issue(11, comments=(marker_comment(3, "usage_limit", retry_at=FUTURE),
+                                     marker_comment(4, "usage_limit", retry_at=PAST)))
+        self.assertIn(StartJob(11, "demo"), run(lifted, issue(12)))  # nothing holds it: issue 11 resumes itself
+
+
+class StepsComputedOnceTest(unittest.TestCase):
+    def test_an_epics_steps_are_read_once_per_decision_not_once_per_step_issue(self):
+        five = plan_of(*((f"S{n}", "none") for n in range(1, 6)))
+        steps = tuple(step_issue(20 + n, f"S{n}", five) for n in range(1, 6))
+        epic = steps_epic(*steps, parsed=five)
+        with mock.patch.object(compose, "step_body", wraps=compose.step_body) as built:
+            actions = run_steps(epic, *steps)
+        self.assertEqual(actions[0], EPIC_BUILDING)
+        self.assertGreater(built.call_count, 0)
+        self.assertLessEqual(built.call_count, 2 * 5)
+
+
+class StepsEpicReadByTheRevisePathTest(unittest.TestCase):
+    """`reviews_to_answer` and `revise_instruction` give an epic in its steps phase what its view gives.
+
+    That is harmless: the snapshot gives such an epic no pull request of its own, and `decide` starts no revise run
+    for an epic without one, so neither function is asked about it in a real poll. The test pins what they say.
+    """
+
+    def epic(self) -> Issue:
+        before = dataclasses.replace(comment(3, "/factory revise from the design"), created_at=BEFORE)
+        after = comment(4, "/factory revise from the steps phase")
+        asked = review("changes_requested", at=STEPS_LATER)
+        old = review("changes_requested", at=BEFORE, id=2)
+        epic = steps_epic(comments=(after,), earlier=(before,))
+        return dataclasses.replace(epic, pull_request=checks_pull("passed", reviews=(old, asked)))
+
+    def test_the_instruction_is_the_newest_one_of_the_steps_phases_view(self):
+        self.assertEqual(revise_instruction(self.epic(), CONFIG, BOT), "from the steps phase")
+
+    def test_the_reviews_are_those_of_an_open_pull_request_without_a_done_revise_run_in_the_view(self):
+        self.assertEqual([r.id for r in reviews_to_answer(self.epic(), CONFIG, BOT)], [2, 1])
+
+    def test_an_epic_in_the_steps_phase_starts_no_revise_run(self):
+        actions = run_steps(self.epic())
+        self.assertFalse(any(isinstance(a, StartJob) and a.stage == "revise" for a in actions))
 
 
 class StepActionsTest(unittest.TestCase):

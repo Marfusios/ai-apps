@@ -234,7 +234,7 @@ def phase_view(issue: Issue) -> Issue | None:
     The design phase sees the whole stream; the plan phase, what came after the design's `merged_at`; the steps
     phase, what came after the plan's. Both times are parsed strictly (`github_time`), the same second is not
     after, and a comment whose time does not parse is not in a later phase's view. None when the epic was not read
-    (no state) or when the cut time does not parse: the epic then gets no action in that poll.
+    (no state) or when the cut time does not parse: the epic then gets only its job rows in that poll.
     """
     state = issue.epic
     if state is None:
@@ -384,6 +384,16 @@ def _line_feeds(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def step_text_differs(issue: Issue, title: str, body: str) -> bool:
+    """Whether a step issue's text is not what the split writes: its title is not `title`, or its body is not `body`
+    once CRLF and lone CR in both are read as LF (GitHub's web editor can store a body with CRLF).
+
+    The decision plans a rewrite with it and the splitter's fresh read skips one with it: one comparison, so a
+    rewrite that is planned is a rewrite that is made.
+    """
+    return issue.title != title or _line_feeds(issue.body) != _line_feeds(body)
+
+
 def _step_id_of(found: Issue) -> str:
     return found.step.step_id if found.step is not None else ""
 
@@ -406,7 +416,7 @@ def _rewrites(
         found, text = by_id.get(step.id), wanted[step.id]
         if found is None or text is None or standings.get(found.number) != "not_started":
             continue
-        if text != (found.title, found.body):
+        if step_text_differs(found, *text):
             writes.append(Write("rewrite", step.id, found.number, *text))
     return writes
 

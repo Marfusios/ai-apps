@@ -169,13 +169,33 @@ def _last_marker(issue: Issue, bot: Bot) -> Marker | None:
 # An open issue that could not be read this poll counts as live: a read that failed must not close its jobs.
 
 
-def _live_issue_numbers(snapshot: Snapshot, config: Config) -> set[int]:
-    return {i.number for i in snapshot.issues if i.open and (i.unreadable or _trusted(i.trigger_actor, config))}
-
-
 def _unreadable_open_epics(snapshot: Snapshot) -> set[int]:
     """The open epics GitHub would not show in full this poll: their step issues are not in the snapshot."""
     return {i.number for i in snapshot.issues if i.kind == "epic" and i.open and i.unreadable}
+
+
+def _is_live(issue: Issue, by_number: Mapping[int, Issue], unreadable_epics: set[int], config: Config) -> bool:
+    """An open issue that could not be read, or whose trigger is trusted; a step issue also has to count.
+
+    A step issue counts by the predicate its own rows use (`_counting_epic`): an open, trusted epic in its steps
+    phase lists it. One whose epic is open and unreadable in this poll is kept, as in `_close_dead_jobs`.
+    """
+    if not issue.open:
+        return False
+    if issue.unreadable:
+        return True
+    if not _trusted(issue.trigger_actor, config):
+        return False
+    link = issue.step
+    if issue.kind != "step" or link is None:  # a step body that names no epic has none to ask: the trigger decides
+        return True
+    return _counting_epic(issue, by_number, config) is not None or link.epic in unreadable_epics
+
+
+def _live_issue_numbers(
+    snapshot: Snapshot, by_number: Mapping[int, Issue], unreadable_epics: set[int], config: Config
+) -> set[int]:
+    return {i.number for i in snapshot.issues if _is_live(i, by_number, unreadable_epics, config)}
 
 
 def _close_dead_jobs(jobs: Sequence[JobView], live: set[int], unreadable_epics: set[int]) -> list[Action]:
@@ -248,9 +268,10 @@ def _is_handled(issue: Issue, config: Config) -> bool:
 
 
 # Units of work -----------------------------------------------------------------------------------------------------
-# Every row below serves a unit of work: a small change, an epic's design phase or its plan phase. A unit is what
-# differs between them: the stage it starts first (and restarts after a person's reply) and the status it shows
-# while it works. The rows read the unit; there is one copy of each row.
+# Every row below serves a unit of work: a small change, an epic's design phase, its plan phase or its steps phase
+# (the job rows only), or a step issue. A unit is what differs between them: the stage it starts first (and restarts
+# after a person's reply) and the status it shows while it works. The rows read the unit; there is one copy of each
+# row. `STEPS` below is a unit; `_EpicSteps` is an epic's step issues as read in one poll.
 
 
 @dataclass(frozen=True)
@@ -766,8 +787,8 @@ def _step_started(issue: Issue, jobs: Sequence[JobView], bot: Bot) -> bool:
 
 
 @dataclass(frozen=True)
-class _Steps:
-    """What an epic in its steps phase knows of its step issues in this poll.
+class _EpicSteps:
+    """An epic's steps as read in one poll: what an epic in its steps phase knows of its step issues.
 
     `standings` has an entry for every step issue that could be read: an unreadable one has none, and `unreadable`
     says one exists. `writes` is empty without usable documents.
@@ -789,7 +810,7 @@ class _Steps:
 
 def _steps_of(
     epic: Issue, by_number: Mapping[int, Issue], jobs: Sequence[JobView], snapshot: Snapshot, config: Config, bot: Bot
-) -> _Steps:
+) -> _EpicSteps:
     by_id, duplicates = epics.step_issues(epic, by_number)
     every = [*by_id.values(), *duplicates]
     standings = {i.number: epics.standing(i, _step_started(i, jobs, bot)) for i in every if not i.unreadable}
@@ -798,7 +819,7 @@ def _steps_of(
     if documents is not None:
         writes = epics.planned_writes(epic, documents, by_id, duplicates, standings, snapshot.repository)
     app = choose_epic_app(epic, snapshot.apps, config, new_app=False)
-    return _Steps(documents, app, by_id, duplicates, standings, any(i.unreadable for i in every), writes)
+    return _EpicSteps(documents, app, by_id, duplicates, standings, any(i.unreadable for i in every), writes)
 
 
 def _by_number(snapshot: Snapshot) -> dict[int, Issue]:
@@ -812,19 +833,33 @@ def _notice_once(epic: Issue, view: Issue, key: str, bot: Bot) -> list[Action]:
     return [] if newest is not None and _is_notice(newest, key) else [PostNotice(epic.number, key)]
 
 
+def _summary_pairs(marker: Marker) -> frozenset[tuple[str, int]] | None:
+    """The (identifier, issue) pairs a summary marker names; None for another marker or one of an odd shape."""
+    steps = marker.data.get("steps")
+    if marker.data.get("kind") != "summary" or not isinstance(steps, list):
+        return None
+    pairs = set()
+    for pair in steps:
+        if not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str) or not isinstance(pair[1], int):
+            return None
+        pairs.add((pair[0], pair[1]))
+    return frozenset(pairs)
+
+
 def _has_summary(view: Issue, entries: Sequence[compose.SummaryEntry], bot: Bot) -> bool:
-    """Whether the view holds a summary marker for the same steps: the same identifiers with the same issues."""
-    steps = [[entry.step_id, entry.issue] for entry in entries]
-    return any(m.data.get("kind") == "summary" and m.data.get("steps") == steps for m in view.markers(bot))
+    """Whether the view holds a summary marker for the same steps: the same pairs of identifier and issue, in any
+    order, since a clean-up of `PLAN.md` that drops a finished step reorders the list."""
+    wanted = frozenset((entry.step_id, entry.issue) for entry in entries)
+    return any(_summary_pairs(marker) == wanted for marker in view.markers(bot))
 
 
-def _all_closed(steps: _Steps, parsed: plan.Plan) -> bool:
+def _all_closed(steps: _EpicSteps, parsed: plan.Plan) -> bool:
     """Every step of the plan has a step issue, and no step issue of the epic is open."""
     every = [*steps.by_id.values(), *steps.duplicates]
     return all(step.id in steps.by_id for step in parsed.steps) and not any(i.open for i in every)
 
 
-def _blocked_next_step(steps: _Steps, parsed: plan.Plan) -> bool:
+def _blocked_next_step(steps: _EpicSteps, parsed: plan.Plan) -> bool:
     """The next step has not started and depends on a step that was closed without a merged pull request."""
     step = epics.next_step(parsed, steps.by_id)
     if step is None or steps.standings.get(steps.by_id[step.id].number) != "not_started":
@@ -832,7 +867,7 @@ def _blocked_next_step(steps: _Steps, parsed: plan.Plan) -> bool:
     return epics.blocked(step, steps.by_id, steps.standings)
 
 
-def _progress_rows(epic: Issue, view: Issue, steps: _Steps, parsed: plan.Plan, bot: Bot) -> list[Action]:
+def _progress_rows(epic: Issue, view: Issue, steps: _EpicSteps, parsed: plan.Plan, bot: Bot) -> list[Action]:
     """The last rows of an epic in its steps phase: done, a blocked next step, and building otherwise."""
     if _all_closed(steps, parsed):
         entries = epics.summary_entries(parsed, steps.by_id)
@@ -843,9 +878,20 @@ def _progress_rows(epic: Issue, view: Issue, steps: _Steps, parsed: plan.Plan, b
     return _status(epic, BUILDING)
 
 
-def _steps_phase_rows(
-    epic: Issue, jobs: Sequence[JobView], snapshot: Snapshot, config: Config, bot: Bot
-) -> list[Action]:
+def _steps_of_each_epic(
+    snapshot: Snapshot, by_number: Mapping[int, Issue], jobs: Sequence[JobView], config: Config, bot: Bot
+) -> dict[int, _EpicSteps]:
+    """The steps of every epic that is handled and in its steps phase, read once: the epic's rows and the rows of each
+    of its step issues share the result (building every step's text is the costly part)."""
+    return {
+        issue.number: _steps_of(issue, by_number, jobs, snapshot, config, bot)
+        for issue in snapshot.issues
+        if issue.kind == "epic" and issue.epic is not None and _is_handled(issue, config)
+        and epics.phase(issue.epic) == "steps"
+    }
+
+
+def _steps_phase_rows(epic: Issue, steps: _EpicSteps, bot: Bot) -> list[Action]:
     """The rows of an epic in its steps phase that read a marker, in the order of "An epic in the steps phase".
 
     The epic's view cannot be cut when the plan's merge time does not parse, and then it gets none of them. An
@@ -854,7 +900,6 @@ def _steps_phase_rows(
     view = _stream_read(epic, bot)
     if view is None:
         return []
-    steps = _steps_of(epic, _by_number(snapshot), jobs, snapshot, config, bot)
     if steps.app is None:
         return [*_notice_once(epic, view, NEEDS_APP_NOTICE, bot), *_status(epic, NEEDS_HUMAN)]
     if steps.documents is None:  # not read, or not visible yet: wait
@@ -869,7 +914,7 @@ def _steps_phase_rows(
 
 
 def _epic_rows(
-    issue: Issue, jobs: Sequence[JobView], snapshot: Snapshot, now: datetime, config: Config, bot: Bot
+    issue: Issue, jobs: Sequence[JobView], steps_of: Mapping[int, _EpicSteps], now: datetime, config: Config, bot: Bot
 ) -> Rows:
     """What a trusted open epic needs, by its phase (see `epics.phase`).
 
@@ -887,7 +932,7 @@ def _epic_rows(
     if early is not None:
         return early
     if phase == "steps":
-        return _steps_phase_rows(issue, jobs, snapshot, config, bot)
+        return _steps_phase_rows(issue, steps_of[issue.number], bot)
     view = epics.phase_view(issue)
     if view is None:  # the previous phase's merge time does not parse
         return []
@@ -897,7 +942,7 @@ def _epic_rows(
 # A step issue ------------------------------------------------------------------------------------------------------
 
 
-def _first_start_allowed(step: Issue, steps: _Steps, parsed: plan.Plan) -> bool:
+def _first_start_allowed(step: Issue, steps: _EpicSteps, parsed: plan.Plan) -> bool:
     """A step that has not started may start when it is the plan's next step, is the step issue of its identifier,
     the order allows it and the split has no write to make."""
     found = parsed.step(step.step.step_id) if step.step is not None else None
@@ -913,19 +958,41 @@ def _has_step_changed(step: Issue, digest: str, bot: Bot) -> bool:
     return any(_is_notice(m, STEP_CHANGED_NOTICE) and m.data.get("digest") == digest for m in step.markers(bot))
 
 
+def _current_digest(step: Issue, parsed: plan.Plan) -> str:
+    """The digest of the step's text in the plan on `main`, `plan.REMOVED` when the plan no longer holds the step."""
+    found = parsed.step(step.step.step_id) if step.step is not None else None
+    return found.digest if found is not None else plan.REMOVED
+
+
 def _step_changed_rows(step: Issue, parsed: plan.Plan | None, bot: Bot) -> list[Action] | None:
     """A started step whose text in the plan on `main` is not the one its body was written from, or that the plan no
     longer holds, is told once per new digest. None when nothing changed, the notice is out, or the plan is no use."""
     if parsed is None or step.step is None:
         return None
-    found = parsed.step(step.step.step_id)
-    digest = found.digest if found is not None else plan.REMOVED
+    digest = _current_digest(step, parsed)
     if digest == step.step.digest or _has_step_changed(step, digest, bot):
         return None
     return [PostNotice(step.number, STEP_CHANGED_NOTICE, digest), *_status(step, NEEDS_HUMAN)]
 
 
-def _held(rows: Rows, step: Issue, steps: _Steps, parsed: plan.Plan | None) -> Rows:
+def _without_stale_step_notices(step: Issue, parsed: plan.Plan | None, bot: Bot) -> Issue:
+    """The step's stream without the `step-changed` notices whose digest is not the plan's current one for the step.
+
+    Such a notice is looked through, like a `needs-app` one but without needing a reply: the text went on to
+    another change or back to what the body records, and the marker behind the notice decides. A notice that names
+    the current digest stays, and waits for a trusted reply. A plan that is no use stales nothing.
+    """
+    if parsed is None or step.step is None:
+        return step
+    digest = _current_digest(step, parsed)
+    stale = {
+        marker.comment_id for marker in step.markers(bot)
+        if _is_notice(marker, STEP_CHANGED_NOTICE) and marker.data.get("digest") != digest
+    }
+    return replace(step, comments=tuple(c for c in step.comments if c.id not in stale)) if stale else step
+
+
+def _held(rows: Rows, step: Issue, steps: _EpicSteps, parsed: plan.Plan | None) -> Rows:
     """A start of a step issue goes through only with an app, usable documents and no unreadable step issue in its
     epic; and a step the plan no longer holds does not start again, a person closes it."""
     if not isinstance(rows, _Wants):
@@ -938,7 +1005,8 @@ def _held(rows: Rows, step: Issue, steps: _Steps, parsed: plan.Plan | None) -> R
 
 
 def _step_rows(
-    step: Issue, jobs: Sequence[JobView], snapshot: Snapshot, now: datetime, config: Config, bot: Bot
+    step: Issue, jobs: Sequence[JobView], snapshot: Snapshot, steps_of: Mapping[int, _EpicSteps], now: datetime,
+    config: Config, bot: Bot,
 ) -> Rows:
     """What a trusted open step issue needs, in the order of "A step issue".
 
@@ -957,7 +1025,7 @@ def _step_rows(
         return []
     if step.pull_request is not None and step.pull_request.merged:
         return _status(step, DONE)
-    steps = _steps_of(epic, by_number, jobs, snapshot, config, bot)
+    steps = steps_of[epic.number]
     mine = steps.by_id.get(step.step.step_id) if step.step is not None else None
     if mine is None or mine.number != step.number:  # a duplicate of the step issue: it never starts
         return []
@@ -967,7 +1035,8 @@ def _step_rows(
         changed = _step_changed_rows(step, parsed, bot)
         if changed is not None:
             return changed
-        return _held(_marker_rows(step, step, STEPS, now, config, bot), step, steps, parsed)
+        view = _without_stale_step_notices(step, parsed, bot)
+        return _held(_marker_rows(step, view, STEPS, now, config, bot), step, steps, parsed)
     if standing != "not_started" or parsed is None:
         return []
     wants = _first_start_allowed(step, steps, parsed)
@@ -975,25 +1044,36 @@ def _step_rows(
 
 
 def _open_issue_rows(
-    issue: Issue, jobs: Sequence[JobView], snapshot: Snapshot, now: datetime, config: Config, bot: Bot
+    issue: Issue, jobs: Sequence[JobView], snapshot: Snapshot, steps_of: Mapping[int, _EpicSteps], now: datetime,
+    config: Config, bot: Bot,
 ) -> Rows:
     """What a trusted open issue needs, by its kind. A kind this code does not know gets no rows."""
     if issue.kind == "fix":
         return _small_change_rows(issue, jobs, now, config, bot)
     if issue.kind == "epic":
-        return _epic_rows(issue, jobs, snapshot, now, config, bot)
+        return _epic_rows(issue, jobs, steps_of, now, config, bot)
     if issue.kind == "step":
-        return _step_rows(issue, jobs, snapshot, now, config, bot)
+        return _step_rows(issue, jobs, snapshot, steps_of, now, config, bot)
     return []
 
 
 # Rules 5 to 7 -----------------------------------------------------------------------------------------------------
 
 
+def _newest_run_marker(issue: Issue, bot: Bot) -> Marker | None:
+    """The newest run marker of the issue's whole stream: notices, the hand-off, the summary and markers of a kind
+    this code does not know are not runs and are skipped."""
+    runs = [marker for marker in issue.markers(bot) if _is_run_marker(marker)]
+    return runs[-1] if runs else None
+
+
 def _usage_limit_ahead(snapshot: Snapshot, now: datetime, config: Config, bot: Bot) -> bool:
-    """True when an open trusted issue's last marker is a usage limit whose `retry_at` is still ahead."""
+    """True when an open trusted issue's newest run marker is a usage limit whose `retry_at` is still ahead.
+
+    A notice posted after the limit does not lift it: only a later run does.
+    """
     for issue in snapshot.issues:
-        marker = _last_marker(issue, bot)
+        marker = _newest_run_marker(issue, bot)
         if (
             issue.open and _trusted(issue.trigger_actor, config) and marker is not None
             and marker.outcome == "usage_limit" and _retry_is_ahead(marker, now)
@@ -1038,9 +1118,12 @@ def decide(snapshot: Snapshot, jobs: Sequence[JobView], now: datetime, config: C
     """The actions this poll calls for. Pure: same input, same list, no clock and no I/O. `now` must be aware."""
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be a timezone-aware datetime")
-    actions = _close_dead_jobs(jobs, _live_issue_numbers(snapshot, config), _unreadable_open_epics(snapshot))
-    ordered = sorted(snapshot.issues, key=lambda issue: issue.number)
     by_number = _by_number(snapshot)
+    unreadable_epics = _unreadable_open_epics(snapshot)
+    live = _live_issue_numbers(snapshot, by_number, unreadable_epics, config)
+    actions = _close_dead_jobs(jobs, live, unreadable_epics)
+    ordered = sorted(snapshot.issues, key=lambda issue: issue.number)
+    steps_of = _steps_of_each_epic(snapshot, by_number, jobs, config, bot)  # once per epic: its steps' rows share it
     for issue in ordered:
         if not issue.open:
             actions += _closed_rows(issue, by_number, config)
@@ -1050,7 +1133,7 @@ def decide(snapshot: Snapshot, jobs: Sequence[JobView], now: datetime, config: C
     for issue in ordered:
         if not _is_handled(issue, config):  # rule 3
             continue
-        rows = _open_issue_rows(issue, jobs, snapshot, now, config, bot)
+        rows = _open_issue_rows(issue, jobs, snapshot, steps_of, now, config, bot)
         if isinstance(rows, _Wants):
             wanted = rows.start
             rows, app = _wants_to_start(issue, _owner(issue, by_number, config), snapshot, config, rows.unit)
