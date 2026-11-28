@@ -1,5 +1,6 @@
 """Tests for the plan format's parser: the rules, the digests, totality and the rules of a change."""
 
+import ast
 import hashlib
 import random
 import re
@@ -217,6 +218,11 @@ ROWS = [
     ("15 fence after a dash and a tab", lambda t: t.replace("Two steps build the search.", "-\t```"), 7, "code fence"),
     ("15 fence after many markers", lambda t: t.replace("Two steps build the search.", "> - > 12) * ~~~"), 7, "code fence"),
     ("15 fence after thousands of markers", lambda t: t.replace("Two steps build the search.", "> " * 5000 + "```"), 7, "code fence"),
+    ("15 fence after a quote and a tab", lambda t: t.replace("Two steps build the search.", ">\t```"), 7, "code fence"),
+    ("15 fence after a quote and four spaces", lambda t: t.replace("Two steps build the search.", ">    ```"), 7, "code fence"),
+    ("15 fence after a quote, a space and a tab", lambda t: t.replace("Two steps build the search.", "> \t```"), 7, "code fence"),
+    ("20 definition with an escaped bracket", lambda t: t.replace("Two steps build the search.", "[a\\]]: # hidden"), 7, "link reference definition"),
+    ("20 definition with text after the label", lambda t: t.replace("Two steps build the search.", "[x] y]: z"), 7, "link reference definition"),
     ("6 closing hashes", lambda t: t.replace("Show searches", "Show searches ##"), 23, "step title"),
     ("6 only closing hashes", lambda t: t.replace("## S2: Show searches", "## S2: ###"), 23, "step title"),
     ("1 closing hashes", lambda t: t.replace("Search saved cases", "Search saved cases #"), 1, "# Plan:"),
@@ -272,7 +278,10 @@ class RuleTests(unittest.TestCase):
                 self.assertIsNone(result.step("S1"))
 
     def test_text_that_only_looks_like_html_or_a_definition_is_accepted(self) -> None:
-        for line in ("a < b in a sentence", "[a link](https://example.com)", "<3 and 1 < 2", "x [a]: b", "A [link] and more"):
+        for line in (
+            "a < b in a sentence", "[a link](https://example.com)", "<3 and 1 < 2", "x [a]: b", "A [link] and more",
+            "[text](url): more", "[1] first", ">     ```", "    ```",
+        ):
             with self.subTest(line):
                 self.assertEqual(plan.parse(VALID.replace("Two steps build the search.", line)).problems, ())
 
@@ -310,6 +319,24 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(str(plan.Problem(0, "a sentence")), "a sentence")
 
 
+def hostile_plans() -> tuple[str, str]:
+    """A plan broken by every parse rule, and one that names the wrong epic and has an empty Overview."""
+    broken_everywhere = "\n".join([
+        "ZEBRA title", "", "Epic ZEBRA", "", "ZEBRA not the overview", "---", "<div>ZEBRA", "[ZEBRA]: https://example.com",
+        "```ZEBRA", "<!-- ZEBRA", "ZEBRA\x00", "# ZEBRA", "", "## ZEBRA", "",
+        "## S01: ZEBRA", "",
+        "## S3: ZEBRA", "", "- **Depends on:** ZEBRA", "- **Risk:** ZEBRA", "- **Scope:** ZEBRA", "",
+        "### Acceptance criteria", "", "- ZEBRA", "", "### Verification", "", "- ZEBRA", "ZEBRA free text", "#### ZEBRA", "",
+        "## S2: ZEBRA", "", "- **Depends on:** S3, S3, S9", "- **Risk:** low", "- **Scope:** ZEBRA", "",
+        "### Acceptance criteria", "",
+        "## S5:", "",
+        "## S6: ZEBRA ##", "", "- **Depends on:** none", "- **Risk:** low", "- **Scope:** ZEBRA", "",
+        "### Acceptance criteria", "", "- " + "ZEBRA" * 5000, "", "### Verification", "", "- `ZEBRA`",
+    ])
+    wrong_epic_and_empty = "# Plan: ZEBRA\n\nEpic: #99\n\n## Overview\n"
+    return broken_everywhere, wrong_epic_and_empty
+
+
 class HostilePlanTests(unittest.TestCase):
     def test_text_that_acts_on_github_is_plain_text_to_the_parser(self) -> None:
         hostile = "@someone Closes #1 - [ ] task #5 ![x](https://example.com/a.png)"
@@ -331,30 +358,65 @@ class HostilePlanTests(unittest.TestCase):
                 self.assertFalse(plan.parse(change(VALID)).ok)
 
     def test_no_problem_text_holds_a_word_of_the_plan(self) -> None:
-        broken_everywhere = "\n".join([
-            "ZEBRA title", "", "Epic ZEBRA", "", "ZEBRA not the overview", "---", "<div>ZEBRA", "[ZEBRA]: https://example.com",
-            "```ZEBRA", "<!-- ZEBRA", "ZEBRA\x00", "# ZEBRA", "", "## ZEBRA", "",
-            "## S01: ZEBRA", "",
-            "## S3: ZEBRA", "", "- **Depends on:** ZEBRA", "- **Risk:** ZEBRA", "- **Scope:** ZEBRA", "",
-            "### Acceptance criteria", "", "- ZEBRA", "", "### Verification", "", "- ZEBRA", "ZEBRA free text", "#### ZEBRA", "",
-            "## S2: ZEBRA", "", "- **Depends on:** S3, S3, S9", "- **Risk:** low", "- **Scope:** ZEBRA", "",
-            "### Acceptance criteria", "",
-            "## S5:", "",
-            "## S6: ZEBRA ##", "", "- **Depends on:** none", "- **Risk:** low", "- **Scope:** ZEBRA", "",
-            "### Acceptance criteria", "", "- " + "ZEBRA" * 5000, "", "### Verification", "", "- `ZEBRA`",
-        ])
-        wrong_epic_and_empty = "# Plan: ZEBRA\n\nEpic: #99\n\n## Overview\n"
-        seen = set()
-        for text in (broken_everywhere, wrong_epic_and_empty):
+        for text in hostile_plans():
             problems = plan.parse(text, epic=5).problems
             self.assertGreater(len(problems), 2)
             for problem in problems:
                 self.assertNotIn("ZEBRA", str(problem))
-                seen.add(problem.text)
-        self.assertEqual(seen, set(plan.PARSE_SENTENCES))
 
     def test_every_sentence_is_one_the_module_defines(self) -> None:
         self.assertEqual(len(set(plan.PARSE_SENTENCES)), len(plan.PARSE_SENTENCES))
+
+
+class RegistryTests(unittest.TestCase):
+    """Every problem the module can produce is a fixed sentence of the registry, or a template filled with digits."""
+
+    def registered(self, text: str) -> str | None:
+        for sentence in plan.PARSE_SENTENCES:
+            head, mark, tail = sentence.partition("{number}")
+            if text == sentence or (mark and re.fullmatch(re.escape(head) + "[0-9]+" + re.escape(tail), text)):
+                return sentence
+        return None
+
+    def produced(self) -> list[plan.Problem]:
+        found: list[plan.Problem] = []
+        for text in hostile_plans():
+            found += plan.parse(text, epic=5).problems
+        found += plan.parse("\x00\n" * 5000).problems  # more problems than are kept
+        found += plan.parse_bytes(b"\xff\xfe").problems
+        found += plan.parse_bytes(b"x" * (plan.MAX_PLAN_BYTES + 1)).problems
+        found += lint(plan_of([1, 3]), epic=12, base=None)  # a gap
+        found += lint(plan_of([1, 2, 3]), epic=12, base=plan_of([1, 3]))  # a reused number
+        return found
+
+    def test_every_problem_is_a_registered_sentence_and_every_sentence_is_reached(self) -> None:
+        reached = set()
+        for problem in self.produced():
+            entry = self.registered(problem.text)
+            self.assertIsNotNone(entry, "a problem outside the registry: " + problem.text)
+            reached.add(entry)
+        self.assertEqual(reached, set(plan.PARSE_SENTENCES))
+
+    def test_every_problem_the_source_builds_names_a_registered_sentence(self) -> None:
+        names = {name for name, value in vars(plan).items() if isinstance(value, str) and value in plan.PARSE_SENTENCES}
+        tree = ast.parse(Path(plan.__file__).read_text(encoding="utf-8"))
+        checked = 0
+        for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+            function = call.func
+            name = function.attr if isinstance(function, ast.Attribute) else getattr(function, "id", "")
+            position = {"add": 1, "Problem": 1, "_unreadable": 0}.get(name)
+            if position is None or len(call.args) <= position:
+                continue
+            checked += 1
+            sentence = call.args[position]
+            if isinstance(sentence, ast.Call) and isinstance(sentence.func, ast.Attribute) and sentence.func.attr == "format":
+                sentence = sentence.func.value  # a template, filled with the digits of a matched identifier
+            # `sentence` and `text` are the parameters of the two places that pass a registered sentence on
+            self.assertTrue(
+                isinstance(sentence, ast.Name) and (sentence.id in names or sentence.id in ("sentence", "text")),
+                f"line {call.lineno} builds a problem from something that is not a registered sentence",
+            )
+        self.assertGreater(checked, 40)
 
 
 class ByteTests(unittest.TestCase):

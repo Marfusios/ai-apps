@@ -111,12 +111,16 @@ Two steps build saved searches from the inside out: S1 stores them, S2 shows the
   heading appears only as the title on the first line.
 - No line is a code fence: three or more backticks or tildes, after up to three spaces, either at
   the start of the line or after any run of quote and list markers (each marker with up to three
-  spaces before it). A quote marker is `>`; a list marker is `-`, `*` or `+`, or one to nine digits
-  and `.` or `)`, followed by a space or a tab. A fence in the middle of a line is plain text.
+  spaces before it). A quote marker is `>`, which may be followed by one more space or tab before
+  those spaces are counted; a list marker is `-`, `*` or `+`, or one to nine digits and `.` or `)`,
+  followed by a space or a tab. After a marker a tab counts as a space, so `>` and a tab, or `>` and
+  four spaces, before the fence is refused. A fence in the middle of a line is plain text.
 - No `<!--` appears anywhere, because an HTML comment hides text from the rendered page that every
   reader of the file still sees. For the same reason a line of the Overview does not start an HTML
   block (after up to three spaces, `<` and a letter, `/`, `!` or `?`) and is not a link reference
-  definition (after up to three spaces, `[`, text, `]` and `:`). Inline HTML inside a list item, and
+  definition: a line that, after up to three spaces, starts with `[` and holds `]:` anywhere after it
+  is refused, unless the first `]` is directly followed by `(` (an inline link followed by a colon
+  and more text stays accepted; so does a line like `[1] first`). Inline HTML inside a list item, and
   `a < b` or `[a link](https://example.com)` in a sentence, are allowed.
 - No line holds a lone surrogate, a line or paragraph separator (U+2028, U+2029), a bidirectional
   override or isolate (U+202A to U+202E, U+2066 to U+2069), or a control character other than tab.
@@ -134,7 +138,9 @@ Two steps build saved searches from the inside out: S1 stores them, S2 shows the
 - Headings, fields and list items start in the first column. A heading with one to three leading
   spaces still counts as a heading, so it must be a step heading. An indented list item, a tab in
   place of a space, or an item with two spaces after its dash is not a list item.
-- A step heading is `## S<n>: <title>` with one space after the colon. In a field, one space follows
+- The title line is `# Plan: <title>` with exactly one space after the colon and none before the
+  title, as the `Epic:` line is `Epic: #<n>` with one space. A step heading is
+  `## S<n>: <title>` with one space after the colon. In a field, one space follows
   the closing `**` and the value does not start with a space.
 - A title, the plan's and a step's, has no closing run of `#` after a space (`## S2: Title ##`),
   which Markdown would hide from the rendered heading. A `#` inside a word, such as `C#`, is text.

@@ -34,8 +34,9 @@ _EPIC_LINE = re.compile(r"Epic: #([1-9][0-9]{0,8})")
 _STEP_NUMBER = re.compile(r"S[0-9]+")
 _CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
 
-# The fixed sentences of the problems. None of them holds a word of the plan. `_say` registers the sentences of the
-# rules `parse` applies, so that a test can require that every one of them is reached.
+# The fixed sentences of the problems. None of them holds a word of the plan. `_say` registers every sentence the
+# module can put in a Problem (the two that hold `{number}` are templates, filled only with the digits of an
+# identifier that matched `STEP_ID`), so that a test can require that no problem is built from another text.
 _RULE_SENTENCES: list[str] = []
 
 
@@ -44,8 +45,8 @@ def _say(sentence: str) -> str:
     return sentence
 
 
-_NOT_UTF8 = "the file is not valid UTF-8"
-_TOO_BIG = f"the file is larger than {MAX_PLAN_BYTES} bytes"
+_NOT_UTF8 = _say("the file is not valid UTF-8")
+_TOO_BIG = _say(f"the file is larger than {MAX_PLAN_BYTES} bytes")
 _TITLE = _say(f"the first line that is not blank must be '# Plan: <title>' with a title of 1 to {MAX_PLAN_TITLE_CHARS} characters, no leading space and no closing run of '#'")
 _EPIC = _say("the next line that is not blank must be 'Epic: #<n>' with a positive number without leading zeros")
 _EPIC_MISMATCH = _say("the Epic line must name the epic this plan belongs to")
@@ -79,11 +80,11 @@ _OVERVIEW_HIDDEN = _say(
 _FENCE = _say("a line may not be a code fence, also after quote or list markers")
 _COMMENT = _say("an HTML comment hides text from the rendered page and may not appear")
 _CONTROL_CHARACTER = _say("a line holds a control character other than tab")
-_GAP = "the identifier S{number} leaves a gap: a new plan numbers its steps S1, S2, ... without gaps"
-_REUSED = "S{number} is below the highest identifier of the base: a step added later takes the next unused number"
+_GAP = _say("the identifier S{number} leaves a gap: a new plan numbers its steps S1, S2, ... without gaps")
+_REUSED = _say("S{number} is below the highest identifier of the base: a step added later takes the next unused number")
+_MORE = _say("more problems were left out")
 
 PARSE_SENTENCES = tuple(_RULE_SENTENCES)
-_MORE = "more problems were left out"
 
 
 @dataclass(frozen=True)
@@ -194,19 +195,24 @@ def _is_digit(char: str) -> bool:
 def _opens_fence(line: str) -> bool:
     """Whether a line is a fence: after any run of quote and list markers, each with up to three spaces before it.
 
-    A quote marker is `>`; a list marker is `-`, `*` or `+`, or one to nine digits and `.` or `)`, followed by a space
-    or a tab. Every step moves the index forward, so a line of markers costs one pass.
+    A quote marker is `>`, which may be followed by one more space or tab; a list marker is `-`, `*` or `+`, or one to
+    nine digits and `.` or `)`, followed by a space or a tab. After a marker a tab counts as a space, since a renderer
+    reads it as up to four. Every step moves the index forward, so a line of markers costs one pass.
     """
     index, size = 0, len(line)
+    indent = " "  # only spaces indent a line itself; after a marker a tab does too
     while True:
         spaces = 0
-        while spaces < 3 and index < size and line[index] == " ":
+        while spaces < 3 and index < size and line[index] in indent:
             index += 1
             spaces += 1
         if line.startswith(("```", "~~~"), index):
             return True
+        indent = " \t"
         if line.startswith(">", index):
             index += 1
+            if line[index:index + 1] in (" ", "\t"):
+                index += 1
         elif line[index:index + 1] in ("-", "*", "+") and line[index + 1:index + 2] in (" ", "\t"):
             index += 2
         else:
@@ -253,7 +259,7 @@ def _hides_text(line: str) -> bool:
         following = body[1:2]
         return following in ("/", "!", "?") or (following.isascii() and following.isalpha())
     close = body.find("]") if body.startswith("[") else -1
-    return close != -1 and body[close + 1:close + 2] == ":"
+    return close != -1 and body[close + 1:close + 2] != "(" and "]:" in body[close:]
 
 
 def _command(item: str) -> str | None:
