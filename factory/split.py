@@ -114,15 +114,10 @@ def _summary_pairs(marker: Marker) -> frozenset[tuple[str, int]] | None:
 
 
 class _Sync:
-    """One sync's writes, each after its fresh read, counted against `MAX_SYNC_WRITES`.
+    """One sync's writes, each after its fresh read, counted against `MAX_SYNC_WRITES`."""
 
-    The epic's body is the one the sync's own fresh read of the epic gave: no write of a sync changes the epic's
-    body before the checklist does, so it is not read again.
-    """
-
-    def __init__(self, splitter: "Splitter", epic: int, parsed: plan.Plan, body: object) -> None:
+    def __init__(self, splitter: "Splitter", epic: int, parsed: plan.Plan) -> None:
         self.github, self.bot, self.epic, self.parsed = splitter.github, splitter.bot, epic, parsed
-        self.epic_body = body if isinstance(body, str) else ""
         self.repo = splitter.github.repo
         self.made = 0
 
@@ -266,11 +261,20 @@ class _Sync:
             self._send("PATCH", f"{self.repo}/issues/{write.issue}", {"title": write.title, "body": write.body})
 
     def _checklist(self, write: Write) -> None:
-        """Put the section into the epic's body as GitHub gave it at the start of the sync; every byte outside the
-        section is kept. A body that the section would take past `MAX_CHECKLIST_BODY` is left as it is: GitHub would
-        refuse the write on every poll, and the other writes must not wait for it."""
-        changed = compose.with_checklist(self.epic_body, write.body)  # refuses a section that compose did not write
-        current = compose.checklist_of(self.epic_body)
+        """Put the section into the epic's body as GitHub gives it now; every byte outside the section is kept.
+
+        The epic is read again just before the write: a person may have edited its body, or closed it, since the
+        sync began, and GitHub's update takes no precondition. A body that the section would take past
+        `MAX_CHECKLIST_BODY` is left as it is: GitHub would refuse the write on every poll, and the other writes
+        must not wait for it.
+        """
+        epic = _fresh_issue(self.github, self.epic)
+        if not _is_epic(epic):
+            return
+        body = epic.get("body")
+        body = body if isinstance(body, str) else ""
+        changed = compose.with_checklist(body, write.body)  # refuses a section that compose did not write
+        current = compose.checklist_of(body)
         if current is not None and epics.line_feeds(current) == write.body:
             return
         if len(changed) > MAX_CHECKLIST_BODY:
@@ -320,7 +324,7 @@ class Splitter:
             return SyncResult(0, "no-documents")
         if fresh.digest != action.digest:
             return SyncResult(0, "plan-changed")
-        run = _Sync(self, epic.number, parsed, fresh_epic.get("body"))
+        run = _Sync(self, epic.number, parsed)
         try:
             for write in action.writes:
                 run.apply(write)

@@ -557,7 +557,7 @@ class EpicStateTest(unittest.TestCase):
                 self.assertFalse(world.splitter.finish(world.epic_issue(), FinishEpic(EPIC, FinishTest.ENTRIES)))
                 self.assertEqual(world.github.calls, [])
 
-    def test_the_epic_is_read_once_in_a_sync_and_that_body_serves_the_checklist(self):
+    def test_the_epic_is_read_at_the_start_of_a_sync_and_again_just_before_the_checklist_is_written(self):
         epic_path = f"{ISSUES}/{EPIC}"
         world = World("S1", body="Text.\n")
         steps = world.documents.plan.steps
@@ -565,8 +565,42 @@ class EpicStateTest(unittest.TestCase):
             step, epic=EPIC, repository=REPOSITORY, plan_path=PLAN_PATH)) for step in steps]
         section = compose.checklist([compose.ChecklistEntry("S1", "Title S1", FIRST_NUMBER, False)])
         self.assertEqual(world.sync(world.action(*creates, Write("checklist", body=section))), 3)
-        self.assertEqual(world.github.gets.count(epic_path), 1)
+        self.assertEqual(world.github.gets.count(epic_path), 2)
         self.assertEqual(world.github.issue(EPIC)["body"], "Text.\n\n" + section)
+
+    def test_a_persons_edit_that_lands_during_the_sync_is_kept_by_the_checklist_write(self):
+        """The body is taken as GitHub gives it at the write, not as the sync's first read gave it."""
+        world = World("S1", body="Text.\n")
+        step = world.documents.plan.steps[0]
+        create = Write("create", step.id, 0, compose.step_title(step), compose.step_body(
+            step, epic=EPIC, repository=REPOSITORY, plan_path=PLAN_PATH))
+        section = compose.checklist([compose.ChecklistEntry("S1", "Title S1", FIRST_NUMBER, False)])
+        edited = "Text, rewritten by a person during the sync.\r\n"
+        post = world.github.post
+
+        def post_then_a_person_edits(path, body):
+            answer = post(path, body)  # the sync is under way: the edit lands after its first write
+            world.epic["body"] = edited
+            return answer
+
+        world.github.post = post_then_a_person_edits
+        world.sync(world.action(create, Write("checklist", body=section)))
+        self.assertEqual(world.github.issue(EPIC)["body"], compose.with_checklist(edited, section))
+        self.assertTrue(world.github.issue(EPIC)["body"].startswith(edited))
+
+    def test_an_epic_closed_during_the_sync_gets_no_checklist(self):
+        world = World("S1", body="Text.\n")
+        section = compose.checklist([compose.ChecklistEntry("S1", "Title S1", FIRST_NUMBER, False)])
+        read = world.read_documents
+
+        def read_then_a_person_closes(epic):
+            documents = read(epic)
+            world.epic["state"] = "closed"
+            return documents
+
+        world.splitter = Splitter(world.github, CONFIG, BOT, read_then_a_person_closes)
+        world.sync(world.action(Write("checklist", body=section)))
+        self.assertEqual(world.writes("PATCH", f"{ROOT}/issues/{EPIC}"), [])
 
     def test_a_sync_without_a_checklist_reads_the_epic_once_too(self):
         world = World("S1")
