@@ -72,7 +72,8 @@ where `<commit>` is the run's base:
 
 A `step` run's context starts with the step instead of the issue. The step issue only mirrors the
 plan, so its title and body are not given; the step's own section of `PLAN.md` is, as `main` held
-it when the dispatcher read it. These blocks open the file, in this order, and are never cut:
+it when the dispatcher read it. These blocks open the file, in this order, and the limit on the
+file's length never cuts them:
 
 ```text
 # Step S<n> of epic #<epic>: <title>

@@ -1,4 +1,4 @@
-"""Keep the deployment files, the host guide, the design and the issue forms in line with what the code does."""
+"""Keep the deployment files, the host guide, the design, the README and the issue forms in line with the code."""
 
 import importlib.util
 import re
@@ -6,14 +6,16 @@ import unittest
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from factory import compose, dispatcher, hygiene, jobs, pod, runner, spool
+from factory import compose, dispatcher, hygiene, jobs, pod, runner, snapshot, spool
 from factory.config import load as load_config
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = ROOT / "factory" / "deploy"
 GUIDE = ROOT / "docs" / "factory" / "HOST_SETUP.md"
 DESIGN = ROOT / "docs" / "factory" / "DESIGN.md"
+README = ROOT / "README.md"
 CONFIG = load_config()
+EPIC_NOTICES = ("needs-app", "plan-invalid", "step-blocked", "step-changed")  # the notices an epic or a step can get
 FORMS = ROOT / ".github" / "ISSUE_TEMPLATE"
 REVIEW_WORKFLOW = ROOT / ".github" / "workflows" / "review.yml"
 EXAMPLES = ("dispatcher.env.example", "runner.env.example")
@@ -68,7 +70,16 @@ def review_settings(kind: str) -> list[str]:
 
 def notice_text(key: str) -> str:
     """The text a person reads in the fixed notice `key`, without its hidden marker."""
-    return compose.notice(key).partition("\n\n<!--")[0]
+    digest = "0" * 64 if key in compose.DIGEST_NOTICES else ""
+    return compose.notice(key, digest=digest).partition("\n\n<!--")[0]
+
+
+def lead_lines(kind: str) -> list[str]:
+    """The lines the dispatcher writes at the top of a pull request of the kind, with the guide's placeholders."""
+    lead = compose.pull_request_lead(kind, 21, epic=12, step_id="S3")
+    issue = {"fix": "#<issue>", "step": "#<step issue>"}.get(kind, "#<epic>")
+    lead = lead.replace("#21", issue).replace("#12", "#<epic>").replace("S3", "S<n>")
+    return lead.split("\n\n")
 
 
 def flowing(text: str) -> str:
@@ -250,6 +261,58 @@ class HostGuideTests(unittest.TestCase):
         self.assertTrue(secrets and variables)
         self.assert_says(self.section(5), *(f"`{name}`" for name in (*secrets, *variables)))
 
+    def test_what_is_built_says_the_epic_pipeline_is_built_and_has_not_run_live_yet(self):
+        part = self.text.partition("## What is built and what is not\n")[2].partition("\n## ")[0]
+        self.assert_says(part, "`factory:epic`", "built and tested offline", "first live run")
+        self.assertNotIn("starts nothing", part)
+
+    def test_the_operating_section_names_every_label_of_the_configuration(self):
+        self.assertTrue(CONFIG.labels)
+        self.assert_says(self.operating(), *(f"`{label.name}`" for label in CONFIG.labels))
+        self.assertNotIn("starts nothing yet", self.operating())
+
+    def test_the_operating_section_names_the_work_branch_of_each_kind(self):
+        self.assertEqual(snapshot.WORK_KINDS, ("fix", "design", "plan", "step"))
+        self.assert_says(self.operating(), "`factory/fix-<issue>`", "`factory/design-<epic>`",
+                         "`factory/plan-<epic>`", "`factory/step-<step issue>`")
+
+    def epics(self) -> str:
+        return self.operating().partition("\n### Epics\n")[2].partition("\n### ")[0]
+
+    def test_the_epics_part_quotes_the_lead_the_dispatcher_writes_on_each_pull_request_of_an_epic(self):
+        for kind in ("design", "plan", "step"):
+            for line in lead_lines(kind):
+                with self.subTest(kind=kind, line=line):
+                    self.assertIn(f"`{line}`", flowing(self.epics()))
+
+    def test_the_epics_part_names_each_notice_and_quotes_the_three_of_the_epic_pipeline(self):
+        self.assert_says(self.epics(), *(f"`{key}`" for key in EPIC_NOTICES))
+        for key in ("plan-invalid", "step-blocked", "step-changed"):
+            with self.subTest(key=key):
+                self.assertIn(flowing(notice_text(key)), flowing(self.epics()))
+
+    def test_the_epics_part_names_the_markers_of_the_checklist_and_the_summary(self):
+        summary = compose.epic_summary([compose.SummaryEntry("S1", "A step", 21, 31, True)])
+        self.assert_says(self.epics(), f"`{compose.CHECKLIST_BEGIN}`", f"`{compose.CHECKLIST_END}`",
+                         summary.partition("\n")[0], "the factory never closes an epic")
+
+    def test_the_epics_part_says_how_to_steer_change_and_end_an_epic(self):
+        part = self.epics()
+        for heading in ("#### Starting an epic", "#### What you see in each phase", "#### Steering an epic",
+                        "#### Changing a plan mid-epic", "#### Taking a step over or dropping it",
+                        "#### The notices of an epic", "#### Ending an epic", "#### Known limits"):
+            with self.subTest(heading=heading):
+                self.assertIn(f"\n{heading}\n", part)
+        self.assert_says(part, "`factory:pause`", "`factory:halt`", f"`{jobs.RETRY_COMMAND}`",
+                         f"`{jobs.REVISE_COMMAND} <instruction>`", "a blank line", "`app: <name>`")
+
+    def test_nothing_seems_to_happen_covers_the_waits_of_an_epic(self):
+        part = self.text.partition("### When nothing seems to happen\n")[2].partition("\n### ")[0]
+        self.assert_says(part, "the plan's merge", "an earlier step", "ten minutes", "at most ten writes")
+
+    def test_updating_says_the_epic_pipeline_adds_no_variable_and_checks_the_labels(self):
+        self.assert_says(self.section(8), "build step 4", "no environment variable", "python3 -m factory.labels")
+
 
 class DesignTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -291,6 +354,62 @@ class DesignTests(unittest.TestCase):
             with self.subTest(words=words):
                 self.assertIn(words, review)
 
+    def section(self, number: str) -> str:
+        return self.text.partition(f"\n## {number} ")[2].partition("\n## ")[0]
+
+    def test_the_documents_review_follows_the_branch_of_a_design_or_plan(self):
+        self.assertIn("`factory/design-<epic>` or `factory/plan-<epic>`", flowing(self.section("11.")))
+
+    def test_the_labels_table_names_every_label_of_the_configuration(self):
+        labels = self.section("6.").partition("### 6.1 Labels")[2].partition("### 6.2")[0]
+        for label in CONFIG.labels:
+            with self.subTest(label=label.name):
+                self.assertIn(f"`{label.name}`", labels)
+
+    def test_the_build_order_marks_step_4_built_and_waiting_for_its_first_live_run(self):
+        order = flowing(self.section("14."))
+        self.assertIn("Steps 0 to 4 are built", order)
+        self.assertIn("first live run", order)
+        self.assertNotIn("Steps 4 and 5 are next", order)
+
+    def test_trust_says_which_step_issue_counts_and_that_a_design_or_plan_branch_carries_documents_only(self):
+        trust = flowing(self.section("7."))
+        for words in ("the bot created it", "`factory:step`", "sub-issue", "documents only", "closing keyword",
+                      "neutralised"):
+            with self.subTest(words=words):
+                self.assertIn(words, trust)
+
+    def test_the_epic_pipeline_says_the_factory_never_closes_an_epic(self):
+        pipeline = flowing(self.section("6.").partition("### 6.2 Epic pipeline")[2].partition("### 6.3")[0])
+        for words in ("a person closes", f"`{compose.CHECKLIST_BEGIN}`", "`factory/step-<step issue>`",
+                      "a blank line"):
+            with self.subTest(words=words):
+                self.assertIn(words, pipeline)
+
+
+class ReadmeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.text = read(README)
+
+    def test_the_status_table_shows_the_epic_track_built_and_waiting_for_its_first_live_run(self):
+        (row,) = [line for line in self.text.splitlines() if line.startswith("| Epic track |")]
+        self.assertIn("first live run", row)
+        self.assertNotIn("Not built", row)
+
+    def test_the_epic_section_describes_the_flow_as_built(self):
+        epic = self.text.partition("\n### Epic (`factory:epic`)")[2].partition("\n## ")[0]
+        self.assertNotIn("not built", epic.partition("\n")[0])
+        self.assertNotIn("by hand", epic)
+        for words in ("`factory:step`", "sub-issue", "checklist", "summary", "a person closes"):
+            with self.subTest(words=words):
+                self.assertIn(words, flowing(epic))
+
+    def test_the_steering_table_names_the_signals_of_an_epic(self):
+        steering = self.text.partition("All steering happens on GitHub:")[2].partition("\n### ")[0]
+        for words in ("`factory:epic`", "`PLAN.md`", "`factory:step`"):
+            with self.subTest(words=words):
+                self.assertIn(words, steering)
+
 
 class IssueFormTests(unittest.TestCase):
     """The issue forms are simple YAML; they are checked by text, since the tools use no YAML library."""
@@ -327,12 +446,23 @@ class IssueFormTests(unittest.TestCase):
             self.assertIn("restates the request in a comment", text, name)
             self.assertNotIn("still being built", text, name)
 
-    def test_the_epic_form_says_the_epic_pipeline_is_not_built_and_a_maintainer_handles_epics_by_hand(self):
+    def test_the_epic_form_says_the_factory_opens_a_design_pull_request_once_the_label_is_applied(self):
         text = read(FORMS / "epic.yml")
-        self.assertIn("The epic pipeline is not built yet.", text)
-        self.assertIn("a maintainer handles labelled epics by hand", text)
-        self.assertNotIn("dispatcher", text)
-        self.assertNotIn("still being built", text)
+        self.assertIn("adds the `factory:epic` label, and the factory opens a design pull request", text)
+        self.assertIn("restates the request in a comment", text)
+        for stale in ("not built", "by hand", "dispatcher", "still being built"):
+            with self.subTest(stale=stale):
+                self.assertNotIn(stale, text)
+
+    def test_the_epic_form_asks_for_an_existing_app_or_the_name_of_a_new_one(self):
+        text = read(FORMS / "epic.yml")
+        label = jobs.APP_HEADING.removeprefix("### ")
+        self.assertRegex(text, rf"(?m)^    id: app\n    attributes:\n      label: {label}$")
+        description = text.partition("    id: app\n")[2].partition("\n  - type:")[0]
+        for words in ("an existing app under `apps/`", "kebab-case", f"at most {jobs.MAX_APP_CHARS} characters",
+                      "the design creates"):
+            with self.subTest(words=words):
+                self.assertIn(words, description)
 
 
 if __name__ == "__main__":

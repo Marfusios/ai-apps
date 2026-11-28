@@ -285,10 +285,10 @@ too vague, or in need of a decision, it returns questions instead and the issue 
 The comments of an issue and of its pull request form one stream, so a reply or a command
 counts in either place; an epic's stream in each phase holds only what came after the
 previous phase's merge, and a step issue has a stream of its own. Loose pull request
-comments do not start runs on their own; they are included as context in the next run. Reviews are GitHub's own way of saying "I am done
-commenting", which avoids one run per half-finished thought. A single comment on the diff
-is a review too: GitHub records it as a review that comments, so it starts a run. An
-approval starts nothing.
+comments do not start runs on their own; they are included as context in the next run.
+Reviews are GitHub's own way of saying "I am done commenting", which avoids one run per
+half-finished thought. A single comment on the diff is a review too: GitHub records it as a
+review that comments, so it starts a run. An approval starts nothing.
 
 A review or a command written while a run is going on is answered by the next run, not
 lost. What a revise run must answer is measured against the newest revise job, not
@@ -727,12 +727,12 @@ already. The workflow has two jobs that share nothing but the answer:
   schema come from the pull request's base commit, never from its head, so a pull request
   cannot change how it is reviewed. The prompt for documents is used when the head branch
   is `factory/design-<epic>` or `factory/plan-<epic>`, or when every changed file lies under
-  `apps/<app>/docs/epics/`, and the prompt for code otherwise. The branch decides, not a
-  label: the bot labels a pull request only after opening it, so a label could not choose
-  the first review's prompt. A design also updates the app's `AGENTS.md`, and for a new app
-  adds its scaffold, so the paths alone would give nearly every design the code prompt;
-  such a branch carries documents only (section 7), and only people with write access can
-  create one. Both prompts ask for verified findings only, in the order and with the
+  `apps/<app>/docs/epics/`, and the prompt for code otherwise. The branch and the paths
+  decide, not a label: the bot labels a pull request only after opening it, so a label could
+  not choose the first review's prompt. A design also updates the app's `AGENTS.md`, and
+  for a new app adds its scaffold, so the paths alone would give nearly every design the
+  code prompt; such a branch carries documents only (section 7), and only people with write
+  access can create one. Both prompts ask for verified findings only, in the order and with the
   severities of the review guidelines in `AGENTS.md`, and treat everything in the
   repository as material under review, never as instructions.
 - The second holds no secret, checks out only the base commit and runs only its code. It

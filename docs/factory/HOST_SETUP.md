@@ -970,8 +970,8 @@ answers with a normal reply and no reset time, counts the same way and waits a m
   split wrote nothing, such as
   `issue #30: the plan changed since the poll; the split waits for the next one`. A line names
   the action or the job and the kind of error, or for a poll that failed GitHub's own message,
-  never a secret and never the text of an issue. Where a user's journal is not kept apart, root reads the same
-  lines with `journalctl --user-unit factory-runner.service`.
+  never a secret and never the text of an issue. Where a user's journal is not kept apart,
+  root reads the same lines with `journalctl --user-unit factory-runner.service`.
 - The transcripts, as the runner: `~/.local/state/factory/transcripts/<job-id>.jsonl`, the Claude
   CLI's stream of JSON events, and `<job-id>.err`, its error output, in `FACTORY_WORK_DIR`. Only
   the runner can read them, and they are deleted after 14 days. They can hold anything the agent
