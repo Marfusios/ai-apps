@@ -115,6 +115,18 @@ function recordPosts(path: string): Record<string, unknown>[] {
   return bodies;
 }
 
+/**
+ * The status of every answer the mock gave to a POST to `path`. A test that ends before its POST is
+ * answered leaves the request in flight, to land in the next test's mock and use up its state.
+ */
+function recordPostAnswers(path: string): number[] {
+  const statuses: number[] = [];
+  server.events.on('response:mocked', ({ request, response }) => {
+    if (request.method === 'POST' && new URL(request.url).pathname === path) statuses.push(response.status);
+  });
+  return statuses;
+}
+
 /** Every GET path the app read. */
 function recordReads(): string[] {
   const reads: string[] = [];
@@ -776,9 +788,12 @@ describe('Search again is free only for the one undo of what AirCase added (serv
       http.post('*/api/evidence', () => HttpResponse.json({ error: 'not_found', message: 'No AI search with that link is available.' }, { status: 404 })),
       http.get(`*/api/evidence/${search.id}`, () => HttpResponse.json({ error: 'not_found', message: 'No AI search with that link is available.' }, { status: 404 })),
     );
+    const answers = recordPostAnswers('/api/evidence');
     removeTexas();
     fireEvent.click(searchAgain('free'));
     expect(await screen.findByRole('heading', { level: 1, name: 'This AI search is no longer available.' }, SLOW)).toBeTruthy();
+    // The page's read again shows the expired state before the free undo's POST is sent: wait until the POST is answered.
+    await waitFor(() => expect(answers).toEqual([404]), SLOW);
   });
 
   it('the retry key of an undo is its own: restoring the question’s keywords is another request than keeping them', async () => {
