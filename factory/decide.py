@@ -2,17 +2,16 @@
 
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
 
 from factory import epics
 from factory.config import Config, is_trusted
-from factory.epics import github_time
 from factory.jobs import choose_app, choose_epic_app, is_retry, is_revise
 from factory.result import PULL_REQUEST_STAGES
 from factory.spool import JOB_ID, MAX_ROUND
-from factory.snapshot import Bot, Comment, Issue, Marker, PullRequest, Review, Snapshot, checks_state
+from factory.snapshot import Bot, Comment, Issue, Marker, PullRequest, Review, Snapshot, checks_state, github_time
 
 STATUS_PREFIX = "status:"
 BUILDING = "status:building"
@@ -193,23 +192,27 @@ class _Start:
     """
 
     stage: str
+    working: str
     round: int = 0
-    working: str = BUILDING
 
 
 @dataclass(frozen=True)
 class _Unit:
     first_stage: str
     working: str
+    # The first stages of the units of the earlier phases: a run marker of one of them is looked through.
+    earlier_stages: tuple[str, ...] = ()
 
     def start(self, stage: str | None = None, round: int = 0) -> _Start:
         """A run of `stage` (the unit's first stage by default) with this unit's working status."""
-        return _Start(stage or self.first_stage, round, self.working)
+        return _Start(stage or self.first_stage, self.working, round)
 
 
 SMALL_CHANGE = _Unit("fix_issue", BUILDING)
 DESIGN = _Unit("design", DESIGN_STATUS)
-PLAN = _Unit("plan", PLAN_STATUS)
+PLAN = _Unit("plan", PLAN_STATUS, (DESIGN.first_stage,))
+STEPS = _Unit("step", BUILDING, (DESIGN.first_stage, PLAN.first_stage))
+UNIT_OF_PHASE = {"design": DESIGN, "plan": PLAN, "steps": STEPS}
 # How each unit chooses the app of a start. An epic's design may name an app that does not exist yet.
 APP_OF_UNIT: dict[str, Callable[[Issue, Sequence[str], Config], str | None]] = {
     SMALL_CHANGE.first_stage: choose_app,
@@ -297,21 +300,17 @@ class _Situation:
 PullRequestRow = Callable[[_Situation], "list[Action] | _Start | None"]
 
 
-def _parse_time(text: object, pattern: re.Pattern[str], form: str) -> datetime | None:
-    """The UTC moment of a text that is exactly `pattern` and a real time; None for anything else."""
-    if not isinstance(text, str) or not pattern.fullmatch(text):
-        return None
-    try:
-        return datetime.strptime(text, form).replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
-
-
 def _job_time(job: object) -> datetime | None:
     """The creation time a job id starts with, None when the id is not a job id."""
     if not isinstance(job, str) or not JOB_ID.fullmatch(job):
         return None
-    return _parse_time(job[:JOB_TIME_CHARS], JOB_TIMESTAMP, "%Y%m%dT%H%M%SZ")
+    stamp = job[:JOB_TIME_CHARS]
+    if not JOB_TIMESTAMP.fullmatch(stamp):
+        return None
+    try:
+        return datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 def _stage(marker: Marker) -> str | None:
@@ -407,11 +406,43 @@ def _revise_requests(issue: Issue, config: Config, bot: Bot, since: datetime | N
     return found
 
 
+def _without_looked_through(view: Issue, unit: _Unit, bot: Bot) -> Issue:
+    """The view without the comments of the run markers that belong to an earlier phase of `unit`.
+
+    A run of an earlier phase can finish after its phase ended (its pull request was merged while it ran), and its
+    marker then lands in a later view, where it would steer the wrong phase. The runs of the unit's own phase
+    (`fix`, `revise`), notices and the hand-off are not looked through.
+    """
+    skipped = {
+        marker.comment_id for marker in view.markers(bot)
+        if _is_run_marker(marker) and _stage(marker) in unit.earlier_stages
+    }
+    if not skipped:
+        return view
+    return replace(view, comments=tuple(c for c in view.comments if c.id not in skipped))
+
+
+def _stream_read(issue: Issue, bot: Bot) -> Issue | None:
+    """The issue as a unit of work reads it: an epic in its phase's view with the earlier phases' runs looked
+    through, any other issue whole. None when an epic's view cannot be cut."""
+    if issue.kind != "epic":
+        return issue
+    view = epics.phase_view(issue)
+    if view is None or issue.epic is None:
+        return None
+    return _without_looked_through(view, UNIT_OF_PHASE[epics.phase(issue.epic)], bot)
+
+
 def reviews_to_answer(issue: Issue, config: Config, bot: Bot) -> tuple[Review, ...]:
     """The reviews a revise run has to answer, oldest first: those no `done` revise run has seen yet.
 
-    A revise run that failed leaves its reviews in this list, so its retry is given them again.
+    A revise run that failed leaves its reviews in this list, so its retry is given them again. An epic is read
+    through its phase's view, and one whose view cannot be cut has none.
     """
+    stream = _stream_read(issue, bot)
+    if stream is None:
+        return ()
+    issue = stream
     pull = issue.pull_request
     if pull is None or not pull.open:
         return ()
@@ -419,7 +450,14 @@ def reviews_to_answer(issue: Issue, config: Config, bot: Bot) -> tuple[Review, .
 
 
 def revise_instruction(issue: Issue, config: Config, bot: Bot) -> str:
-    """The instruction of the newest `/factory revise` comment no `done` revise run has seen yet, else ""."""
+    """The instruction of the newest `/factory revise` comment no `done` revise run has seen yet, else "".
+
+    An epic is read through its phase's view, and one whose view cannot be cut has none.
+    """
+    stream = _stream_read(issue, bot)
+    if stream is None:
+        return ""
+    issue = stream
     requests = _revise_requests(issue, config, bot, _newest_answering_revise_job(issue, bot))
     return (is_revise(requests[-1]) or "") if requests else ""
 
@@ -636,28 +674,35 @@ def _small_change_rows(issue: Issue, jobs: Sequence[JobView], now: datetime, con
 
 
 def _steps_phase_rows(issue: Issue) -> Rows:
-    """The rows of an epic in its steps phase: Task 9 of the epic pipeline plan fills them. None until then."""
+    """The rows of an epic in its steps phase that read a marker: Task 9 of the epic pipeline plan fills them.
+
+    Until then this is the empty place for them, and it returns an empty list: the epic gets no further action.
+    """
     return []
 
 
 def _epic_rows(issue: Issue, jobs: Sequence[JobView], now: datetime, config: Config, bot: Bot) -> Rows:
     """What a trusted open epic needs, by its phase (see `epics.phase`).
 
-    In its design or plan phase the epic is a unit of work like a small change, read in its phase's view of the
-    stream: the marker and the replies are those of the phase. An epic whose view cannot be cut gets no action.
+    The job rows come first, in every phase and before the view is cut: a finished job must be published and a live
+    one must show its status whatever the phase is. In its design or plan phase the epic is then a unit of work like
+    a small change, read in its phase's view of the stream: the marker and the replies are those of the phase, and
+    the runs of an earlier phase are looked through. An epic whose view cannot be cut gets only the job rows.
     """
     state = issue.epic
     if state is None:
         return []
     phase = epics.phase(state)
+    unit = UNIT_OF_PHASE[phase]
+    early = _job_and_settling_rows(issue, jobs, unit, bot)
+    if early is not None:
+        return early
     if phase == "steps":
         return _steps_phase_rows(issue)
     view = epics.phase_view(issue)
     if view is None:  # the previous phase's merge time does not parse
         return []
-    unit = DESIGN if phase == "design" else PLAN
-    early = _job_and_settling_rows(issue, jobs, unit, bot)
-    return early if early is not None else _marker_rows(issue, view, unit, now, config, bot)
+    return _marker_rows(issue, _without_looked_through(view, unit, bot), unit, now, config, bot)
 
 
 def _open_issue_rows(issue: Issue, jobs: Sequence[JobView], now: datetime, config: Config, bot: Bot) -> Rows:

@@ -3,6 +3,7 @@
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 
 from factory import markers, plan
 from factory.config import Config
@@ -24,6 +25,16 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")  # the one form GitHub writes
 _FAILED_CONCLUSIONS = frozenset({"failure", "timed_out"})  # action_required waits for a person: no agent can fix it
+
+
+def github_time(text: object) -> datetime | None:
+    """A time as GitHub writes it, exactly `YYYY-MM-DDTHH:MM:SSZ` and a real moment, as UTC; None for anything else."""
+    if not isinstance(text, str) or not _TIMESTAMP.fullmatch(text):
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)

@@ -1,17 +1,15 @@
 """An epic's documents on `main`, read from the dispatcher's mirror as data and handed to the snapshot's epics."""
 
 import hashlib
-import re
 import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
-from datetime import datetime, timezone
 from typing import Protocol
 
 from factory import jobs, plan
 from factory.config import Config
 from factory.gitops import SHA, GitError, GitOutputTooLarge
-from factory.snapshot import EpicDocuments, EpicState, Issue, Snapshot
+from factory.snapshot import EpicDocuments, EpicState, Issue, Snapshot, github_time
 
 EPICS_ROOT = "apps/{app}/docs/epics"
 DESIGN_FILE = "DESIGN.md"
@@ -219,17 +217,6 @@ def with_documents(snapshot: Snapshot, mirror: Mirror, config: Config) -> tuple[
 # The phase of an epic and the stream it reads ----------------------------------------------------------------------
 
 PHASES = ("design", "plan", "steps")
-_GITHUB_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
-
-
-def github_time(text: object) -> datetime | None:
-    """A time as GitHub writes it, exactly `YYYY-MM-DDTHH:MM:SSZ` and a real moment; None for anything else."""
-    if not isinstance(text, str) or not _GITHUB_TIME.fullmatch(text):
-        return None
-    try:
-        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
 
 
 def phase(state: EpicState) -> str:

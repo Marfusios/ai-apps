@@ -2,6 +2,7 @@
 
 import unittest
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 from factory import config as factory_config
 from factory import compose, markers, plan, snapshot
@@ -1651,6 +1652,21 @@ class SmallRecordsTest(unittest.TestCase):
         self.assertEqual(snapshot.STAGE_KINDS,
                          {"fix_issue": "fix", "design": "design", "plan": "plan", "step": "step"})
         self.assertEqual((snapshot.EPIC_LABEL, snapshot.STEP_LABEL), ("factory:epic", "factory:step"))
+
+
+class GithubTimeTest(unittest.TestCase):
+    def test_the_one_form_github_writes_is_an_aware_utc_moment(self):
+        parsed = snapshot.github_time("2026-01-01T10:30:05Z")
+        self.assertEqual(parsed, datetime(2026, 1, 1, 10, 30, 5, tzinfo=timezone.utc))
+        self.assertEqual(parsed.utcoffset(), timedelta(0))
+
+    def test_anything_else_is_none(self):
+        for text in ("", "2026-01-01 10:30:05", "2026-01-01T10:30:05", "2026-01-01T10:30:05+00:00",
+                     "2026-01-01T10:30:05.000Z", " 2026-01-01T10:30:05Z", "2026-01-01T10:30:05Z\n",
+                     "2026-13-01T10:30:05Z", "2026-02-30T10:30:05Z", "2026-01-01T25:30:05Z",
+                     "٢026-01-01T10:30:05Z", None, 5, b"2026-01-01T10:30:05Z"):
+            with self.subTest(text=text):
+                self.assertIsNone(snapshot.github_time(text))
 
 
 if __name__ == "__main__":

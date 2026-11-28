@@ -1273,9 +1273,13 @@ class DesignHandedToPlanTest(unittest.TestCase):
         self.assertEqual(run(epic), [StartJob(12, "demo", "plan")])
 
     def test_a_fix_runs_marker_that_lands_after_the_merge_with_no_plan_pull_request_starts_nothing(self):
-        """A tie the table leaves open: a design run's marker in the plan view has no pull request to read it by."""
+        """A fix run is the plan phase's own work and is read as always: with no pull request to read it by, nothing."""
         late = dataclasses.replace(stage_comment(3, "fix", round=1), created_at=LATER)
         self.assertEqual(run(epic_issue(design=merged(), comments=(late,))), [])
+
+    def test_a_revise_runs_marker_in_the_plan_view_is_read_as_before(self):
+        late = dataclasses.replace(stage_comment(3, "revise", "needs_input"), created_at=LATER)
+        self.assertEqual(run(epic_issue(design=merged(), comments=(late,))), HUMAN_12)
 
     def test_a_plan_marker_in_the_plan_view_steers_the_plan_phase(self):
         asked = dataclasses.replace(stage_comment(3, "plan", "needs_input"), created_at=LATER)
@@ -1294,6 +1298,103 @@ class DesignHandedToPlanTest(unittest.TestCase):
         self.assertEqual(run(failing), [])  # no marker in the view and the plan pull request is open
 
 
+class LateDesignMarkerTest(unittest.TestCase):
+    """A design run that finished after the design pull request merged wrote its marker into the plan phase's view.
+
+    The sequence: the design pull request was closed, a person wrote `/factory retry`, the design run started, and a
+    person reopened and merged the old pull request while it ran. The plan phase looks through such a marker.
+    """
+
+    PLAN = [SetStatus(12, PLAN_STATUS, ()), StartJob(12, "demo", "plan")]
+
+    def late(self, id: int, outcome: str, **options) -> Comment:
+        return dataclasses.replace(stage_comment(id, "design", outcome, **options), created_at=LATER)
+
+    def own(self, id: int, outcome: str = "done", **options) -> Comment:
+        return dataclasses.replace(stage_comment(id, "plan", outcome, **options), created_at=LATER)
+
+    def test_the_plan_phase_behaves_as_if_the_late_marker_were_not_there(self):
+        for outcome, options in (("done", {}), ("needs_input", {}), ("failed", {}), ("usage_limit", {"retry_at": PAST})):
+            with self.subTest(outcome=outcome):
+                late = self.late(3, outcome, **options)
+                self.assertEqual(run(epic_issue(design=merged(), comments=(late,))), self.PLAN)
+
+    def test_a_reply_or_a_retry_after_the_late_marker_changes_nothing(self):
+        asked = self.late(3, "needs_input")
+        reply = dataclasses.replace(comment(4, "/factory retry"), created_at="2026-01-01T11:30:00Z")
+        self.assertEqual(run(epic_issue(design=merged(), comments=(asked, reply))), self.PLAN)
+
+    def test_the_late_marker_does_not_read_against_the_plan_pull_request(self):
+        for outcome in ("done", "needs_input", "failed"):
+            with self.subTest(outcome=outcome):
+                failing = epic_issue(design=merged(), plan=plan_checks_pull("failed"),
+                                     comments=(self.late(3, outcome),))
+                self.assertEqual(run(failing), [])  # as with no marker in the view and an open plan pull request
+
+    def test_a_plan_marker_after_the_late_marker_decides_as_usual(self):
+        late = self.late(3, "done")
+        self.assertEqual(run(epic_issue(design=merged(), comments=(late, self.own(4, "needs_input")))), HUMAN_12)
+        pending = epic_issue(design=merged(), plan=plan_checks_pull("pending"), comments=(late, self.own(4)))
+        self.assertEqual(run(pending), [SetStatus(12, PLAN_STATUS, ())])
+
+    def test_a_plan_marker_before_the_late_marker_is_still_the_marker(self):
+        asked = self.own(3, "needs_input")
+        late = self.late(4, "done")
+        self.assertEqual(run(epic_issue(design=merged(), comments=(asked, late))), HUMAN_12)
+
+    def test_a_usage_limit_still_ahead_of_the_late_marker_holds_every_start_back(self):
+        late = self.late(3, "usage_limit", retry_at=FUTURE)
+        self.assertEqual(run(epic_issue(design=merged(), comments=(late,))), QUEUED_12)
+        self.assertEqual(run(epic_issue(design=merged(), comments=(late,)), issue(13)),
+                         [SetStatus(12, QUEUED, ()), SetStatus(13, QUEUED, ())])
+
+    def test_the_design_phase_reads_its_own_markers(self):
+        asked = dataclasses.replace(stage_comment(3, "design", "needs_input"), created_at=LATER)
+        self.assertEqual(run(epic_issue(comments=(asked,))), HUMAN_12)
+
+    def test_a_small_change_looks_through_nothing(self):
+        self.assertEqual(run(with_marker(12, "needs_input", stage="design")), HUMAN_12)
+
+
+class EpicAnswersTest(unittest.TestCase):
+    """What a revise run of an epic is given: the reviews and the instruction of the epic's current phase only."""
+
+    ASKED = "/factory revise make the design shorter"
+
+    def test_an_instruction_written_in_the_design_phase_is_the_design_phases(self):
+        epic = epic_issue(design=checks_pull("failed"), comments=(comment(2, self.ASKED),))
+        self.assertEqual(revise_instruction(epic, CONFIG, BOT), "make the design shorter")
+
+    def test_it_is_not_the_plan_phases(self):
+        epic = epic_issue(design=merged(), plan=plan_checks_pull("failed"), comments=(comment(2, self.ASKED),))
+        self.assertEqual(revise_instruction(epic, CONFIG, BOT), "")
+        later = dataclasses.replace(comment(2, "/factory revise shorten the plan"), created_at=LATER)
+        epic = epic_issue(design=merged(), plan=plan_checks_pull("failed"), comments=(comment(1, self.ASKED), later))
+        self.assertEqual(revise_instruction(epic, CONFIG, BOT), "shorten the plan")
+
+    def test_a_revise_run_of_the_design_phase_does_not_answer_the_plan_phase(self):
+        answered = dataclasses.replace(stage_comment(3, "revise", job_at=LATE_JOB), created_at=LATER)
+        later = dataclasses.replace(comment(4, "/factory revise shorten the plan"), created_at=LATER)
+        epic = epic_issue(design=merged(), plan=plan_checks_pull("failed"), comments=(answered, later))
+        self.assertEqual(revise_instruction(epic, CONFIG, BOT), "shorten the plan")
+
+    def test_a_review_of_the_design_pull_request_is_not_returned_in_the_plan_phase(self):
+        asked = review("changes_requested")
+        self.assertEqual(reviews_to_answer(epic_issue(design=checks_pull("failed", reviews=(asked,))), CONFIG, BOT),
+                         (asked,))
+        self.assertEqual(reviews_to_answer(epic_issue(design=merged()), CONFIG, BOT), ())
+
+    def test_an_epic_whose_view_cannot_be_cut_gives_nothing(self):
+        odd = epic_issue(design=merged(merged_at=""), plan=checks_pull("failed", reviews=(review("commented"),)),
+                         comments=(comment(2, self.ASKED),))
+        self.assertEqual(reviews_to_answer(odd, CONFIG, BOT), ())
+        self.assertEqual(revise_instruction(odd, CONFIG, BOT), "")
+
+    def test_a_small_change_reads_its_whole_stream(self):
+        stream = issue(12, comments=(comment(2, self.ASKED),), pull=checks_pull("failed"))
+        self.assertEqual(revise_instruction(stream, CONFIG, BOT), "make the design shorter")
+
+
 class EpicPhaseEndTest(unittest.TestCase):
     def merged_epic(self, *comments: Comment, **options) -> Issue:
         return epic_issue(design=merged(), plan=merged(6, "2026-01-01T10:45:00Z"), comments=comments, **options)
@@ -1303,10 +1404,34 @@ class EpicPhaseEndTest(unittest.TestCase):
             with self.subTest(comments=comments):
                 self.assertEqual(run(self.merged_epic(*comments)), [])
 
-    def test_an_epic_in_the_steps_phase_gets_no_action_from_these_rows_not_even_for_a_job(self):
-        job = JobView("j", 12, "running")
-        self.assertEqual(run(self.merged_epic(), jobs=[job]), [])
+    def test_an_epic_in_the_steps_phase_has_no_rows_of_its_own_yet(self):
         self.assertEqual(run(self.merged_epic(), issue(13)), [SetStatus(13, BUILDING, ()), StartJob(13, "demo")])
+
+    def test_the_job_rows_serve_an_epic_in_the_steps_phase(self):
+        self.assertEqual(run(self.merged_epic(), jobs=[JobView("j", 12, "finished")]), [PublishRun("j", 12)])
+        self.assertEqual(run(self.merged_epic(), jobs=[JobView("j", 12, "running")]), [SetStatus(12, BUILDING, ())])
+        working = self.merged_epic(labels=("factory:epic", BUILDING))
+        self.assertEqual(run(working, jobs=[JobView("j", 12, "queued")]), [])
+
+    def test_a_job_that_settles_holds_an_epic_in_the_steps_phase_and_the_next_start_back(self):
+        closed = JobView(f"{JOB_AT}-fix-12-0a1b2c3d", 12, "closed")
+        self.assertEqual(run(self.merged_epic(), jobs=[closed]), [])
+        self.assertEqual(run(self.merged_epic(), issue(13), jobs=[closed]), [SetStatus(13, QUEUED, ())])
+
+    def test_a_finished_fix_job_is_published_after_the_plan_pull_request_merged_during_the_run(self):
+        """The plan pull request's checks failed, a fix run started, a person merged the pull request meanwhile."""
+        job = JobView(f"{JOB_AT}-fix-12-0a1b2c3d", 12, "finished")
+        self.assertEqual(run(self.merged_epic(), issue(13), jobs=[job]),
+                         [PublishRun(job.job_id, 12), SetStatus(13, QUEUED, ())])
+
+    def test_the_job_rows_serve_an_epic_whose_cut_time_does_not_parse(self):
+        for merged_at in ("", "2026-01-01 10:30:00"):
+            odd = epic_issue(design=merged(merged_at=merged_at))
+            with self.subTest(merged_at=merged_at):
+                self.assertEqual(run(odd, jobs=[JobView("j", 12, "finished")]), [PublishRun("j", 12)])
+                self.assertEqual(run(odd, jobs=[JobView("j", 12, "running")]), [SetStatus(12, PLAN_STATUS, ())])
+                closed = JobView(f"{JOB_AT}-plan-12-0a1b2c3d", 12, "closed")
+                self.assertEqual(run(odd, issue(13), jobs=[closed]), [SetStatus(13, QUEUED, ())])
 
     def test_a_closed_epic_keeps_status_done_and_otherwise_loses_its_status(self):
         done = epic_issue(9, open=False, labels=("factory:epic", DONE))
