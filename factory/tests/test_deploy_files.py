@@ -313,6 +313,32 @@ class HostGuideTests(unittest.TestCase):
     def test_updating_says_the_epic_pipeline_adds_no_variable_and_checks_the_labels(self):
         self.assert_says(self.section(8), "build step 4", "no environment variable", "python3 -m factory.labels")
 
+    def test_updating_has_every_job_closed_before_the_restart_and_says_how_to_check_and_what_to_do(self):
+        step = self.section(8).partition("\n2. ")[2].partition("\n3. ")[0]
+        self.assert_says(step, "every job is closed", "no `closed.json`", "close the issue or remove its label",
+                         "holds every start")
+
+    def test_the_epics_part_counts_the_notices_once_and_says_what_clears_needs_app_in_each_phase(self):
+        guide = flowing(self.text)
+        self.assertNotIn("three notices more", guide)
+        self.assertNotIn("four notices", guide)
+        part = flowing(self.epics().partition("#### The notices of an epic\n")[2].partition("\n#### ")[0])
+        self.assertIn("three new notices", part)
+        for words in ("In the design and plan phases", "In the steps phase", "`app: <name>`"):
+            with self.subTest(words=words):
+                self.assertIn(words, part)
+
+    def test_the_epics_part_names_the_limits_a_person_can_meet(self):
+        limits = flowing(self.epics().partition("#### Known limits\n")[2])
+        for words in ("more than a thousand comments", "holds every start in the factory",
+                      "keeps the factory's one start slot", "can still change its epic's `PLAN.md`",
+                      "is not posted a second time"):
+            with self.subTest(words=words):
+                self.assertIn(words, limits)
+        head = flowing(self.epics().partition("\n#### ")[0])
+        self.assertIn("the epic track is built and tested offline", head)
+        self.assertIn("its first live run is the rehearsal", head)
+
 
 class DesignTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -370,7 +396,13 @@ class DesignTests(unittest.TestCase):
         order = flowing(self.section("14."))
         self.assertIn("Steps 0 to 4 are built", order)
         self.assertIn("first live run", order)
+        self.assertIn("The rehearsal of step 4 is next; step 5 is later.", order)
+        self.assertNotIn("Step 5 is next", order)
         self.assertNotIn("Steps 4 and 5 are next", order)
+
+    def test_closing_a_step_issue_makes_a_dependent_wait_only_when_its_pull_request_did_not_merge(self):
+        (row,) = [line for line in self.text.splitlines() if line.startswith("| Closing a step issue |")]
+        self.assertIn("did not merge", row)
 
     def test_trust_says_which_step_issue_counts_and_that_a_design_or_plan_branch_carries_documents_only(self):
         trust = flowing(self.section("7."))
@@ -385,6 +417,24 @@ class DesignTests(unittest.TestCase):
                       "a blank line"):
             with self.subTest(words=words):
                 self.assertIn(words, pipeline)
+
+
+class EpicPlanDocumentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.text = read(ROOT / "docs" / "factory" / "plans" / "04-epic-pipeline.md")
+
+    def test_the_api_table_and_as_built_agree_that_the_pull_request_list_carries_the_merge_commit(self):
+        self.assertNotIn("to confirm on the first live run whether the list carries it", flowing(self.text))
+        (row,) = [line for line in self.text.splitlines() if line.startswith("| `GET /pulls` with")]
+        self.assertIn("confirmed on 2026-11-28", row)
+
+    def test_the_known_limits_ruling_points_to_as_built_where_it_is_corrected(self):
+        (ruling,) = [line for line in self.text.splitlines() if line.startswith("- **Known limits, kept")]
+        self.assertIn("corrected in \"As built\"", ruling)
+
+    def test_as_built_lists_no_text_that_says_what_is_not_so(self):
+        as_built = flowing(self.text.partition("\n## As built\n")[2])
+        self.assertNotIn("Two texts the agent reads", as_built)
 
 
 class ReadmeTests(unittest.TestCase):
@@ -403,6 +453,21 @@ class ReadmeTests(unittest.TestCase):
         for words in ("`factory:step`", "sub-issue", "checklist", "summary", "a person closes"):
             with self.subTest(words=words):
                 self.assertIn(words, flowing(epic))
+
+    def test_the_epic_diagram_names_every_stage_and_that_a_person_merges_each_pull_request(self):
+        epic = self.text.partition("\n### Epic (`factory:epic`)")[2].partition("\n## ")[0]
+        diagram = epic.partition("```mermaid\n")[2].partition("```")[0]
+        self.assertTrue(diagram)
+        for words in ("Design pull request", "Plan pull request", "Split", "Step pull request", "Summary comment"):
+            with self.subTest(words=words):
+                self.assertIn(words, diagram)
+        merges = [line for line in diagram.splitlines() if "a person merges" in line]
+        self.assertEqual(len(merges), 3)  # the design's, the plan's and each step's
+        for source, target in (("design", "plan"), ("plan", "split"), ("step", "left")):
+            with self.subTest(source=source):
+                self.assertTrue(any(line.split("--")[0].strip() == source and line.endswith(f"--> {target}")
+                                    for line in merges))
+        self.assertIn("so a number is never reused for another step", flowing(epic))
 
     def test_the_steering_table_names_the_signals_of_an_epic(self):
         steering = self.text.partition("All steering happens on GitHub:")[2].partition("\n### ")[0]
@@ -448,8 +513,13 @@ class IssueFormTests(unittest.TestCase):
 
     def test_the_epic_form_says_the_factory_opens_a_design_pull_request_once_the_label_is_applied(self):
         text = read(FORMS / "epic.yml")
-        self.assertIn("adds the `factory:epic` label, and the factory opens a design pull request", text)
+        self.assertIn("adds the `factory:epic` label", text)
+        self.assertIn("then opens a design pull request", text)
         self.assertIn("restates the request in a comment", text)
+        help_text = text.partition("value: |\n")[2].partition("\n\n")[0]
+        for sentence in help_text.replace("\n", " ").split(". "):
+            with self.subTest(sentence=sentence[:30]):
+                self.assertLess(len(sentence.split()), 40)
         for stale in ("not built", "by hand", "dispatcher", "still being built"):
             with self.subTest(stale=stale):
                 self.assertNotIn(stale, text)

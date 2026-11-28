@@ -268,7 +268,7 @@ flowchart TD
    `PLAN.md` in a [strict format](factory/PLAN_FORMAT.md): steps `S1`, `S2` and on, each with its
    dependencies, risk, scope, acceptance criteria and verification commands. A check in CI rejects
    a plan that cannot be split into issues, and a step added later whose number is not above
-   every number the plan on `main` has, so a step's number never changes its meaning.
+   every number the plan on `main` has, so a number is never reused for another step.
 3. **Split.** Plain code, no agent: one `factory:step` issue per step, attached to the epic as a
    sub-issue, with a checklist in the epic's body between two markers, the only part of the body
    the factory writes. The split runs again on every poll, so a merged change to `PLAN.md` creates

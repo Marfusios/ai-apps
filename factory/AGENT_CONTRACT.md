@@ -25,7 +25,7 @@ work branch at the commit in `FACTORY_BASE_SHA`. These environment variables are
 | `schema` | The job file's format version, `1`. |
 | `stage` | The same stage as `FACTORY_STAGE`. |
 | `app` | The app's directory name under `apps/`. In the `design` stage it may name an app that does not exist yet, which the design creates. |
-| `issue` | The issue this run works for, as an object with `number` and `title`. It is the small change's issue; the epic, for a design or plan run and for a `fix` or `revise` run on their pull requests; or the step issue, for a step run and for a `fix` or `revise` run on its pull request. For a step, `title` is the step's identifier and title from `PLAN.md` on `main`, as `S<n>: <title>`. |
+| `issue` | The issue this run works for, as an object with `number` and `title`. It is the small change's issue; the epic, for a design or plan run and for a `fix` or `revise` run on their pull requests; or the step issue, for a step run and for a `fix` or `revise` run on its pull request. For a step, `title` is the step's identifier and title from `PLAN.md` on `main`, as `S<n>: <title>`; a `fix` or `revise` run on a step's pull request has another title when the plan no longer holds the step (below). |
 | `epic` | The epic's issue number for every run of an epic's work: its design, its plan, its steps, and `fix` and `revise` runs on their pull requests. `0` for a small change. |
 | `step_id` | The step's identifier, such as `S3`, for a step run and for a `fix` or `revise` run on a step's pull request; otherwise `""`. |
 | `branch` | The work branch, which is checked out (the table below). |
@@ -33,7 +33,8 @@ work branch at the commit in `FACTORY_BASE_SHA`. These environment variables are
 | `round` | In the `fix` stage, which automated fix round this is on the pull request, from 1 to `max_fix_rounds` in `factory/config.toml` (3). In every other stage, `revise` included, it is 0. |
 | `plan_base` | For a run on a plan branch (a `plan` run, or a `fix` or `revise` run on a plan pull request): the head of `main`, 40 lower-case hexadecimal digits, against which the plan's rules of a change are judged. `""` for every other run. |
 
-Each stage works on the branch of its unit of work and starts from its head:
+Each stage works on the branch of its unit of work (an issue with its own comments, work branch
+and pull requests) and starts from its head:
 
 | Stage | Work branch | `FACTORY_BASE_SHA` |
 | --- | --- | --- |
@@ -57,15 +58,16 @@ epic's pull request, it starts with the issue's title as `# Issue #<n>: <title>`
 Under `## Comments` follow the comments of trusted people and the factory's own earlier comments,
 oldest first; the comments of the issue and of its open pull request form one list, and for an
 epic those are all of the epic's comments and those of its open design or plan pull request.
-Comments by anyone outside the
-trusted list are dropped before it is written, and a line says how many were. When the issue's
-author is outside the trusted list, its title reads `(title withheld)`, here and in `job.json`, and
-a sentence stands in for its body: the request is in a trusted person's comment.
+Comments by anyone outside the trusted list are dropped before it is written, and a line says how
+many were. When the issue's author is outside the trusted list, its title reads
+`(title withheld)`, here and in `job.json`, and a sentence stands in for its body: the request is
+in a trusted person's comment.
 
 Sections follow the comments. Each starts with a heading the dispatcher writes, and the text under
 it is quoted line by line with `> `: a heading, a marker or an instruction inside a quote is part
 of the quoted text. A `plan` run has one, `## Merged design`, which holds one of these two lines,
-where `<commit>` is the run's base:
+where `<commit>` is the head of `main` that the dispatcher read when it started the run. The run's
+base is another commit when an earlier plan run left commits on the plan branch:
 
 - `The merged design of this epic is <design path> on main at commit <commit>.`
 - `No merged DESIGN.md for this epic was found on main at commit <commit>.`
@@ -96,12 +98,11 @@ Your task is the step quoted under the next heading: step S<n> of the plan for e
 > Both as on main at commit <commit>.
 ```
 
-So a step's context has the headings `# Step S<n> of epic #<epic>: <title>`,
-`## Step S<n> from <plan path> at <commit>`, `## Plan overview`, `## Documents` and then
-`## Comments`, with the step issue's comments and those of its open pull request. A `fix`
+`## Comments` follows, with the step issue's comments and those of its open pull request. A `fix`
 or `revise` run on a step's pull request has the same blocks first, then its comments and its own
 sections. When the plan on `main` no longer holds the step, one line stands in for the blocks:
-`The plan on main no longer holds this step.`
+`The plan on main no longer holds this step.` The `title` in `job.json` is then `(title withheld)`,
+since the step issue's author is the factory's bot, which is not on the trusted list.
 
 A `fix` or `revise` run has more sections after the comments. A `fix` run has:
 
@@ -180,8 +181,9 @@ change only:
 - `apps/README.md`;
 - the app's own `AGENTS.md`, `README.md`, `factory.toml` and `.env.example`;
 - files under `apps/<app>/docs/` whose name ends in `.md`, `.txt`, `.png`, `.jpg`, `.jpeg`, `.gif`,
-  `.webp` or `.svg`, with no file or directory name that starts with a dot; under
-  `apps/<app>/docs/epics/` only in the epic's own directory, and never a `PLAN.md`.
+  `.webp` or `.svg` in lower case (`Diagram.PNG` is refused), with no file or directory name that
+  starts with a dot; under `apps/<app>/docs/epics/` only in the epic's own directory, and never a
+  `PLAN.md`.
 
 **A plan run** (`plan`) turns the merged design into `PLAN.md`. `## Merged design` in `context.md`
 names the design's path. With `done` its commits change exactly one file, `PLAN.md` in the
@@ -192,10 +194,10 @@ plan numbers its steps `S1`, `S2`, ... without gaps.
 On a design or plan branch every changed entry, in every commit and not only in the last, is a
 regular file that is not executable, or a deletion: no link, no submodule, no executable. These
 rules, and the rule on closing keywords above, hold for every run on such a branch, `fix` and
-`revise` runs included: the branch says what its pull request is for. They also decide what
-happens to the commits of a run that returns `needs_input`: the dispatcher keeps them only when
-they pass, so a design run that asks before `DESIGN.md` exists, or a plan run whose `PLAN.md` is
-missing or still breaks the format, has its questions posted and its commits dropped.
+`revise` runs included, because the branch says what its pull request is for. A run that returns
+`needs_input` keeps its commits only when they pass these rules. A design run that asks before
+`DESIGN.md` exists, or a plan run whose `PLAN.md` is missing or still breaks the format, has its
+commits dropped, and its questions are still posted.
 
 **A step run** (`step`) builds one step of the plan. The step quoted under
 `## Step S<n> from <plan path> at <commit>` is the task: `PLAN.md` on `main` is the authority, and
@@ -566,11 +568,13 @@ what the runner and the dispatcher do now.
 - In the `fix` and `revise` stages the work branch is the pull request's branch, and
   `FACTORY_BASE_SHA` is the pull request's head when the run starts: while the branch and the
   head differ, no such run starts.
-- A `plan` run starts only when its base holds the merge of the design. A `step` run starts only
-  when the mirror holds the head of `main` that the dispatcher read, the step is in a valid
-  `PLAN.md` there, and the merge of each step it depends on is in the history of the run's base;
-  a step's first run also needs the step's text to be the one its step issue was made from.
-  Otherwise nothing is submitted and the next poll decides again.
+- A `plan` run starts only when its base holds the merge of the design, and its context names the
+  design as the head of `main` that the dispatcher read holds it. A `step` run starts only when the
+  mirror holds that head of `main`, the step is in a valid `PLAN.md` there, the freshest `main`
+  the mirror holds still has the step in the same text, and the merge of each step it depends on
+  is in the history of that head; a step's first run also needs the step's text to be the one its
+  step issue was made from. Otherwise nothing is submitted, the dispatcher logs why in a fixed
+  sentence, and the next poll decides again.
 - A `design` run for an app that does not exist yet is not refused for its toolchain: there is no
   `factory.toml` to read, and the run creates the app.
 - `request.json` carries `round`; `pull_request`, the pull request's number, which is 0 for the

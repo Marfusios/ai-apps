@@ -272,7 +272,7 @@ These came out of the reviews of Tasks 1 to 5. They bind the tasks named, and ov
 - **The summary is compared as a set (Task 9, as fixed).** A summary marker counts for the current steps when it names the same pairs of identifier and issue number, in any order.
 - **One rule for which step issues count (Task 9, as fixed).** Rule 1 and the step's own rows ask the same question; the jobs of a step issue that does not count are closed by rule 1.
 - **Before a step starts (Task 11).** The dispatcher starts a `step` job from `main`'s head as the snapshot gave it, and only when the mirror holds that commit and the merge commit of each step it depends on is an ancestor of it. Otherwise the start fails for the poll and is decided again.
-- **Known limits, kept:** a person who closes and detaches a started step issue, lets the split create a new one and then reattaches and reopens the old one gets a second run for that step, and the newer issue's pull request is left without the factory's attention until a person closes it. An issue with more comments than the factory reads (ten pages of a hundred) stays unreadable; an unreadable step issue holds its epic's split, summary and starts until a person closes it. A notice that is the newest marker is not posted again when its cause returns after having been cleared (`plan-invalid`, `step-blocked`, `needs-app`); the status label still shows it. A `step-changed` notice posted on a pull request is posted once more on the step issue when that pull request is closed. A step's text that changes, changes back and then changes to the first new version again while the step is in progress is not announced a second time: the earlier notice for that version is still in the stream. A checklist that would make an epic's body longer than GitHub allows (65,536 characters) is not written, and then no step of that epic starts until a person shortens the body. An open step issue of the bot that a person attached to another parent makes each poll's attach fail until the person detaches it.
+- **Known limits, kept (corrected in "As built", whose list is the current one):** a person who closes and detaches a started step issue, lets the split create a new one and then reattaches and reopens the old one gets a second run for that step, and the newer issue's pull request is left without the factory's attention until a person closes it. An issue with more comments than the factory reads (ten pages of a hundred) stays unreadable; an unreadable step issue holds its epic's split, summary and starts until a person closes it. A notice that is the newest marker is not posted again when its cause returns after having been cleared (`plan-invalid`, `step-blocked`, `needs-app`); the status label still shows it. A `step-changed` notice posted on a pull request is posted once more on the step issue when that pull request is closed. A step's text that changes, changes back and then changes to the first new version again while the step is in progress is not announced a second time: the earlier notice for that version is still in the stream. A checklist that would make an epic's body longer than GitHub allows (65,536 characters) is not written, and then no step of that epic starts until a person shortens the body. An open step issue of the bot that a person attached to another parent makes each poll's attach fail until the person detaches it.
 
 ### The GitHub API this plan uses
 
@@ -281,7 +281,7 @@ Paths are below `/repos/<owner>/<name>`. What GitHub's REST documentation (API v
 | Request | Used by | What the plan relies on |
 | --- | --- | --- |
 | `GET /issues` with `labels=factory:epic` and `state=open`, or `state=closed` with `sort=updated` | snapshot | the same as for `factory:fix` today; documented |
-| `GET /pulls` with `head=<owner>:<branch>` and `state=all` | snapshot, splitter | `merged_at`, `head.ref` and `head.sha`, documented. `merge_commit_sha` is documented for `GET /pulls/<number>` and not in the list's schema; the snapshot reads the pull request by number when the list lacks it: to confirm on the first live run whether the list carries it |
+| `GET /pulls` with `head=<owner>:<branch>` and `state=all` | snapshot, splitter | `merged_at`, `head.ref` and `head.sha`, documented. `merge_commit_sha` is documented for `GET /pulls/<number>` and not in the list's schema; the snapshot reads the pull request by number when the list lacks it; confirmed on 2026-11-28 on this repository's own pull requests, the list carries it |
 | `GET /issues/<epic>/sub_issues` with `per_page=100` | snapshot, splitter | documented, at most 100 a page. That each entry is a full issue object with `id`, `number`, `user`, `labels`, `state`, `state_reason` and `body`: to confirm on the first live run. GitHub's limit of sub-issues per parent is not stated on that page: to confirm; a plan holds at most 30 steps |
 | `POST /issues` with `title`, `body` and `labels` | splitter | documented, with labels kept only for a creator with push access and dropped silently otherwise. That the App's Issues write permission counts as that: to confirm on the first live run; if the labels are dropped, the create adds the label with `POST /issues/<n>/labels`, which the publisher already uses |
 | `POST /issues/<epic>/sub_issues` with `{"sub_issue_id": <id>}` | splitter | documented: `sub_issue_id` is the issue's `id`, not its number, and the sub-issue must belong to the same owner. That attaching an issue that is already attached answers 422: to confirm |
@@ -467,7 +467,7 @@ Rule 19 is how "an identifier never changes once its step has an issue" is appro
 | per open epic: `get_all /issues/<n>/events` and `/comments` | `trigger_actor` from the last `labeled` event of `factory:epic`; comments |
 | per open epic: `get /pulls` `head=<owner>:factory/design-<n> state=all per_page=10`, and the same for `factory/plan-<n>` | `EpicState.design` and `plan`; the current pull request's details (check runs, comments, reviews) when it is open, as today |
 | per open epic whose plan pull request is merged: `get_all /issues/<n>/sub_issues` `per_page=100`, at most one page | the step issues: entries whose `user.id` is the bot's and whose body gives a `step_link` naming this epic |
-| per merged plan pull request whose list entry has no `merge_commit_sha`: `get /pulls/<number>` | the merge commit (to confirm on the first live run whether the list carries it) |
+| per merged plan pull request whose list entry has no `merge_commit_sha`: `get /pulls/<number>` | the merge commit (the list carries it, confirmed on 2026-11-28; this read is a fallback) |
 | per step issue: `get /pulls` `head=<owner>:factory/step-<n> state=all per_page=10` | its pull request |
 | per open step issue: `get_all /issues/<n>/comments`, and its open pull request's details | its stream |
 | last of all: `get /git/ref/heads/main` | `main_sha`: `object.sha` when it is 40 hexadecimal digits, else `""` |
@@ -793,9 +793,16 @@ Known limits, each a candidate for later work:
   `factory:step`. The ruling above names a started step issue; with the guard as built, only a
   closed one leads to a new issue.
 - An issue with more comments than the factory reads (ten pages of a hundred) stays unreadable.
-  An unreadable step issue holds its epic's split, summary and starts until a person closes it.
-  Removing its label does not help, since the snapshot reads every open step issue of the epic in
-  full, labelled or not.
+  An unreadable epic or step issue keeps its finished jobs unpublished, and they hold every start
+  in the factory, not only its epic's, until a person closes the issue. An unreadable step issue
+  also holds its epic's split and summary. Removing its label does not help, since the snapshot
+  reads every open step issue of the epic in full, labelled or not.
+- A start that fails on every poll, such as a step whose dependency's merge is not in the head of
+  `main` the poll saw, keeps the factory's one start slot, and the issue shows its working status
+  although nothing runs. The dispatcher logs the fixed reason (`units.NotReady`,
+  `units.PlanChanged`); a person removes the cause or pauses the issue.
+- A step's pull request can still change its epic's `PLAN.md`: only the `factory-implement` skill
+  forbids it, and no check does, so a person looks at each step's diff for it.
 - A notice that is the newest marker of the view is not posted again when its cause returns after
   having been cleared (`needs-app`, `plan-invalid`, `step-blocked`); the status label still shows
   it.
@@ -813,11 +820,6 @@ Known limits, each a candidate for later work:
   GitHub lists the merge before the app's directory, the epic asks with `needs-app` and needs a
   reply. A run on a pull request that merged while it ran holds every start until ten minutes
   after it is published, since its comment is on a pull request the epic no longer reads.
-- Two texts the agent reads say what is not so. The finish check's message for a closing keyword
-  (`.claude/hooks/finish_check.py`) and the docstring of `hygiene.closes_epic` say that only the
-  factory closes an epic once its steps are done; a person closes it (decision 9). The sentence of
-  `## Merged design` says "on main at commit", and the commit is the run's base, which is the plan
-  branch's head when an earlier plan run left commits there.
 
 The first live run must confirm what the table "The GitHub API this plan uses" marks as not
 documented:
@@ -834,8 +836,9 @@ documented:
 - and what the rulings ask the rehearsal to watch: the plan phase of an epic that creates a new
   app, and the settle wait after a merge during a run.
 
-Already confirmed against GitHub: an entry of the pull request list carries `merge_commit_sha`, so
-the snapshot's read of a merged plan pull request by number is only a fallback.
+Already confirmed against GitHub on 2026-11-28, on this repository's own pull requests: an entry of
+the pull request list carries `merge_commit_sha`, so the snapshot's read of a merged plan pull
+request by number is only a fallback.
 
 ### From the rehearsal
 

@@ -248,8 +248,8 @@ too vague, or in need of a decision, it returns questions instead and the issue 
 3. When a run has finished and one of those checks failed, a `factory-fix` run addresses it,
    given the failed jobs' logs and, when the review failed, its findings. At most three
    automated fix runs follow each other; when the checks still fail after the third, the
-   pull request gets a notice and the issue `status:needs-human`. A person's answer or retry starts the count
-   again.
+   pull request gets a notice and the issue `status:needs-human`. A person's answer or retry
+   starts the count again.
 4. When a run has finished and every check passes, with a review that did not fail, the
    dispatcher hands the pull request over: it marks it ready if it is still a draft,
    requests a review from the trusted person who labelled the issue, and posts one comment.
@@ -279,7 +279,7 @@ too vague, or in need of a decision, it returns questions instead and the issue 
 | Approve and merge | The next stage starts. |
 | A merged change to `PLAN.md` | The split follows it (section 6.2). |
 | Removing `factory:step` from a step issue | A person takes the step over: no runs start for it and the split writes nothing to it. |
-| Closing a step issue | It counts as closed; a step that depends on it waits, and the epic gets a notice. |
+| Closing a step issue | It counts as closed. When its pull request did not merge, a step that depends on it waits and the epic gets a notice. |
 | Removing `factory:epic`, or closing the epic | The epic and its step issues leave the factory. |
 
 The comments of an issue and of its pull request form one stream, so a reply or a command
@@ -798,8 +798,8 @@ Three rules hold for any host that is shared with other software:
 ## 14. Build order
 
 Steps 0 to 4 are built. Step 4, the epic pipeline, is built and tested offline; its first
-live run against GitHub, a rehearsal on one small epic, comes before any real use. Step 5
-is next.
+live run against GitHub, a rehearsal on one small epic, comes before any real use. The
+rehearsal of step 4 is next; step 5 is later.
 
 0. **Public-readiness review**, then the owner makes the repository public (section 8).
 1. **Harness.** `AGENTS.md`, per-app files, skills, subagents, hooks, issue forms, pull

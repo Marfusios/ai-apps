@@ -5,8 +5,12 @@ plans in it, and the plan linter and the dispatcher that splits a plan into step
 `factory/plan.py` is the one implementation of the format, and `scripts/check_repo.py` runs it on
 every `PLAN.md`, so a plan that passes the checker is a plan the split can use.
 
-A plan lives at `apps/<app>/docs/epics/<issue number>-<slug>/PLAN.md`, beside the epic's
-`DESIGN.md`. The directory's name is at most 100 characters. It starts with a title, the epic's issue number and a short overview:
+A plan lives at `apps/<app>/docs/epics/<directory>/PLAN.md`, beside the epic's `DESIGN.md`. The
+directory's name is `<issue number>-<slug>`, at most 100 characters in all. The number is the
+epic's issue number without leading zeros. The slug is lower-case ASCII letters and digits in
+words joined by single hyphens, with no hyphen at either end.
+
+A plan starts with a title, the epic's issue number and a short overview:
 
 ```markdown
 # Plan: <epic title>
@@ -107,8 +111,11 @@ Two steps build saved searches from the inside out: S1 stores them, S2 shows the
   so free text cannot hide in a step.
 - `none` is written in lower case.
 - Each step is one pull request that leaves `main` working: the app's checks pass after it merges.
-- After the Overview, nothing but step sections may appear at heading level 2, and a level-1
-  heading appears only as the title on the first line.
+- The Overview holds at least one line that is not blank and no heading of level 1 or 2, so it has
+  no subsection such as `## Order` or `# Notes`. A heading of level 3 or deeper in the Overview is
+  plain text to the parser. The first level-2 heading after `## Overview` ends the Overview, and
+  from there on every level-2 heading must be a step heading. A level-1 heading appears only as
+  the title on the first line.
 - No line is a code fence: three or more backticks or tildes, after up to three spaces, either at
   the start of the line or after any run of quote and list markers (each marker with up to three
   spaces before it). A quote marker is `>`, which may be followed by one more space or tab before
@@ -118,10 +125,10 @@ Two steps build saved searches from the inside out: S1 stores them, S2 shows the
 - No `<!--` appears anywhere, because an HTML comment hides text from the rendered page that every
   reader of the file still sees. For the same reason a line of the Overview does not start an HTML
   block (after up to three spaces, `<` and a letter, `/`, `!` or `?`) and is not a link reference
-  definition: a line that, after up to three spaces, starts with `[` and holds `]:` anywhere after it
-  is refused, unless the first `]` is directly followed by `(` (an inline link followed by a colon
-  and more text stays accepted; so does a line like `[1] first`). Inline HTML inside a list item, and
-  `a < b` or `[a link](https://example.com)` in a sentence, are allowed.
+  definition: a line that, after up to three spaces, starts with `[` and holds `]:` anywhere after
+  it is refused, unless the first `]` is directly followed by `(` (an inline link followed by a
+  colon and more text stays accepted; so does a line like `[1] first`). Inline HTML inside a list
+  item, and `a < b` or `[a link](https://example.com)` in a sentence, are allowed.
 - No line holds a lone surrogate, a line or paragraph separator (U+2028, U+2029), a bidirectional
   override or isolate (U+202A to U+202E, U+2066 to U+2069), or a control character other than tab.
 - The file is at most 200,000 bytes and valid UTF-8. A leading byte order mark is dropped, once.
@@ -149,9 +156,9 @@ Two steps build saved searches from the inside out: S1 stores them, S2 shows the
 - A verification command has no space at either end of its backticks.
 - In the Overview a line of only `=` or only `-` characters is a problem, since it would turn the
   line above it into a heading.
-- A step's text, whose SHA-256 is its digest, is its section as the parser reads lines (LF line ends,
-  no trailing spaces or tabs) up to the last line that is not blank. Any other change to a step, a
-  blank line between its lines included, changes the digest.
+- A step's text, whose SHA-256 is its digest, is its section as the parser reads lines (LF line
+  ends, no trailing spaces or tabs) up to the last line that is not blank. Any other change to a
+  step, a blank line between its lines included, changes the digest.
 - A problem is one fixed sentence with a line number. It never quotes the plan. At most 100 problems
   are reported, in line order, followed by one problem of line 0 that says more were left out.
 - A plan with any problem has no steps for a program to use: the parser gives the problems alone, so

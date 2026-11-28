@@ -504,9 +504,23 @@ to use another Python, change `ExecStart=`.
 ## 8. Updating
 
 1. Add `factory:halt` to any open issue. No new run starts, and finished runs are still published.
-2. Wait until no run is going on: as the runner, `podman ps --format '{{.Names}}'` lists no name
-   that starts with `factory-`. A run that is still going when the runner stops ends as **ended
-   without a result** with the reason `internal`, and `/factory retry` runs it again.
+2. Wait until no run is going on and every job is closed. As the runner,
+   `podman ps --format '{{.Names}}'` lists no name that starts with `factory-`. A run that is
+   still going when the runner stops ends as **ended without a result** with the reason
+   `internal`, and `/factory retry` runs it again. Stopped containers are not enough: a job that
+   the old version left finished but not published has a request the new version refuses, so
+   publishing it fails again and again, and the job holds every start. A job is closed when
+   `closed.json` exists in its directory. As the dispatcher, this lists each job that has no
+   `closed.json`:
+
+   ```sh
+   for job in /srv/factory/spool/jobs/*/; do [ -e "${job}closed.json" ] || echo "$job"; done
+   ```
+
+   Wait while the old dispatcher publishes those jobs and closes them. For a job that stays on
+   the list, read its issue from the job's id ("Logs, transcripts and job files", below), then
+   close the issue or remove its label (`factory:fix` or `factory:epic`). The old dispatcher
+   closes the job on its next poll.
 3. As the dispatcher, `umask 0027`, as in section 7, so that new files stay readable for the
    group and closed to everyone else, then `git -C /srv/factory/app pull --ff-only`. Then
    `git -C /srv/factory/app diff --stat ORIG_HEAD HEAD -- factory/deploy` shows whether a unit or
@@ -592,14 +606,18 @@ stream, so a reply or a command works on either.
 
 A review or a `/factory revise` written while a run is going on is answered by the next revise run.
 The factory tells what is still to answer by comparing each review's time on GitHub with the time
-the newest revise job was created, by the host's clock. The host's clock must be kept synchronised with network time. A host clock that runs behind GitHub's makes the review that started a revise run count again until a later job's time passes the review's time. A host clock that runs ahead can make a review written just after a revise run starts go unanswered. GitHub refuses the App's token when the clocks differ by more than a few minutes, which bounds both.
+the newest revise job was created, by the host's clock. The host's clock must be kept synchronised
+with network time. A host clock that runs behind GitHub's makes the review that started a revise
+run count again until a later job's time passes the review's time. A host clock that runs ahead
+can make a review written just after a revise run starts go unanswered. GitHub refuses the App's
+token when the clocks differ by more than a few minutes, which bounds both.
 
 The factory posts a notice on the issue and waits in four cases. When it cannot tell the app, it
 asks for an `app:` line. When the issue's author is outside the trusted list, the agent is never
 shown the issue's title or body, and a trusted person restates the request in a comment; the run
 starts from that comment. When the pull request is closed without merging, `/factory retry` runs
 again. When the fix rounds are used up, it says so (next section). An epic and its steps have
-three notices more ("Epics", below).
+three new notices, and the notice for the app also comes for an epic's app ("Epics", below).
 
 ### Checks, fix rounds and the hand-off
 
@@ -681,7 +699,9 @@ of `factory/PLAN_FORMAT.md`. `PLAN.md` on `main` is the authority for every step
 only mirror it. Each pull request of an epic has the life of any other: the three checks, the
 second-model review, fix rounds, the hand-off and revise runs. The review of a design or a plan
 pull request uses the prompt for documents. Runs are one at a time across the repository, for
-epics, steps and small changes alike, the lowest issue number first.
+epics, steps and small changes alike, the lowest issue number first. Because the epic track is
+built and tested offline, and its first live run is the rehearsal, this part says what the code
+does in its tests.
 
 #### Starting an epic
 
@@ -785,12 +805,18 @@ plan on `main`, so a change to `Depends on` takes effect at once.
 
 #### The notices of an epic
 
-Besides `untrusted-author`, `pr-closed` and `fix-rounds-exhausted`, which mean what they mean for a
-small change, an epic and its steps can get four notices. Each sets `status:needs-human`.
+`untrusted-author`, `needs-app`, `pr-closed` and `fix-rounds-exhausted` mean for an epic what they
+mean for a small change, except that `needs-app` also comes for an epic's app. An epic and its
+steps get three new notices besides them. Each notice sets `status:needs-human`.
 
 - **`needs-app`**, on the epic: the factory cannot tell the app. In the design phase no usable
-  name was given; from the plan phase on, the named app does not exist on `main`. Reply with a
-  line `app: <name>`.
+  name was given; from the plan phase on, the named app does not exist on `main`. A line
+  `app: <name>` from a trusted person, naming an app that exists on `main` (or, for a design, a
+  new name), is what makes it clear. In the design and plan phases, any trusted comment after
+  the notice makes the factory decide the start again: it starts when an app can now be told, and
+  posts the notice again when it cannot. In the steps phase a comment alone clears nothing, and
+  the notice clears when the app can be told, such as after an `app:` line, or when the named
+  app appears on `main`.
 - **`plan-invalid`**, on the epic:
 
   > The factory cannot split this epic into steps: the epic's `PLAN.md` on `main` is missing, or it does not follow `factory/PLAN_FORMAT.md`. `python3 scripts/check_repo.py` names each problem. Merge a fixed `PLAN.md`, and the factory splits it on its next poll.
@@ -808,9 +834,11 @@ small change, an epic and its steps can get four notices. Each sets `status:need
   It is posted once for each new text of the step. When the text changes back to what the step
   issue's body records, the notice no longer counts and the step goes on without a reply.
 
-`needs-app`, `plan-invalid` and `step-blocked` in the steps phase answer no reply and no retry:
-each clears when its cause does, such as after a merge to `PLAN.md`, a reopened step issue or a
-trusted `app:` line.
+In the steps phase `needs-app`, `plan-invalid` and `step-blocked` answer no reply and no retry.
+Each clears when its cause does: `needs-app` when an app can be told (a trusted `app:` line, or
+the app on `main`), `plan-invalid` after a merge that gives `main` a valid `PLAN.md` and one
+directory for the epic, and `step-blocked` after the dropped step's issue is reopened or a merge
+to `PLAN.md` removes the dependency.
 
 #### Ending an epic
 
@@ -829,16 +857,25 @@ again, and the epic shows `status:building`.
   [plan of build step 4](plans/04-epic-pipeline.md#as-built) lists what that run must confirm.
 - After a design that creates a new app merges, the plan needs the app on `main`. When GitHub does
   not list the new app's directory yet, the epic gets `needs-app`; reply with `app: <name>`.
-- A notice that is still the factory's newest comment on the epic is not posted again when its
-  cause comes back after it had cleared (`needs-app`, `plan-invalid`, `step-blocked`). The status
-  label still shows it.
+- A notice that is still the factory's newest comment on the epic is not posted a second time when
+  its cause comes back after it had cleared (`needs-app`, `plan-invalid`, `step-blocked`). The
+  status label still shows it.
+- A step's pull request can still change its epic's `PLAN.md`. Only the `factory-implement` skill
+  forbids it, and nothing checks it, so look at the diff of each step's pull request for it.
+- A start that fails on every poll keeps the factory's one start slot, and no other issue starts.
+  The issue shows its working status although nothing runs. The dispatcher's log names the reason
+  after `failed:`, such as `NotReady: a step this one depends on is not in the head of main the
+  poll saw`. Remove the cause it names, or apply `factory:pause` to the issue so that the next one
+  can start.
 - A `step-changed` notice posted on a pull request is posted once more on the step issue when that
   pull request is closed. A step whose text changes, changes back and then changes to the first
   new text again while it is in progress is not told a second time.
 - A checklist that would make the epic's body longer than GitHub allows (65,536 characters) is not
   written, and then no step of that epic starts until you shorten the body.
-- An issue with more than ten pages of a hundred comments cannot be read. When that is a step
-  issue, its epic's split, summary and steps wait until you close it.
+- An epic or a step issue that stays unreadable (more than a thousand comments is enough, since
+  the factory reads ten pages of a hundred) keeps its finished jobs unpublished. The issue then
+  holds every start in the factory, not only its epic's, until you close it. For a step issue,
+  its epic's split, summary and steps wait too. Removing a label does not help a step issue.
 - Detaching a step issue does not take it out of the epic: the factory attaches an open one again
   and gives it back `factory:step`. A closed one gets a new issue for its step; reopening and
   reattaching the old one then makes it the step's issue again, and the newer issue's pull request
@@ -897,9 +934,10 @@ run ended because ...".
 
 When the subscription's usage limit stops a run, the comment says **waiting for the usage limit**
 and when the run starts again: at the reset time the agent reported, when that lies within the
-next six hours, and otherwise 30 minutes later (`usage_limit_backoff_minutes` in `factory/config.toml`). The
-issue shows `status:queued`, and no run starts anywhere until then. Then the issue starts again
-by itself, in its turn. A second limit in a row edits that comment instead of adding another.
+next six hours, and otherwise 30 minutes later (`usage_limit_backoff_minutes` in
+`factory/config.toml`). The issue shows `status:queued`, and no run starts anywhere until then.
+Then the issue starts again by itself, in its turn. A second limit in a row edits that comment
+instead of adding another.
 
 When GitHub's own rate limit runs out, the dispatcher logs it and waits until the limit resets: at
 least a minute, at most an hour. A GraphQL call that GitHub refuses for its rate limit, which GitHub
@@ -916,9 +954,9 @@ answers with a normal reply and no reset time, counts the same way and waits a m
   between the runner claiming the job and its end, which can take up to the stage's time limit.
   The runner is gone when `systemctl --user status factory-runner.service` shows the service
   inactive, or when `podman ps`, as the runner, lists no container whose name starts with
-  `factory-` while the issue still shows `status:building`. Its job stays running. Restart the runner (`systemctl --user restart factory-runner.service`, as the
-  runner): it records the job as **ended without a result** with the reason `internal`, and
-  `/factory retry` runs it again.
+  `factory-` while the issue still shows `status:building`. Its job stays running. Restart the
+  runner (`systemctl --user restart factory-runner.service`, as the runner): it records the job as **ended without a
+  result** with the reason `internal`, and `/factory retry` runs it again.
 - **An open pull request, `status:building`, and no run or hand-off after a done run.** The checks
   of its head are pending: one of `repository`, `apps` and `review` is missing, cancelled or
   skipped, and no notice says so yet. The pull request's Checks tab shows which; rerun it there.
@@ -937,7 +975,8 @@ answers with a normal reply and no reset time, counts the same way and waits a m
   The usual cause is the dispatcher's own read limits: more than ten pages of comments or events,
   or a page over 10 MB. The other issues go on; this one, and a job it has, waits. Remove the
   flood of comments, or remove the label `factory:fix`; when neither is possible, move the
-  request to a new issue. A step issue that cannot be read holds its whole epic: close it.
+  request to a new issue. An epic or a step issue that cannot be read holds every start in the
+  factory, and a step issue holds its whole epic: close it ("Known limits" of "Epics").
 - **An epic whose plan merged, and no step issues yet.** The factory reads the plan from its
   mirror at the head of `main`, and waits while that head does not yet hold the plan's merge:
   GitHub can show the merge a moment before `main` moves. It goes on by itself, usually within a

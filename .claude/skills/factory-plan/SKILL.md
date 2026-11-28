@@ -11,8 +11,10 @@ This skill serves the `plan` stage (`FACTORY_STAGE=plan`): you turn an epic's me
 step becomes an issue and then one pull request, built by an agent that starts from the step's
 text, the design and the code, with no memory of this run, so each step must say all it means.
 In a factory run (`FACTORY_RUN=1`), `<app>` and `<epic>` below are `app` and `epic` in
-`$FACTORY_JOB_DIR/job.json`, the epic's title is `issue.title` there, and
-`$FACTORY_JOB_DIR/context.md` holds the epic's text and trusted comments.
+`$FACTORY_JOB_DIR/job.json`, and `$FACTORY_JOB_DIR/context.md` holds the epic's text and trusted
+comments. The epic's title is `issue.title` in `job.json` without a leading `Epic: `, which the epic
+form puts on every title: leave that prefix out of the `# Plan:` heading and the pull request's
+title.
 
 When `FACTORY_RUN` is not set, a person started this skill. Ask them which epic issue and which
 app they mean, and read the issue with `gh issue view <number> --comments`, which stands in for
@@ -49,10 +51,12 @@ the finish check and when the factory splits the plan. These are the ones a writ
 - Write no code fence anywhere (three or more backticks or tildes at the start of a line, also
   after `>` or a list marker), no HTML comment (`<!--`) anywhere, and no control character but
   tab.
+- The Overview has at least one line of text and no heading of level 1 or 2: no `## Order` or
+  `# Notes` inside it. A heading of level 3 is allowed there.
 - In the Overview, no line of only `-` or `=` characters, such as `---`; no line that starts with
   `<` followed by a letter, `/`, `!` or `?`; and no link reference definition (`[name]: url`).
-- A plan has at most 30 steps. A step's title has at most 120 characters, the plan's at most 300,
-  and a step's section at most 20,000 characters.
+- A plan has at most 30 steps. A step's title has at most 120 characters, the plan's at most 300
+  characters, and a step's section at most 20,000 characters.
 - Identifiers: a new plan numbers its steps `S1`, `S2`, ... in order and without gaps, and
   `Depends on` is `none` or names earlier steps only. In a change to a plan that is on `main`, an
   identifier is never renamed and never reused: a step added later takes a number above every
@@ -66,8 +70,10 @@ of `main`: run `python3 scripts/check_repo.py --plan-base <plan_base>` the same 
 
 ## Write the plan
 
-Write `PLAN.md` in the same directory as `DESIGN.md`. If a `PLAN.md` is there already, keep the
-identifiers of its steps, as the rules in `factory/PLAN_FORMAT.md` require.
+Write `PLAN.md` in the same directory as `DESIGN.md`. If a `PLAN.md` is on the branch already, from
+an earlier run or in a revise run, keep the identifiers of its steps, so that the reviewer's
+comments keep pointing at the same steps. The format's rules of a change are judged against the
+plan on `main`, not against the branch.
 
 The plan's branch may change only `PLAN.md`, in that directory, as a regular file that is not
 executable. The factory checks every commit of the branch, not only the last, and publishes none

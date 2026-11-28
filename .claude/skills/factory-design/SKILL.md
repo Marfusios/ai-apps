@@ -10,9 +10,11 @@ A new app has no `AGENTS.md` yet; this skill creates it.
 This skill serves the `design` stage (`FACTORY_STAGE=design`): you turn an epic into an
 engineering design, `DESIGN.md`, in one pull request, and write no application code. Once a person
 merges the design, the plan is written from it. In a factory run (`FACTORY_RUN=1`), `<app>` and
-`<epic>` below are `app` and `epic` in `$FACTORY_JOB_DIR/job.json`, the epic's title is
-`issue.title` there, and `$FACTORY_JOB_DIR/context.md` holds the epic's text and trusted comments.
-The factory took the app's name from the epic form's App field or from a trusted `app:` line: the
+`<epic>` below are `app` and `epic` in `$FACTORY_JOB_DIR/job.json`, and
+`$FACTORY_JOB_DIR/context.md` holds the epic's text and trusted comments. The epic's title is
+`issue.title` in `job.json` without a leading `Epic: `, which the epic form puts on every title:
+leave that prefix out of the slug, the `# Design:` heading and the pull request's title. The
+factory took the app's name from the epic form's App field or from a trusted `app:` line: the
 design is for that app, even when it does not exist yet, and for no other.
 
 When `FACTORY_RUN` is not set, a person started this skill. Ask them which epic issue and which
@@ -36,9 +38,9 @@ them when one changes anything but:
 - `apps/README.md`;
 - the app's own `AGENTS.md`, `README.md`, `factory.toml` and `.env.example`;
 - files under `apps/<app>/docs/` whose name ends in `.md`, `.txt`, `.png`, `.jpg`, `.jpeg`, `.gif`,
-  `.webp` or `.svg`, and none whose name, or a directory's, starts with a dot; under
-  `apps/<app>/docs/epics/` only files in the epic's own directory, and never a `PLAN.md`, which
-  the plan stage writes.
+  `.webp` or `.svg` in lower case (`Diagram.PNG` is refused), and none whose name, or a
+  directory's, starts with a dot; under `apps/<app>/docs/epics/` only files in the epic's own
+  directory, and never a `PLAN.md`, which the plan stage writes.
 
 Each file is a regular file that is not executable: no link, no submodule. A diagram goes in as an
 image file or as Markdown. Commit messages may name the epic as `See #<epic>`, but never with a

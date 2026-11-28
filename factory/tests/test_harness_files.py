@@ -290,18 +290,57 @@ class SkillTests(unittest.TestCase):
     def test_the_plan_skill_states_the_rules_of_the_format_a_writer_trips_on(self) -> None:
         text = flowing(SKILLS / "factory-plan" / "SKILL.md")
         for words in (f"at most {plan.MAX_STEPS} steps", f"at most {plan.MAX_TITLE_CHARS} characters",
+                      f"the plan's at most {plan.MAX_PLAN_TITLE_CHARS} characters",
+                      f"at most {plan.MAX_STEP_CHARS:,} characters", "no heading of level 1 or 2",
                       "one line per list item", "no code fence", "no HTML comment", "`---`",
                       "link reference definition", "`S1`, `S2`", "never reused", "`--plan-base`",
                       "only `PLAN.md`", "closing keyword"):
             with self.subTest(words=words):
                 self.assertIn(words, text)
 
+    def test_the_plan_format_and_the_plan_skill_state_what_the_overview_may_hold(self) -> None:
+        steps = ("\n\n## S1: One\n\n- **Depends on:** none\n- **Risk:** low\n- **Scope:** apps/demo\n\n"
+                 "### Acceptance criteria\n\n- It works.\n\n### Verification\n\n- `make check`\n")
+
+        def parsed(overview: str) -> plan.Plan:
+            return plan.parse(f"# Plan: Demo\n\nEpic: #12\n\n## Overview\n\n{overview}{steps}", epic=12)
+
+        for overview in ("Text.\n\n## Order\n\nMore text.", "Text.\n\n# Notes", ""):
+            with self.subTest(overview=overview):
+                self.assertFalse(parsed(overview).ok)
+        self.assertTrue(parsed("Text.\n\n### Order\n\nMore text.").ok)
+        format_file = ROOT / "factory" / "PLAN_FORMAT.md"
+        for path in (format_file, SKILLS / "factory-plan" / "SKILL.md"):
+            for words in ("at least one line", "no heading of level 1 or 2"):
+                with self.subTest(path=path.name, words=words):
+                    self.assertIn(words, flowing(path))
+        self.assertIn("A heading of level 3 or deeper in the Overview is plain text", flowing(format_file))
+
+    def test_the_plan_format_says_where_a_plan_lives_and_how_its_directory_is_named(self) -> None:
+        text = flowing(ROOT / "factory" / "PLAN_FORMAT.md")
+        for words in ("`<issue number>-<slug>`", f"at most {plan.MAX_EPIC_DIRECTORY_CHARS} characters",
+                      "without leading zeros", "single hyphens", "A plan starts with a title"):
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+        self.assertIsNotNone(plan.EPIC_DIRECTORY.fullmatch("12-save-searches"))
+        self.assertIsNone(plan.EPIC_DIRECTORY.fullmatch("012-Save--searches"))
+
+    def test_the_design_and_plan_skills_leave_the_epic_forms_prefix_out_of_the_slug_and_the_headings(self) -> None:
+        for name in ("factory-design", "factory-plan"):
+            with self.subTest(skill=name):
+                self.assertIn("without a leading `Epic: `", flowing(SKILLS / name / "SKILL.md"))
+
+    def test_the_plan_skill_keeps_identifiers_on_a_revise_run_for_the_reviewers_sake(self) -> None:
+        text = flowing(SKILLS / "factory-plan" / "SKILL.md")
+        self.assertIn("so that the reviewer's comments keep pointing at the same steps", text)
+        self.assertNotIn("as the rules in `factory/PLAN_FORMAT.md` require", text)
+
     def test_the_design_skill_names_the_epic_directory_and_what_a_design_may_change(self) -> None:
         text = flowing(SKILLS / "factory-design" / "SKILL.md")
         for words in ("`apps/<app>/docs/epics/<epic>-<slug>/`", f"at most {plan.MAX_EPIC_DIRECTORY_CHARS} characters",
                       "the only directory of the epic", "`apps/README.md`", "`scripts/new_app.py`",
                       "closing keyword", "return `needs_input`", *(f"`{name}`" for name in epics.DESIGN_FILES),
-                      *(f"`{suffix}`" for suffix in epics.DOCUMENT_SUFFIXES)):
+                      *(f"`{suffix}`" for suffix in epics.DOCUMENT_SUFFIXES), "in lower case"):
             with self.subTest(words=words):
                 self.assertIn(words, text)
 
@@ -331,7 +370,8 @@ class ContractTests(unittest.TestCase):
         runner = " ".join(text.partition("\n## For the runner and the dispatcher\n")[2].split())
         self.assertIn("The dispatcher starts runs of all six stages", runner)
         self.assertIn("first live run", runner)
-        self.assertNotIn("not built yet", text)
+        self.assertIn("built and tested offline", runner)
+        self.assertIn("a rehearsal on one small epic", runner)
 
     def test_the_contract_names_every_key_of_the_job_file(self) -> None:
         text = CONTRACT.read_text(encoding="utf-8")
@@ -342,11 +382,29 @@ class ContractTests(unittest.TestCase):
     def test_the_contract_shows_the_lead_of_a_steps_context_and_the_merged_design_section(self) -> None:
         text = flowing(CONTRACT)
         lead = step_lead()
-        for words in (lead[1], *(f"`{heading}`" for heading in step_headings()), f"`{units.NO_STEP_LINE}`",
+        block = CONTRACT.read_text(encoding="utf-8").partition("```text\n")[2].partition("```")[0]
+        for heading in step_headings()[:-1]:
+            with self.subTest(heading=heading):
+                self.assertIn(f"{heading}\n", block)
+        for words in (lead[1], "`## Comments`", f"`{units.NO_STEP_LINE}`",
                       "`## Merged design`", f"`{jobs.design_section('<design path>', '<commit>')[1]}`",
                       f"`{jobs.design_section('', '<commit>')[1]}`"):
             with self.subTest(words=words):
                 self.assertIn(words, text)
+
+    def test_the_contract_names_the_commit_of_a_merged_design_and_the_title_of_a_step_the_plan_lost(self) -> None:
+        text = flowing(CONTRACT)
+        self.assertIn("where `<commit>` is the head of `main` that the dispatcher read", text)
+        self.assertNotIn("where `<commit>` is the run's base", text)
+        self.assertIn(f"`{units.NO_STEP_LINE}` The `title` in `job.json` is then `{jobs.WITHHELD_TITLE}`", text)
+
+    def test_the_contract_defines_a_unit_of_work_where_it_first_uses_the_words(self) -> None:
+        text = flowing(CONTRACT)
+        self.assertIn("its unit of work (an issue with its own comments, work branch and pull requests)", text)
+        self.assertEqual(text.count("unit of work"), 1)
+
+    def test_the_contract_lists_the_document_suffixes_in_lower_case(self) -> None:
+        self.assertIn("in lower case", flowing(CONTRACT))
 
     def test_the_contract_names_the_lead_of_each_kind_of_pull_request(self) -> None:
         text = flowing(CONTRACT)
