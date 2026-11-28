@@ -7,13 +7,19 @@ repeat them at the start of a line: a block quote (`> `) for the summary, the fa
 a review thread, a list item with indented continuation lines for questions, problems and follow-ups. A
 blank line ends every container. The marker is always the last line. When the comment is over GitHub's size
 limit, the already-neutralised questions are cut evenly, then the summary, then the failure reason, each at
-most once. A pull request body starts with the one line GitHub acts on, `Closes #<issue>`.
+most once. A pull request body starts with the lead of its kind, which is the one text GitHub acts on.
+
+The texts of an epic's steps (issue titles and bodies, the epic's checklist section, the summary) are built
+the same way: every value from a plan passes through `textsafe.single_line` exactly once, so nothing in it can
+mention, close, link, show an image, open a tag, add a task box or plant a marker, and the real marker is the
+last line.
 """
 
 import re
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 
-from factory import markers, result, spool, textsafe
+from factory import markers, plan, result, spool, textsafe
 
 OUTCOME_WORDS: Mapping[str, str] = {
     "done": "done",
@@ -84,7 +90,27 @@ _NOTICES: Mapping[str, tuple[str, str]] = {
         "Comment `/factory retry` to start again, or a person takes over the pull request.",
         "failed",
     ),
+    "plan-invalid": (
+        "The factory cannot split this epic into steps: the epic's `PLAN.md` on `main` is missing, or it does not "
+        "follow `factory/PLAN_FORMAT.md`. `python3 scripts/check_repo.py` names each problem. Merge a fixed "
+        "`PLAN.md`, and the factory splits it on its next poll.",
+        "failed",
+    ),
+    "step-blocked": (
+        "The next step of this epic cannot start: a step it depends on was closed without a merged pull request. "
+        "Reopen that step's issue to have it built, or merge a change to `PLAN.md` that removes the dependency.",
+        "failed",
+    ),
+    "step-changed": (
+        "The text of this step in `PLAN.md` on `main` changed, or the step was removed from the plan, while the "
+        "step was in progress. The factory does not guess which version to build. Reply here to have the next run "
+        "build the step from its text on `main`, on this branch; for a removed step, close its issue and its pull "
+        "request instead.",
+        "needs_input",
+    ),
 }
+DIGEST_NOTICES = ("step-changed",)  # the notices whose marker names the digest of the step text they are about
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 
 # A fix or revise run may end done without a commit; the comment says so, since it shows nothing else about it.
 NO_COMMIT_PUSHED = "No commit was pushed, so the branch is unchanged."
@@ -322,15 +348,46 @@ def pull_request_title(title: str) -> str:
     return line if result.has_visible_character(line) else FALLBACK_TITLE
 
 
-def pull_request_body(body: str, issue_number: int, follow_ups: Sequence[Mapping[str, str]]) -> str:
-    """`Closes #<issue>` first, then the neutralised body and the follow-ups; no other reference can act.
+def _positive(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def pull_request_lead(kind: str, issue: int, *, epic: int = 0, step_id: str = "") -> str:
+    """The text GitHub acts on at the top of a pull request: it closes the issue of a fix or a step, never an epic.
+
+    `epic` and `step_id` are needed, and checked, for a step only.
+    """
+    _positive("issue", issue)
+    if kind == "fix":
+        return f"Closes #{issue}"
+    if kind == "step":
+        _positive("epic", epic)
+        _check("step_id", step_id, plan.STEP_ID)
+        return f"Closes #{issue}\n\nStep {step_id} of the plan for #{epic}."
+    if kind == "design":
+        return f"Design for #{issue}. Merging it does not close the epic."
+    if kind == "plan":
+        return f"Plan for #{issue}. Merging it splits the plan into step issues and does not close the epic."
+    raise ValueError("kind is not a kind of pull request")
+
+
+def pull_request_body(
+    body: str,
+    issue_number: int,
+    follow_ups: Sequence[Mapping[str, str]],
+    *,
+    kind: str = "fix",
+    epic: int = 0,
+    step_id: str = "",
+) -> str:
+    """The lead of the kind first, then the neutralised body and the follow-ups; no other reference can act.
 
     Nothing is inserted between the body and the follow-ups: an agent body that leaves a code fence open
     hides only its own follow-ups here, and they are also listed in the run comment.
     """
-    if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number < 1:
-        raise ValueError("issue_number must be a positive integer")
-    parts = [f"Closes #{issue_number}"]
+    parts = [pull_request_lead(kind, issue_number, epic=epic, step_id=step_id)]
     body_text = _neutral(body, BODY_LIMIT)
     if body_text:
         parts.append(body_text)
@@ -368,9 +425,188 @@ def handoff_comment(head: str, verdict: str) -> str:
     return f"{HANDOFF_TEXTS[key]}\n\n{markers.encode({'kind': 'handoff', 'head': head})}"
 
 
-def notice(key: str) -> str:
-    """A fixed comment, with no parameter that could carry text from an issue or a stranger."""
+def notice(key: str, *, digest: str = "") -> str:
+    """A fixed comment, with no parameter that could carry text from an issue or a stranger.
+
+    A notice of `DIGEST_NOTICES` names the digest of the step text it is about in its marker, and needs one of
+    64 lower-case hexadecimal digits; any other notice refuses a digest.
+    """
     if key not in _NOTICES:
-        raise ValueError(f"unknown notice: {key!r}")
+        raise ValueError("unknown notice")
     text, outcome = _NOTICES[key]
-    return f"{text}\n\n{markers.encode({'kind': 'notice', 'key': key, 'outcome': outcome})}"
+    marker: dict[str, object] = {"kind": "notice", "key": key, "outcome": outcome}
+    if key in DIGEST_NOTICES:
+        marker["digest"] = _check("digest", digest, _DIGEST)
+    elif digest != "":
+        raise ValueError("this notice takes no digest")
+    return f"{text}\n\n{markers.encode(marker)}"
+
+
+STEP_TITLE_LIMIT = 120
+STEP_VALUE_LIMIT = 1_000
+CHECKLIST_TITLE_LIMIT = 100
+SUMMARY_TITLE_LIMIT = 100
+CHECKLIST_BEGIN = "<!-- factory:steps:begin -->"
+CHECKLIST_END = "<!-- factory:steps:end -->"
+_REPOSITORY = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*/(?!\.{1,2}\Z)[A-Za-z0-9._-]+")
+_PLAN_PATH = re.compile(
+    r"apps/[a-z0-9]+(?:-[a-z0-9]+)*/docs/epics/" + plan.EPIC_DIRECTORY.pattern + r"/PLAN\.md"
+)
+_BLANK_LINE_END = re.compile(r"\n\r?\n\Z")
+
+
+def _step_id(value: object) -> str:
+    return _check("step_id", value, plan.STEP_ID)
+
+
+def step_title(step: plan.Step) -> str:
+    """`S<n>: ` and the title as one neutral line, within `STEP_TITLE_LIMIT` characters.
+
+    A cut title loses a character to the whitespace collapse after the cut, so the limit asked of
+    `single_line` is one above the room, and the one title that fits it exactly one character too long is
+    clipped.
+    """
+    prefix = f"{_step_id(step.id)}: "
+    room = STEP_TITLE_LIMIT - len(prefix)
+    return (prefix + textsafe.single_line(step.title, room + 1)[:room]).rstrip()
+
+
+def _code_span(text: str) -> str:
+    """The text as a code span whose fence is longer than any backtick run in it, padded where it touches one."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def _value(text: str) -> str:
+    return textsafe.single_line(text, STEP_VALUE_LIMIT)
+
+
+def step_body(step: plan.Step, *, epic: int, repository: str, plan_path: str) -> str:
+    """The body of a step issue: what it mirrors, the step's fields, then the marker that matches the issue to the step.
+
+    A verification command is shown in a code span with as many backticks as it needs, so a command that
+    holds a backtick still ends where it ends. The marker is the last line and the only one `markers.parse`
+    can read.
+    """
+    step_id = _step_id(step.id)
+    _positive("epic", epic)
+    _check("digest", step.digest, _DIGEST)
+    _check("repository", repository, _REPOSITORY)
+    _check("plan_path", plan_path, _PLAN_PATH)
+    mirror = (
+        f"This issue mirrors step `{step_id}` of the plan for epic #{epic}. The plan on `main` is the authority: "
+        f"[{plan_path}](https://github.com/{repository}/blob/main/{plan_path}). The factory rewrites this text "
+        "while the step has not started, and every run of the step reads the step from `PLAN.md` on `main` as it "
+        "is when the run starts."
+    )
+    fields = [
+        f"- Depends on: {_value(', '.join(step.depends_on) or 'none')}",
+        f"- Risk: {_value(step.risk)}",
+        f"- Scope: {_value(step.scope)}",
+    ]
+    criteria = [f"- {_value(text)}" for text in step.criteria]
+    verification = [f"- {_code_span(_value(command))}" for command in step.verification]
+    marker = markers.encode({"kind": "step", "epic": epic, "step": step_id, "digest": step.digest})
+    sections = [mirror, "\n".join(fields), "\n".join(["**Acceptance criteria**", "", *criteria]),
+                "\n".join(["**Verification**", "", *verification]), marker]
+    return "\n\n".join(sections)
+
+
+@dataclass(frozen=True)
+class ChecklistEntry:
+    step_id: str
+    title: str
+    issue: int
+    closed: bool
+
+
+def _flag(name: str, value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be true or false")
+    return value
+
+
+def checklist(entries: Sequence[ChecklistEntry]) -> str:
+    """The checklist section of an epic's body: one item per step, closed ones ticked, the markers around it.
+
+    The only task boxes in it are the factory's own; a title cannot add one.
+    """
+    items = []
+    for entry in entries:
+        box = "x" if _flag("closed", entry.closed) else " "
+        title = textsafe.single_line(entry.title, CHECKLIST_TITLE_LIMIT)
+        items.append(f"- [{box}] {_step_id(entry.step_id)}: {title} (#{_positive('issue', entry.issue)})")
+    return "\n".join([CHECKLIST_BEGIN, "**Steps**, kept by the factory from `PLAN.md` on `main`:", "", *items,
+                      CHECKLIST_END])
+
+
+def _section_span(body: str) -> tuple[int, int] | None:
+    """Where the section stands: from the first begin marker to the first end marker after it.
+
+    When another begin marker stands between them (a stray one a person typed, or one an earlier append left
+    in place) the section starts at the last of them, so that the text of a person between a stray marker and
+    the section is never taken for part of it. Markers count wherever they stand, a code fence included.
+    """
+    first = body.find(CHECKLIST_BEGIN)
+    if first < 0:
+        return None
+    end = body.find(CHECKLIST_END, first + len(CHECKLIST_BEGIN))
+    if end < 0:
+        return None
+    return body.rfind(CHECKLIST_BEGIN, first, end), end + len(CHECKLIST_END)
+
+
+def checklist_of(body: str | None) -> str | None:
+    """The section of an epic's body, or None when it has none; a missing body has none."""
+    span = _section_span(body or "")
+    return None if span is None else (body or "")[span[0]:span[1]]
+
+
+def with_checklist(body: str | None, section: str) -> str:
+    """The body with its section replaced by `section`, or `section` appended after a blank line without one.
+
+    This rewrites text a person wrote, so everything outside the section comes back byte for byte: line
+    endings, a missing final newline, a stray marker. A missing body (GitHub's null) is an empty one.
+    """
+    text = body or ""
+    span = _section_span(text)
+    if span is not None:
+        return text[: span[0]] + section + text[span[1]:]
+    if not text:
+        return section
+    if _BLANK_LINE_END.search(text):
+        separator = ""
+    elif text.endswith("\n"):
+        separator = "\r\n" if text.endswith("\r\n") else "\n"
+    else:
+        separator = "\n\n"
+    return text + separator + section
+
+
+@dataclass(frozen=True)
+class SummaryEntry:
+    step_id: str
+    title: str
+    issue: int
+    pull_request: int
+    merged: bool
+
+
+def _summary_item(entry: SummaryEntry) -> str:
+    head = f"- {_step_id(entry.step_id)}: {textsafe.single_line(entry.title, SUMMARY_TITLE_LIMIT)}: #{_positive('issue', entry.issue)}"
+    if _flag("merged", entry.merged):
+        return f"{head}, pull request #{_positive('pull_request', entry.pull_request)}, merged"
+    return f"{head}, closed without a merged pull request"
+
+
+def epic_summary(entries: Sequence[SummaryEntry]) -> str:
+    """The comment that says every step of an epic is closed; its marker lists the steps with their issues.
+
+    Nothing in it but step titles comes from a plan, and each goes through `single_line` once.
+    """
+    items = [_summary_item(entry) for entry in entries]
+    marker = markers.encode({"kind": "summary", "steps": [[entry.step_id, entry.issue] for entry in entries]})
+    closing = 'A person checks the epic against what it says under "How we will know it works", and closes it.'
+    return "\n\n".join(part for part in ("Every step of this epic is closed.", "\n".join(items), closing, marker) if part)
