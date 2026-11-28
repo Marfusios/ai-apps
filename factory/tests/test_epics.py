@@ -241,6 +241,34 @@ class OutsideScopeTest(unittest.TestCase):
         self.assertEqual(self.outside("plan", [None, PLAN]), [None])
 
 
+class NewAppScaffoldTest(unittest.TestCase):
+    """What `scripts/new_app.py` copies into a new app is what a design may change: a file added to the template
+    without a change to the design scope would make every new app's design refused by the bundle check."""
+
+    TEMPLATE = Path(__file__).resolve().parents[2] / "templates" / "app"
+    APP = "scaffold-app"  # the script copies the files under their own names, filling only their text
+
+    def scaffold_paths(self) -> list[str]:
+        found = sorted(path.relative_to(self.TEMPLATE).as_posix() for path in self.TEMPLATE.rglob("*") if path.is_file())
+        self.assertTrue(found, "the template holds no file")
+        return found
+
+    def test_a_design_may_change_every_file_of_a_new_apps_scaffold_and_the_catalog(self):
+        paths = [f"apps/{self.APP}/{relative}" for relative in self.scaffold_paths()]
+        self.assertEqual(epics.outside_scope("design", self.APP, 12, [*paths, "apps/README.md"]), [])
+
+    def test_each_scaffold_file_passes_the_name_rules_of_the_design_scope(self):
+        for relative in self.scaffold_paths():
+            with self.subTest(relative):
+                parts = relative.split("/")
+                if len(parts) == 1:
+                    self.assertIn(parts[0], epics.DESIGN_FILES)
+                else:
+                    self.assertEqual(parts[0], "docs")
+                    self.assertFalse(any(name.startswith(".") for name in parts[1:]))
+                    self.assertTrue(parts[-1].endswith(epics.DOCUMENT_SUFFIXES))
+
+
 class DocumentsTest(unittest.TestCase):
     def read(self, mirror: FakeMirror, app: str = "alpha", epic: int = 12, commit: str = MAIN) -> EpicDocuments:
         return epics.documents(mirror, commit=commit, app=app, epic=epic)
