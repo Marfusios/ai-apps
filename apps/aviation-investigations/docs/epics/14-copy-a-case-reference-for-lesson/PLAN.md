@@ -10,7 +10,7 @@ S1 builds the case reference as pure text: `placeName` in `web/src/features/case
 
 S2 adds the copying parts, `useCopyText` and `CopyReference`, and puts "Copy reference" on the case page, the first place a reader can use them. The hook and the component come with their first user, so no step leaves unused code on `main`.
 
-S3 adds "Copy references" to Compare, with the tray's order and the not-ready messages, reusing S2's parts unchanged.
+S3 adds "Copy references" to Compare, with the tray's order and the not-ready messages, reusing S2's parts unchanged with its own label, copied message and failure message.
 
 Every decision of the design is built by one of these steps. By the design's own decisions, no step exposes `APP_URL` to the browser, adds the report link's capture date, puts the action in the case drawer over Explore, or changes the case-number "Copy" button, and no step edits the generated fixtures in `web/mock/`.
 
@@ -57,7 +57,7 @@ Every decision of the design is built by one of these steps. By the design's own
 - A second click copies again and the status shows the last click's outcome.
 - The button, its status line and the failure textarea sit inside an element with `data-print="hide"`.
 - `useCopyText` in `web/src/lib/use-copy-text.ts` imports React only and knows nothing about cases, and returns the outcome `idle`, `copied` or `failed` with the failed text, as the design's interface gives it.
-- `CopyReference` in `web/src/features/case/CopyReference.tsx` takes its label, its copied message and a `reference` callback returning `{ text }` or `{ notReady }`, and knows no page; a `notReady` result writes nothing to the clipboard and shows that message in the status line.
+- `CopyReference` in `web/src/features/case/CopyReference.tsx` takes its label, its copied message, its failure message and a `reference` callback returning `{ text }` or `{ notReady }`, and knows no page and no wording of its own; the case page passes "Copy reference", "Reference copied." and "Copy did not work. Select the reference below and copy it.", and a `notReady` result writes nothing to the clipboard and shows that message in the status line.
 - The tests replace `navigator.clipboard` with a `vi.fn` through `Object.defineProperty`, as `tests/web/admin-imports.test.tsx` does, and make no network request outside the MSW mock API.
 - The README's description of the case page names "Copy reference", and the app's `AGENTS.md` module map lists the hook and the component as built.
 
@@ -77,12 +77,12 @@ Every decision of the design is built by one of these steps. By the design's own
 - Compare shows a "Copy references" button after "Copy link" in its tools, inside an element with `data-print="hide"`.
 - On `/compare?cases=SEA08LA057,DFW08TA066`, clicking "Copy references" writes exactly `caseReferences` of those two cases in that order, separated by one blank line, at jsdom's `window.location.origin`, and the status announces "References copied.".
 - After the strips are sorted by date, the copied references still follow the tray's order from the URL's `cases`.
-- When `writeText` rejects, the status announces "Copy did not work. Select the references below and copy them." and the failure textarea holds the whole text.
+- When `writeText` rejects, the status announces "Copy did not work. Select the references below and copy them.", the failure message Compare passes to `CopyReference`, and the failure textarea holds the whole text.
 - While a compared case has not loaded, nothing is written to the clipboard and the status reads `Not copied: <n> case(s) have not loaded yet.`, with the count and noun from `plural` in `web/src/lib/format.ts`.
 - When a compared case cannot be found, nothing is written and the status reads `Not copied: <n> case(s) cannot be found. Remove them from compare, then copy again.`, taking precedence over the other reasons.
 - When a compared case failed to load, nothing is written and the status reads `Not copied: <n> case(s) did not load. Try again on the strip, then copy again.`, taking precedence over a case still loading.
 - Once every compared case has loaded, after a not-ready message, a new click copies all references.
-- `useCopyText` and `CopyReference` are reused unchanged; Compare's existing "Copy link" keeps its behaviour and its existing tests pass.
+- `useCopyText` and `CopyReference` are reused unchanged, Compare passing its own label, copied message and failure message; Compare's existing "Copy link" keeps its behaviour and its existing tests pass.
 - The README's description of Compare names "Copy references", and the app's `AGENTS.md` no longer calls any part of epic #14 planned.
 
 ### Verification
