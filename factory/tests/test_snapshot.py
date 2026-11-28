@@ -744,6 +744,37 @@ class SmallRecordsTest(unittest.TestCase):
     def test_the_branch_of_an_issue(self) -> None:
         self.assertEqual(snapshot.branch_for(12), "factory/fix-12")
 
+    def test_the_branch_of_each_kind_of_work(self) -> None:
+        for kind in ("fix", "design", "plan", "step"):
+            with self.subTest(kind=kind):
+                self.assertEqual(snapshot.branch_for(12, kind), f"factory/{kind}-12")
+
+    def test_the_branch_of_an_unknown_kind_or_an_issue_below_one_is_refused(self) -> None:
+        for number, kind in ((12, "epic"), (12, ""), (12, "fix-1"), (0, "fix"), (-3, "step")):
+            with self.subTest(number=number, kind=kind):
+                with self.assertRaises(ValueError):
+                    snapshot.branch_for(number, kind)
+
+    def test_the_work_branches_of_an_issue(self) -> None:
+        self.assertEqual(snapshot.work_branches(12),
+                         ("factory/fix-12", "factory/design-12", "factory/plan-12", "factory/step-12"))
+
+    def test_the_kind_and_issue_of_a_work_branch(self) -> None:
+        for kind in ("fix", "design", "plan", "step"):
+            with self.subTest(kind=kind):
+                self.assertEqual(snapshot.branch_kind(f"factory/{kind}-12"), (kind, 12))
+
+    def test_a_name_that_is_no_work_branch_has_no_kind(self) -> None:
+        for name in ("factory/fix-0", "factory/step-12x", "main", "", "factory/epic-12", "factory/fix-012",
+                     "factory/fix-12\n", "x/factory/fix-12", "factory/fix-١٢"):
+            with self.subTest(name=name):
+                self.assertIsNone(snapshot.branch_kind(name))
+
+    def test_the_stages_that_open_a_pull_request_map_to_a_work_kind(self) -> None:
+        self.assertEqual(snapshot.STAGE_KINDS,
+                         {"fix_issue": "fix", "design": "design", "plan": "plan", "step": "step"})
+        self.assertEqual((snapshot.EPIC_LABEL, snapshot.STEP_LABEL), ("factory:epic", "factory:step"))
+
 
 if __name__ == "__main__":
     unittest.main()

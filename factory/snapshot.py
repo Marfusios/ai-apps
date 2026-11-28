@@ -9,6 +9,11 @@ from factory.config import Config
 from factory.github_api import GitHub, GitHubError, RateLimited
 
 FIX_LABEL = "factory:fix"
+EPIC_LABEL = "factory:epic"
+STEP_LABEL = "factory:step"
+WORK_KINDS = ("fix", "design", "plan", "step")
+STAGE_KINDS = {"fix_issue": "fix", "design": "design", "plan": "plan", "step": "step"}  # stages that open a pull request
+_WORK_BRANCH = re.compile(r"factory/(fix|design|plan|step)-([1-9][0-9]*)")  # explicit [0-9]: \d accepts other scripts
 HALT_LABEL = "factory:halt"
 DONE_STATUS = "status:done"
 CLOSED_ISSUES_SEEN = 30
@@ -122,8 +127,22 @@ class Snapshot:
     apps: tuple[str, ...]
 
 
-def branch_for(issue_number: int) -> str:
-    return f"factory/fix-{issue_number}"
+def branch_for(issue_number: int, kind: str = "fix") -> str:
+    """The work branch of one kind of unit of an issue's work; a kind or a number that cannot name one is refused."""
+    if kind not in WORK_KINDS or not isinstance(issue_number, int) or issue_number < 1:
+        raise ValueError("a work branch needs a known kind and an issue number of at least 1")
+    return f"factory/{kind}-{issue_number}"
+
+
+def work_branches(issue_number: int) -> tuple[str, ...]:
+    """Every branch the units of an issue's work can use."""
+    return tuple(branch_for(issue_number, kind) for kind in WORK_KINDS)
+
+
+def branch_kind(branch: str) -> tuple[str, int] | None:
+    """The kind and the issue number of a work branch, None for any other name."""
+    match = _WORK_BRANCH.fullmatch(branch)
+    return (match.group(1), int(match.group(2))) if match else None
 
 
 def _objects(items: object) -> list[dict]:

@@ -59,6 +59,21 @@ max_turns = 200
 model = "opus"
 timeout_minutes = 60
 max_turns = 200
+
+[stages.design]
+model = "opus"
+timeout_minutes = 60
+max_turns = 200
+
+[stages.plan]
+model = "opus"
+timeout_minutes = 45
+max_turns = 150
+
+[stages.step]
+model = "opus"
+timeout_minutes = 90
+max_turns = 300
 """
 VALID = TOP + DISPATCHER + REVIEW + AGENT + STAGES
 
@@ -127,9 +142,6 @@ INVALID_SETTINGS = [
     ("toolchain empty string", 'node = ["24"]', 'node = [""]', "agent.toolchains.node"),
     ("no toolchains", '[agent.toolchains]\nnode = ["24"]\n', "", "agent.toolchains"),
     ("stage name", "[stages.fix_issue]", "[stages.bogus]", "stages.bogus"),
-    ("no fix_issue stage", "[stages.fix_issue]", "[stages.plan]", "stages.fix_issue"),
-    ("no fix stage", "[stages.fix]", "[stages.plan]", "stages.fix is required"),
-    ("no revise stage", "[stages.revise]", "[stages.plan]", "stages.revise is required"),
     ("model uppercase", 'model = "opus"', 'model = "Opus"', "stages.fix_issue.model"),
     ("model empty", 'model = "opus"', 'model = ""', "stages.fix_issue.model"),
     ("timeout low", "timeout_minutes = 90", "timeout_minutes = 4", "stages.fix_issue.timeout_minutes"),
@@ -173,9 +185,10 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(dict(agent.toolchains), {"node": ("24",), "python": ("3.11",)})
         stage = config.stages["fix_issue"]
         self.assertEqual((stage.model, stage.timeout_minutes, stage.max_turns), ("opus", 90, 300))
-        for name in ("fix", "revise"):
+        for name, minutes, turns in (("fix", 60, 200), ("revise", 60, 200), ("design", 60, 200),
+                                     ("plan", 45, 150), ("step", 90, 300)):
             stage = config.stages[name]
-            self.assertEqual((stage.model, stage.timeout_minutes, stage.max_turns), ("opus", 60, 200), name)
+            self.assertEqual((stage.model, stage.timeout_minutes, stage.max_turns), ("opus", minutes, turns), name)
 
     def test_label_descriptions_fit_github_limit(self):
         for label in load().labels:
@@ -228,6 +241,17 @@ class ConfigTest(unittest.TestCase):
                 with self.assertRaises(ConfigError) as caught:
                     self.load_text(VALID.replace(old, new))
                 self.assertIn(key, str(caught.exception))
+
+    def test_each_required_stage_is_required(self):
+        for name in ("fix_issue", "fix", "revise", "design", "plan", "step"):
+            with self.subTest(name):
+                header = f"[stages.{name}]\n"
+                start = VALID.index(header)
+                end = VALID.find("\n[", start)
+                text = VALID[:start] + (VALID[end + 1:] if end != -1 else "")
+                with self.assertRaises(ConfigError) as caught:
+                    self.load_text(text)
+                self.assertIn(f"stages.{name} is required", str(caught.exception))
 
     def test_each_settings_table_is_required(self):
         for table, text in (("dispatcher", DISPATCHER), ("review", REVIEW), ("agent", AGENT), ("stages", STAGES)):
