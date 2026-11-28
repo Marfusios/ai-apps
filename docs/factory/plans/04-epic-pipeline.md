@@ -215,7 +215,7 @@ The next step is always computed from the plan on `main`, so changed dependencie
 | Signal | Epic, design or plan phase | Epic, steps phase | Step issue |
 | --- | --- | --- | --- |
 | A trusted reply after a question | the stage that asked starts again | nothing: no notice of this phase asks a question | the stage that asked starts again |
-| `/factory retry` after a failure, `pr-closed` or `fix-rounds-exhausted` | that stage starts again (`fix` at round 1) | starts nothing | that stage starts again |
+| `/factory retry` after a failure, `pr-closed` or `fix-rounds-exhausted` | that stage starts again (`fix` at round 1, and only while a check of the head fails: plan 3's table) | starts nothing | that stage starts again, a `fix` run as on the left |
 | `factory:pause` on the epic | no new run of the epic | no new run of any of its steps | no new run |
 | `factory:pause` on a step issue | | | no new run of that step |
 | `factory:halt` on any open issue | no new run anywhere | no new run anywhere | no new run anywhere |

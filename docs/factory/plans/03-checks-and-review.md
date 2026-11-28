@@ -58,10 +58,11 @@ The table applies to an open pull request with no job, unless the marker is a `f
 | Situation | Action |
 | --- | --- |
 | the marker is `needs_input` from a `fix` or `revise` run, a trusted comment after it | start that stage again (`fix` at round 1) |
-| the marker is a failure from a `fix` or `revise` run, or the `fix-rounds-exhausted` notice, a trusted `/factory retry` after it | start that stage again (`fix` at round 1) |
+| the marker is a failure from a `fix` or `revise` run, or the `fix-rounds-exhausted` notice, a trusted `/factory retry` after it, and for a `fix` run a check of the head has `failed` | start that stage again (`fix` at round 1) |
 | a trusted person's review that requests changes or comments, submitted after the newest revise job was created | start `revise` |
 | a trusted comment whose first line starts with `/factory revise`, written after the newest revise job was created | start `revise` with the rest as the instruction |
 | the marker is `usage_limit` from a `fix` or `revise` run | wait until its time, then start that stage again (`fix` at the same round) |
+| the marker is a failure from a `fix` run, or the `fix-rounds-exhausted` notice, a trusted `/factory retry` after it, and no check of the head has `failed` | no run: the working status, and once the checks have `passed`, `HandOff` under the conditions of the last row |
 | the marker is a question or a failure of a `fix` or `revise` run, or the exhausted notice, and nobody answered | `status:needs-human`, nothing else |
 | the marker is a run that ended `done`; checks for the head `failed`; fewer than `max_fix_rounds` fix rounds behind | start `fix`, round = the marker's round + 1 (round 1 after a `fix_issue` or `revise` run) |
 | the marker is a run that ended `done`; checks `failed`; `max_fix_rounds` rounds behind | notice `fix-rounds-exhausted`, `status:needs-human` |
@@ -72,7 +73,7 @@ After the hand-off marker only the two rows of a person's ask start anything: a 
 
 A person's asks are measured against the newest revise job, not against the last marker, because a review written while a run is in flight is older than that run's marker and would be lost. A job's creation time is the time in its id, which its run marker carries. A review or a command counts when it is strictly later, to the second, than the job of the newest `revise` run marker, or when there is no revise run yet. `decide.reviews_to_answer` and `decide.revise_instruction` give the dispatcher what a revise run must answer: everything since the newest revise job that ended `done`, so a retried run gets what its failed predecessor was given. The host's clock must be kept synchronised with network time. A host clock that runs behind GitHub's makes the review that started a revise run count again until a later job's time passes the review's time. A host clock that runs ahead can make a review written just after a revise run starts go unanswered. GitHub refuses the App's token when the clocks differ by more than a few minutes, which bounds both.
 
-Fix rounds are read from the marker, not counted. A person's restart is round 1, which is how a person's `/factory retry` starts the count again. A `fix` marker without a valid round counts as `max_fix_rounds`, so the factory stops instead of looping.
+Fix rounds are read from the marker, not counted. A person's restart is round 1, which is how a person's `/factory retry` starts the count again. A retry of a fix run reads the head's checks first, because a fix run is given the failed checks and has nothing to do without one: when a person ran a flaky check again and it passed, the retry hands the pull request over instead of starting a run (added after the first live epic, where such a run failed on the same flaky test in its own container). A `fix` marker without a valid round counts as `max_fix_rounds`, so the factory stops instead of looping.
 
 Checks for a head are: `failed` when a check named in `required_checks` ended in failure or timed out; otherwise `pending` when a name in `required_checks` is missing or has not passed; otherwise `passed`. Only required names decide: a helper job that breaks (one matrix job, the job that calls the review model) is covered by the aggregate names `apps` and `review`. A cancelled, skipped or neutral run is neither a failure nor a pass of a required name.
 

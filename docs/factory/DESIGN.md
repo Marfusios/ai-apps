@@ -274,7 +274,7 @@ too vague, or in need of a decision, it returns questions instead and the issue 
 | --- | --- |
 | A submitted review that requests changes or leaves comments | One revise run covering every review not answered yet. |
 | `/factory revise <instruction>` as the first line of a pull request comment | One revise run. The instruction is the rest of that line and every line below it. |
-| `/factory retry` | Rerun the last failed stage; a fix run starts again at round 1. |
+| `/factory retry` | Rerun the last failed stage; a fix run starts again at round 1. When the head's checks have passed since a fix run failed, no run starts and the pull request is handed over. |
 | A reply after a run's questions | The run resumes with the answer. |
 | Approve and merge | The next stage starts. |
 | A merged change to `PLAN.md` | The split follows it (section 6.2). |

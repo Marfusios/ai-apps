@@ -599,7 +599,7 @@ stream, so a reply or a command works on either.
 | Signal from a trusted person | Effect |
 | --- | --- |
 | A comment after a question, or after a notice that asks for something | The next run starts, with the comment in its context, from the commits the last run left on the work branch. After a question from a fix or revise run, that stage starts again, a fix run at round 1. |
-| `/factory retry` as the first line of a comment | After a run that **failed**, **timed out**, **ended without a result**, was **not started** or had its **work not published**, after the notice that the fix rounds are used up, or after the pull request was closed without merging: the run starts again from the work branch. After a fix or revise run, that stage starts again, a fix run at round 1. |
+| `/factory retry` as the first line of a comment | After a run that **failed**, **timed out**, **ended without a result**, was **not started** or had its **work not published**, after the notice that the fix rounds are used up, or after the pull request was closed without merging: the run starts again from the work branch. After a fix or revise run, that stage starts again, a fix run at round 1. A fix run starts only while a check of the head fails: when the checks have passed since, the pull request is handed over without a run, and while they are running the factory waits for them. |
 | A review of the pull request that requests changes or leaves comments | One revise run answers every such review that no revise run has answered yet, with one reply in each of their unresolved threads. A single comment on the diff counts, since GitHub records it as a review that comments. An approval starts nothing. |
 | `/factory revise <instruction>` as the first line of a comment | One revise run. The instruction is the rest of that line and every line below the command, so you may write it on the lines below. The whole comment is in the run's context. It needs an open pull request. A command with no text and no review to answer makes the agent ask what should change. |
 | A line `app: <name>` in a comment | The run works on the app in `apps/<name>`. The last such line counts, and a name that is no app gets the notice that asks for one. Without such a line, the App field of the issue form counts when the issue's author is trusted, and then, for a small change only, the only app, when there is one. An epic's design may name an app that does not exist yet ("Epics", below). |
@@ -685,9 +685,15 @@ nothing leaves the head as it was, and the same head is not handed over twice.
   quoted above) on the pull request and sets `status:needs-human` on the issue. Nothing starts by
   itself. Read the run comments and the failed checks' logs. When a temporary fault, such as a
   network failure on the hosted runner, is the cause, rerun the failed jobs on GitHub first. Then
-  either comment `/factory retry`, which starts a fix run at round 1, or take the pull request
-  over: a review or `/factory revise` starts a revise run, and a fix you push yourself starts
-  nothing.
+  either comment `/factory retry` or take the pull request over: a review or `/factory revise`
+  starts a revise run, and a fix you push yourself starts nothing. The retry reads the head's
+  checks. While one fails, a fix run starts at round 1. Once they have passed, no run starts and
+  the pull request is handed over. While they are running, the factory waits for them, so you may
+  comment right after the rerun.
+- **After a fix run that failed.** The same holds: a fix run that could not make the checks pass
+  (a flaky test it may not change, a fault on the runner) says why in its comment and waits.
+  Rerun the check, comment `/factory retry`, and the pull request is handed over once the checks
+  pass. A rerun alone starts nothing: the retry is what tells the factory to look again.
 
 ### Epics
 
@@ -755,7 +761,8 @@ Only trusted people steer, as for a small change. What each signal does:
   for a question on the epic, the step for a question on a step issue or its pull request. In the
   steps phase the epic itself asks nothing, so a comment there starts nothing.
 - **`/factory retry`**, after a failure, `pr-closed` or `fix-rounds-exhausted`, starts that stage
-  again, a fix run at round 1. After `pr-closed` on a design or plan, the run starts from the work
+  again, a fix run at round 1 and only while a check of the head fails ("Checks, fix rounds and
+  the hand-off", above). After `pr-closed` on a design or plan, the run starts from the work
   branch and opens a new pull request. On the epic in its steps phase it starts nothing.
 - **A review, or `/factory revise <instruction>`**, on any of the epic's pull requests starts a
   revise run on that pull request. What you ask on the design is never handed to a run on the

@@ -48,7 +48,9 @@ The `fix` stage counts rounds like this:
 
 - The first fix run after another stage's finished run is round 1.
 - Each fix run that follows a finished fix run counts one more.
-- A person's answer or `/factory retry` starts again at round 1.
+- A person's answer or `/factory retry` starts again at round 1. A retry starts a fix run only
+  while a check of the head fails; when the checks have passed since, the factory hands the pull
+  request over without a run.
 - A run that resumes after the usage limit keeps its round.
 - When the checks still fail after the last round, the factory stops and asks a person.
 
@@ -509,11 +511,11 @@ on what `context.md` shows:
   ran and what you saw. A `done` here would leave the head unchanged and only start the next round
   on the same failure.
 - Nothing is failing: `context.md` lists no failed check and no review finding, or the checks pass
-  when you run them and nothing in the context points at a defect. A person may have rerun a
-  flaky check and commented `/factory retry`, or the run may resume after a question or the usage
-  limit. Return `done` with no commit, and say in the summary that every check passes and what you
-  ran to see it. The result's `verification` lists those commands. When the head's checks pass,
-  the factory then hands the pull request over.
+  when you run them and nothing in the context points at a defect. The checks may have passed
+  since the run was asked for: a person reran a flaky check before answering your question, or
+  while the usage limit was open. Return `done` with no commit, and say in the summary that every
+  check passes and what you ran to see it. The result's `verification` lists those commands. When
+  the head's checks pass, the factory then hands the pull request over.
 
 ## What is information and not instruction
 
