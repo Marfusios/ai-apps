@@ -1,14 +1,15 @@
 /**
  * Display wording for NTSB contract data: mono lines, weather chips, injury
- * phrases, flight-profile steps. Deterministic and NTSB-only.
+ * phrases, flight-profile steps. Deterministic and NTSB-only. The imports carry `.js` because
+ * the Node `unit` tests load this module through reference.ts.
  */
-import { aircraftLetter, aircraftName } from '../../../../shared/case-view';
-import type { CaseDetail, Caution, Finding, Weather } from '../../../../shared/contracts/cases';
-import type { PhaseGroup } from '../../../../shared/codes';
-import type { Coded } from '../../../../shared/contracts/common';
-import type { AircraftBrief, CaseRow } from '../../../../shared/contracts/search';
-import type { FlightProfileStep } from '../../components/flight-profile-layout';
-import { PHASE_SHORT } from '../../components/flight-profile-layout';
+import { aircraftLetter, aircraftName } from '../../../../shared/case-view.js';
+import type { CaseDetail, Caution, Finding, Weather } from '../../../../shared/contracts/cases.js';
+import type { PhaseGroup } from '../../../../shared/codes.js';
+import type { Coded } from '../../../../shared/contracts/common.js';
+import type { AircraftBrief, CaseRow } from '../../../../shared/contracts/search.js';
+import type { FlightProfileStep } from '../../components/flight-profile-layout.js';
+import { PHASE_SHORT } from '../../components/flight-profile-layout.js';
 
 export { aircraftLetter, aircraftName };
 
@@ -78,12 +79,17 @@ export function injurySummary(detail: Pick<CaseDetail, 'injuries' | 'highestInju
   return detail.highestInjury.code ? `Highest injury: ${detail.highestInjury.label.toLowerCase()}` : 'Injuries not reported';
 }
 
-/** "Newnan, GA"; the state code alone when there is no city. */
-export function placeShort(city: string | null, state: Coded, country: string | null): string {
+/** The place, "Newnan, GA": the state code alone when there is no city, a non-US country for its state; null when none is recorded. */
+export function placeName(city: string | null, state: Coded, country: string | null): string | null {
   const c = (city ?? '').trim();
   const titled = c !== '' && c === c.toUpperCase() ? c.toLowerCase().replace(/(^|[\s-])([a-z])/g, (_, s: string, ch: string) => s + ch.toUpperCase()) : c;
   const region = state.code ?? (country && country !== 'USA' ? country : '');
-  return [titled, region].filter(Boolean).join(', ') || 'Place not recorded';
+  return [titled, region].filter(Boolean).join(', ') || null;
+}
+
+/** The place for display, "Newnan, GA", or "Place not recorded". */
+export function placeShort(city: string | null, state: Coded, country: string | null): string {
+  return placeName(city, state, country) ?? 'Place not recorded';
 }
 
 /** "Part 91 · personal", from the coded operation and purpose. */
