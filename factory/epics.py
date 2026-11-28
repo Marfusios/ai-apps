@@ -195,3 +195,52 @@ def with_documents(snapshot: Snapshot, mirror: Mirror, config: Config) -> Snapsh
                 pass
         issues.append(issue)
     return replace(snapshot, issues=tuple(issues))
+
+
+# The phase of an epic and the stream it reads ----------------------------------------------------------------------
+import re  # noqa: E402  (kept with the code that uses them: this part of the module is added apart from the rest)
+from datetime import datetime, timezone  # noqa: E402
+
+PHASES = ("design", "plan", "steps")
+_GITHUB_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+
+
+def github_time(text: object) -> datetime | None:
+    """A time as GitHub writes it, exactly `YYYY-MM-DDTHH:MM:SSZ` and a real moment; None for anything else."""
+    if not isinstance(text, str) or not _GITHUB_TIME.fullmatch(text):
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def phase(state: EpicState) -> str:
+    """Design until the design pull request is merged, plan until the plan pull request is merged, then steps."""
+    if state.design is None or not state.design.merged:
+        return "design"
+    if state.plan is None or not state.plan.merged:
+        return "plan"
+    return "steps"
+
+
+def phase_view(issue: Issue) -> Issue | None:
+    """The issue with only the comments of its phase's view: those created strictly after the previous phase's merge.
+
+    The design phase sees the whole stream; the plan phase, what came after the design's `merged_at`; the steps
+    phase, what came after the plan's. Both times are parsed strictly (`github_time`), the same second is not
+    after, and a comment whose time does not parse is not in a later phase's view. None when the epic was not read
+    (no state) or when the cut time does not parse: the epic then gets no action in that poll.
+    """
+    state = issue.epic
+    if state is None:
+        return None
+    current = phase(state)
+    if current == "design":
+        return issue
+    previous = state.design if current == "plan" else state.plan
+    cut = github_time(previous.merged_at) if previous is not None else None  # merged: `phase` saw it
+    if cut is None:
+        return None
+    after = tuple(c for c in issue.comments if (created := github_time(c.created_at)) is not None and created > cut)
+    return replace(issue, comments=after)

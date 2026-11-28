@@ -4,15 +4,20 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 
+from factory import epics
 from factory.config import Config, is_trusted
-from factory.jobs import choose_app, is_retry, is_revise
+from factory.epics import github_time
+from factory.jobs import choose_app, choose_epic_app, is_retry, is_revise
 from factory.result import PULL_REQUEST_STAGES
 from factory.spool import JOB_ID, MAX_ROUND
 from factory.snapshot import Bot, Comment, Issue, Marker, PullRequest, Review, Snapshot, checks_state
 
 STATUS_PREFIX = "status:"
 BUILDING = "status:building"
+DESIGN_STATUS = "status:design"
+PLAN_STATUS = "status:plan"
 QUEUED = "status:queued"
 NEEDS_HUMAN = "status:needs-human"
 DONE = "status:done"
@@ -24,7 +29,6 @@ NEEDS_APP_NOTICE = "needs-app"
 JOB_TIME_CHARS = 16  # a job id starts with its creation time, YYYYMMDDTHHMMSSZ
 JOB_TIMESTAMP = re.compile(r"[0-9]{8}T[0-9]{6}Z")
 REVIEW_STATES_THAT_ASK = ("changes_requested", "commented")
-TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
 @dataclass(frozen=True)
@@ -118,7 +122,7 @@ def _trusted_comments_after(issue: Issue, marker: Marker | None, config: Config,
 
 def _retry_time(marker: Marker) -> datetime | None:
     """The marker's `retry_at`, or None when it is missing or not exactly `YYYY-MM-DDTHH:MM:SSZ`."""
-    return _github_time(marker.data.get("retry_at"))
+    return github_time(marker.data.get("retry_at"))
 
 
 def _retry_is_ahead(marker: Marker, now: datetime) -> bool:
@@ -152,7 +156,16 @@ def _close_dead_jobs(jobs: Sequence[JobView], live: set[int]) -> list[Action]:
 
 
 def _closed_issue(issue: Issue) -> list[Action]:
-    """A closed issue shows `status:done` when its pull request is merged, else no status."""
+    """A closed small change shows `status:done` when its pull request is merged, else no status.
+
+    A closed epic keeps `status:done` when it has it and otherwise loses its status label: its pull requests'
+    merges moved its phases and do not say it is done. A step issue (Task 9 gives it its own rule) and a kind this
+    code does not know get nothing.
+    """
+    if issue.kind == "epic":
+        return _status(issue, DONE if DONE in issue.labels else None)
+    if issue.kind != "fix":
+        return []
     merged = issue.pull_request is not None and issue.pull_request.merged
     return _status(issue, DONE if merged else None)
 
@@ -166,17 +179,56 @@ def _is_handled(issue: Issue, config: Config) -> bool:
     return issue.open and not issue.unreadable and _trusted(issue.trigger_actor, config)
 
 
+# Units of work -----------------------------------------------------------------------------------------------------
+# Every row below serves a unit of work: a small change, an epic's design phase or its plan phase. A unit is what
+# differs between them: the stage it starts first (and restarts after a person's reply) and the status it shows
+# while it works. The rows read the unit; there is one copy of each row.
+
+
+@dataclass(frozen=True)
+class _Start:
+    """An issue that wants a run of `stage`; the rules for starts (an app, pause, halt, one job at a time) apply.
+
+    `working` is the status the issue shows from the start on, its unit's.
+    """
+
+    stage: str
+    round: int = 0
+    working: str = BUILDING
+
+
+@dataclass(frozen=True)
+class _Unit:
+    first_stage: str
+    working: str
+
+    def start(self, stage: str | None = None, round: int = 0) -> _Start:
+        """A run of `stage` (the unit's first stage by default) with this unit's working status."""
+        return _Start(stage or self.first_stage, round, self.working)
+
+
+SMALL_CHANGE = _Unit("fix_issue", BUILDING)
+DESIGN = _Unit("design", DESIGN_STATUS)
+PLAN = _Unit("plan", PLAN_STATUS)
+# How each unit chooses the app of a start. An epic's design may name an app that does not exist yet.
+APP_OF_UNIT: dict[str, Callable[[Issue, Sequence[str], Config], str | None]] = {
+    SMALL_CHANGE.first_stage: choose_app,
+    DESIGN.first_stage: partial(choose_epic_app, new_app=True),
+    PLAN.first_stage: partial(choose_epic_app, new_app=False),
+}
+
+
 # Rule 4: the situation table. A row that lets the issue start returns None ----------------------------------------
 
 
-def _job_rows(issue: Issue, jobs: Sequence[JobView]) -> list[Action] | None:
-    """Rows 1 and 2: a finished job is published; a queued or running one means building."""
+def _job_rows(issue: Issue, jobs: Sequence[JobView], unit: _Unit) -> list[Action] | None:
+    """Rows 1 and 2: a finished job is published; a queued or running one shows the unit's working status."""
     own = [job for job in jobs if job.issue == issue.number and job.state != "closed"]
     finished = [job for job in own if job.state == "finished"]
     if finished:
         return [PublishRun(finished[0].job_id, issue.number)]
     if own:
-        return _status(issue, BUILDING)
+        return _status(issue, unit.working)
     return None
 
 
@@ -191,7 +243,7 @@ def _without_marker_rows(issue: Issue, trusted_comments: list[Comment], config: 
     """Rows 4 to 6: an issue the factory has not written to yet, or whose comments from the factory are gone.
 
     Only an open pull request holds the issue back: after one was closed without merging, an issue without a marker
-    is like any other.
+    is like any other. The `untrusted-author` row serves a small change and an epic; a step issue (Task 9) has none.
     """
     if issue.pull_request is not None and issue.pull_request.open:  # no marker, an open pull request exists
         return []
@@ -215,26 +267,18 @@ def _usage_limit_rows(issue: Issue, marker: Marker, now: datetime) -> list[Actio
     return _status(issue, QUEUED) if _retry_is_ahead(marker, now) else None
 
 
-def _done_rows(issue: Issue) -> list[Action]:
+def _done_rows(issue: Issue, unit: _Unit) -> list[Action]:
     """Rows 13 to 15: a finished run follows its pull request; none, or one this table does not know, does nothing."""
     pull = issue.pull_request
     if pull is None:
         return []
     if pull.open:
-        return _status(issue, BUILDING)
+        return _status(issue, unit.working)
     return [PostNotice(issue.number, "pr-closed"), *_status(issue, NEEDS_HUMAN)]
 
 
 # The pull request's life: the table "How a pull request moves" of docs/factory/plans/03-checks-and-review.md --------
 # Each row returns the actions it calls for, a _Start when the issue wants a run, or None when it does not apply.
-
-
-@dataclass(frozen=True)
-class _Start:
-    """An issue that wants a run of `stage`; the rules for starts (an app, pause, halt, one job at a time) apply."""
-
-    stage: str = "fix_issue"
-    round: int = 0
 
 
 @dataclass(frozen=True)
@@ -244,6 +288,7 @@ class _Situation:
     issue: Issue
     pull: PullRequest
     marker: Marker
+    unit: _Unit
     now: datetime
     config: Config
     bot: Bot
@@ -260,11 +305,6 @@ def _parse_time(text: object, pattern: re.Pattern[str], form: str) -> datetime |
         return datetime.strptime(text, form).replace(tzinfo=timezone.utc)
     except ValueError:
         return None
-
-
-def _github_time(text: object) -> datetime | None:
-    """A time as GitHub writes it, `YYYY-MM-DDTHH:MM:SSZ`."""
-    return _parse_time(text, TIMESTAMP, "%Y-%m-%dT%H:%M:%SZ")
 
 
 def _job_time(job: object) -> datetime | None:
@@ -348,7 +388,7 @@ def _asking_reviews(pull: PullRequest, config: Config, since: datetime | None) -
     """Trusted reviews that request changes or comment, submitted strictly after `since`, oldest first."""
     found = []
     for review in pull.reviews:
-        submitted = _github_time(review.submitted_at)
+        submitted = github_time(review.submitted_at)
         if (
             submitted is not None and review.state in REVIEW_STATES_THAT_ASK and is_trusted(review.author, config)
             and (since is None or submitted > since)
@@ -361,7 +401,7 @@ def _revise_requests(issue: Issue, config: Config, bot: Bot, since: datetime | N
     """Trusted `/factory revise` comments created strictly after `since`, oldest first."""
     found = []
     for comment in _trusted_comments_after(issue, None, config, bot):
-        created = _github_time(comment.created_at)
+        created = github_time(comment.created_at)
         if is_revise(comment) is not None and created is not None and (since is None or created > since):
             found.append(comment)
     return found
@@ -401,9 +441,9 @@ def _fix_rounds_done(marker: Marker, config: Config) -> int:
     return _fix_round(marker, config) if _stage(marker) == "fix" else 0
 
 
-def _start_again(stage: str) -> _Start:
+def _start_again(stage: str, unit: _Unit) -> _Start:
     """A person's restart: a fix run begins again at round 1, which is what restarts the count."""
-    return _Start(stage, 1 if stage == "fix" else 0)
+    return unit.start(stage, 1 if stage == "fix" else 0)
 
 
 def _trusted_comments(situation: _Situation) -> list[Comment]:
@@ -413,27 +453,28 @@ def _trusted_comments(situation: _Situation) -> list[Comment]:
 def _answer_to_a_question(situation: _Situation) -> _Start | None:
     stage = _stage_to_restart(situation.marker)
     if stage is not None and situation.marker.outcome == "needs_input" and _trusted_comments(situation):
-        return _start_again(stage)
+        return _start_again(stage, situation.unit)
     return None
 
 
 def _retry_after_a_failure(situation: _Situation) -> _Start | None:
     stage = _stage_to_restart(situation.marker)
     if stage is not None and situation.marker.outcome in RETRYABLE and any(map(is_retry, _trusted_comments(situation))):
-        return _start_again(stage)
+        return _start_again(stage, situation.unit)
     return None
 
 
 def _review_asks_for_changes(situation: _Situation) -> _Start | None:
     """A trusted person's review that no revise run has been started for."""
     since = _newest_revise_job(situation.issue, situation.bot)
-    return _Start("revise") if _asking_reviews(situation.pull, situation.config, since) else None
+    return situation.unit.start("revise") if _asking_reviews(situation.pull, situation.config, since) else None
 
 
 def _revise_command(situation: _Situation) -> _Start | None:
     """A trusted `/factory revise` comment that no revise run has been started for."""
     since = _newest_revise_job(situation.issue, situation.bot)
-    return _Start("revise") if _revise_requests(situation.issue, situation.config, situation.bot, since) else None
+    requests = _revise_requests(situation.issue, situation.config, situation.bot, since)
+    return situation.unit.start("revise") if requests else None
 
 
 def _resume_after_a_usage_limit(situation: _Situation) -> list[Action] | _Start | None:
@@ -442,7 +483,7 @@ def _resume_after_a_usage_limit(situation: _Situation) -> list[Action] | _Start 
         return None
     if _retry_is_ahead(situation.marker, situation.now):
         return _status(situation.issue, QUEUED)
-    return _Start(stage, _fix_round(situation.marker, situation.config) if stage == "fix" else 0)
+    return situation.unit.start(stage, _fix_round(situation.marker, situation.config) if stage == "fix" else 0)
 
 
 def _waiting_for_a_person(situation: _Situation) -> list[Action] | None:
@@ -460,7 +501,7 @@ def _checks(situation: _Situation) -> str:
 def _fix_failed_checks(situation: _Situation) -> _Start | None:
     done = _fix_rounds_done(situation.marker, situation.config)
     if _checks(situation) == "failed" and done < situation.config.dispatcher.max_fix_rounds:
-        return _Start("fix", done + 1)
+        return situation.unit.start("fix", done + 1)
     return None
 
 
@@ -514,23 +555,23 @@ def _table_rows(situation: _Situation) -> list[Action] | _Start | None:
 
 
 def _after_marker_rows(
-    issue: Issue, newest: Marker, now: datetime, config: Config, bot: Bot
+    issue: Issue, newest: Marker, unit: _Unit, now: datetime, config: Config, bot: Bot
 ) -> list[Action] | _Start | None:
     """An open pull request is read by its table first, then by today's rows, both against the same marker."""
     pull = issue.pull_request
     if pull is None or not pull.open:
-        return _todays_rows(issue, newest, now, config, bot)
+        return _todays_rows(issue, newest, unit, now, config, bot)
     marker = _table_marker(issue, newest, config, bot)
     if isinstance(marker, list):  # a `needs-app` notice nobody has answered yet
         return marker
     if marker is None:  # nothing but `needs-app` notices: the first run is still to start
-        return _todays_rows(issue, newest, now, config, bot)
-    found = _table_rows(_Situation(issue, pull, marker, now, config, bot))
-    return found if found is not None else _todays_rows(issue, marker, now, config, bot)
+        return _todays_rows(issue, newest, unit, now, config, bot)
+    found = _table_rows(_Situation(issue, pull, marker, unit, now, config, bot))
+    return found if found is not None else _todays_rows(issue, marker, unit, now, config, bot)
 
 
 def _todays_rows(
-    issue: Issue, marker: Marker, now: datetime, config: Config, bot: Bot
+    issue: Issue, marker: Marker, unit: _Unit, now: datetime, config: Config, bot: Bot
 ) -> list[Action] | _Start | None:
     """The rows of an issue by its marker's outcome, as before a pull request had a life of its own."""
     trusted_after = _trusted_comments_after(issue, marker, config, bot)
@@ -542,25 +583,90 @@ def _todays_rows(
     if outcome == "usage_limit":
         return _usage_limit_rows(issue, marker, now)
     if outcome == "done" or marker.data.get("kind") == "handoff":  # the hand-off follows its pull request like a run
-        return _done_rows(issue)
+        return _done_rows(issue, unit)
     return []  # anything else: an unknown outcome
 
 
-def _open_issue_rows(
-    issue: Issue, jobs: Sequence[JobView], now: datetime, config: Config, bot: Bot
-) -> list[Action] | _Start | None:
-    """What a trusted open issue needs; a _Start, or None for a plain `fix_issue` start, when it wants a run."""
-    from_jobs = _job_rows(issue, jobs)
+@dataclass(frozen=True)
+class _Wants:
+    """An issue that wants a run: the run, and the unit whose rules (its app, its status) the start follows."""
+
+    start: _Start
+    unit: _Unit
+
+
+Rows = list[Action] | _Wants
+
+
+def _job_and_settling_rows(issue: Issue, jobs: Sequence[JobView], unit: _Unit, bot: Bot) -> list[Action] | None:
+    """Rows 1 to 3 of any unit: its job, finished or live, and a job closed so lately that its marker is not listed."""
+    from_jobs = _job_rows(issue, jobs, unit)
     if from_jobs is not None:
         return from_jobs
     if _is_settling(issue, jobs, bot):  # a closed job whose marker is not visible yet: do nothing this poll
         return []
+    return None
+
+
+def _marker_rows(
+    issue: Issue, view: Issue, unit: _Unit, now: datetime, config: Config, bot: Bot
+) -> list[Action] | _Wants:
+    """The rows by the newest marker of `view`; `issue` is the whole stream, which still answers who has spoken.
+
+    A unit without a marker, or whose marker lets it start, wants a run of its first stage.
+    """
+    marker = _last_marker(view, bot)
+    if marker is None:
+        rows = _without_marker_rows(view, _trusted_comments_after(issue, None, config, bot), config)
+    else:
+        rows = _after_marker_rows(view, marker, unit, now, config, bot)
+    if rows is None:
+        return _Wants(unit.start(), unit)
+    return _Wants(rows, unit) if isinstance(rows, _Start) else rows
+
+
+def _small_change_rows(issue: Issue, jobs: Sequence[JobView], now: datetime, config: Config, bot: Bot) -> Rows:
+    """What a trusted open small change needs: its stream is the issue and its open pull request."""
+    early = _job_and_settling_rows(issue, jobs, SMALL_CHANGE, bot)
+    if early is not None:
+        return early
     if issue.pull_request is not None and issue.pull_request.merged:  # its pull request is merged
         return _status(issue, DONE)
-    marker = _last_marker(issue, bot)
-    if marker is None:
-        return _without_marker_rows(issue, _trusted_comments_after(issue, None, config, bot), config)
-    return _after_marker_rows(issue, marker, now, config, bot)
+    return _marker_rows(issue, issue, SMALL_CHANGE, now, config, bot)
+
+
+def _steps_phase_rows(issue: Issue) -> Rows:
+    """The rows of an epic in its steps phase: Task 9 of the epic pipeline plan fills them. None until then."""
+    return []
+
+
+def _epic_rows(issue: Issue, jobs: Sequence[JobView], now: datetime, config: Config, bot: Bot) -> Rows:
+    """What a trusted open epic needs, by its phase (see `epics.phase`).
+
+    In its design or plan phase the epic is a unit of work like a small change, read in its phase's view of the
+    stream: the marker and the replies are those of the phase. An epic whose view cannot be cut gets no action.
+    """
+    state = issue.epic
+    if state is None:
+        return []
+    phase = epics.phase(state)
+    if phase == "steps":
+        return _steps_phase_rows(issue)
+    view = epics.phase_view(issue)
+    if view is None:  # the previous phase's merge time does not parse
+        return []
+    unit = DESIGN if phase == "design" else PLAN
+    early = _job_and_settling_rows(issue, jobs, unit, bot)
+    return early if early is not None else _marker_rows(issue, view, unit, now, config, bot)
+
+
+def _open_issue_rows(issue: Issue, jobs: Sequence[JobView], now: datetime, config: Config, bot: Bot) -> Rows:
+    """What a trusted open issue needs, by its kind. A step issue (Task 9) and an unknown kind get no rows."""
+    if issue.kind == "fix":
+        return _small_change_rows(issue, jobs, now, config, bot)
+    if issue.kind == "epic":
+        return _epic_rows(issue, jobs, now, config, bot)
+    return []
 
 
 # Rules 5 to 7 -----------------------------------------------------------------------------------------------------
@@ -591,9 +697,11 @@ def _starts_blocked(
             or _usage_limit_ahead(snapshot, now, config, bot))
 
 
-def _wants_to_start(issue: Issue, snapshot: Snapshot, config: Config) -> tuple[list[Action], str | None]:
+def _wants_to_start(
+    issue: Issue, snapshot: Snapshot, config: Config, unit: _Unit
+) -> tuple[list[Action], str | None]:
     """The actions of an issue that wants to start, and its app when it still does after rules 5 and 6."""
-    app = choose_app(issue, snapshot.apps, config)
+    app = APP_OF_UNIT[unit.first_stage](issue, snapshot.apps, config)
     if app is None:  # rule 5
         return [PostNotice(issue.number, "needs-app"), *_status(issue, NEEDS_HUMAN)], None
     if PAUSE_LABEL in issue.labels:  # rule 6
@@ -617,9 +725,9 @@ def decide(snapshot: Snapshot, jobs: Sequence[JobView], now: datetime, config: C
         if not _is_handled(issue, config):  # rule 3
             continue
         rows = _open_issue_rows(issue, jobs, now, config, bot)
-        if rows is None or isinstance(rows, _Start):
-            wanted = rows or _Start()
-            rows, app = _wants_to_start(issue, snapshot, config)
+        if isinstance(rows, _Wants):
+            wanted = rows.start
+            rows, app = _wants_to_start(issue, snapshot, config, rows.unit)
             if app is not None:
                 app_of[issue.number] = (app, wanted)
         pending.append((issue, rows))
@@ -630,7 +738,7 @@ def decide(snapshot: Snapshot, jobs: Sequence[JobView], now: datetime, config: C
         actions += rows
         if issue.number == first:
             app, wanted = app_of[issue.number]
-            actions += [*_status(issue, BUILDING), StartJob(issue.number, app, wanted.stage, wanted.round)]
+            actions += [*_status(issue, wanted.working), StartJob(issue.number, app, wanted.stage, wanted.round)]
         elif issue.number in app_of:
             actions += _status(issue, QUEUED)
     return actions

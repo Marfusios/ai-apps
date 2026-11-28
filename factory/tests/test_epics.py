@@ -10,7 +10,7 @@ from factory import config as factory_config
 from factory import epics, plan
 from factory.gitops import GitError, GitOutputTooLarge, MirrorReader
 from factory.tests.gitrepo import Repo
-from factory.snapshot import EpicDocuments, EpicState, Issue, PullRequest, Snapshot
+from factory.snapshot import Comment, EpicDocuments, EpicState, Issue, PullRequest, Snapshot
 
 CONFIG = factory_config.load()
 MAIN = "a" * 40
@@ -400,6 +400,87 @@ class RealMirrorTest(unittest.TestCase):
             self.assertTrue(epics.documents(mirror, commit=sha, app="alpha", epic=12).plan.ok)
             linked = epics.documents(mirror, commit=sha, app="alpha", epic=13)
             self.assertEqual(linked, EpicDocuments(sha, f"{ROOT}/13-link", None, ""))
+
+
+DESIGN_MERGED_AT = "2026-01-01T10:30:00Z"
+PLAN_MERGED_AT = "2026-01-01T12:30:00Z"
+
+
+def merged_pull(number: int, merged_at: str) -> PullRequest:
+    return replace(pull(number), merged_at=merged_at)
+
+
+def comment_at(id: int, created_at: str) -> Comment:
+    return Comment(id, "Marfusios", 1, created_at, f"comment {id}")
+
+
+def stream_epic(state: EpicState | None, *comments: Comment) -> Issue:
+    return replace(epic_issue(state=state), comments=comments)
+
+
+class PhaseTest(unittest.TestCase):
+    def test_an_epic_is_in_the_design_phase_until_its_design_pull_request_is_merged(self):
+        self.assertEqual(epics.PHASES, ("design", "plan", "steps"))
+        for design in (None, pull(1, merged=False)):
+            with self.subTest(design=design):
+                self.assertEqual(epics.phase(EpicState(design, None)), "design")
+
+    def test_then_in_the_plan_phase_until_its_plan_pull_request_is_merged(self):
+        for plan_pull in (None, pull(2, merged=False)):
+            with self.subTest(plan_pull=plan_pull):
+                self.assertEqual(epics.phase(EpicState(pull(1), plan_pull)), "plan")
+
+    def test_then_in_the_steps_phase(self):
+        self.assertEqual(epics.phase(EpicState(pull(1), pull(2))), "steps")
+
+    def test_a_merged_plan_pull_request_does_not_skip_the_design_phase(self):
+        self.assertEqual(epics.phase(EpicState(pull(1, merged=False), pull(2))), "design")
+        self.assertEqual(epics.phase(EpicState(None, pull(2))), "design")
+
+
+class PhaseViewTest(unittest.TestCase):
+    BEFORE = comment_at(1, "2026-01-01T10:00:00Z")
+    SAME_SECOND = comment_at(2, DESIGN_MERGED_AT)
+    AFTER = comment_at(3, "2026-01-01T10:30:01Z")
+    LATER = comment_at(4, "2026-01-01T13:00:00Z")
+    ALL = (BEFORE, SAME_SECOND, AFTER, LATER)
+
+    def view(self, state: EpicState | None, *comments: Comment) -> Issue | None:
+        return epics.phase_view(stream_epic(state, *comments))
+
+    def test_the_design_phase_sees_the_whole_stream(self):
+        original = stream_epic(EpicState(pull(1, merged=False), None), *self.ALL)
+        self.assertEqual(epics.phase_view(original), original)
+
+    def test_the_plan_phase_sees_the_comments_strictly_after_the_design_merge(self):
+        state = EpicState(merged_pull(1, DESIGN_MERGED_AT), pull(2, merged=False))
+        self.assertEqual(self.view(state, *self.ALL).comments, (self.AFTER, self.LATER))
+
+    def test_the_view_keeps_everything_but_the_comments(self):
+        state = EpicState(merged_pull(1, DESIGN_MERGED_AT), pull(2, merged=False))
+        original = stream_epic(state, *self.ALL)
+        self.assertEqual(epics.phase_view(original), replace(original, comments=(self.AFTER, self.LATER)))
+
+    def test_a_comment_whose_time_does_not_parse_is_not_in_a_later_phases_view(self):
+        state = EpicState(merged_pull(1, DESIGN_MERGED_AT), None)
+        odd = [comment_at(9, text) for text in ("", "yesterday", "2026-01-01 11:00:00", "2026-01-01T11:00:00+00:00")]
+        self.assertEqual(self.view(state, *odd, self.AFTER).comments, (self.AFTER,))
+
+    def test_a_cut_time_that_does_not_parse_gives_no_view(self):
+        for merged_at in ("", "2026-01-01 10:30:00", "2026-01-01T10:30:00+00:00", "2026-13-01T10:30:00Z", "x"):
+            with self.subTest(merged_at=merged_at):
+                self.assertIsNone(self.view(EpicState(merged_pull(1, merged_at), None), *self.ALL))
+
+    def test_the_steps_phase_sees_the_comments_after_the_plan_merge(self):
+        state = EpicState(merged_pull(1, DESIGN_MERGED_AT), merged_pull(2, PLAN_MERGED_AT))
+        after_plan = comment_at(6, "2026-01-01T12:30:01Z")
+        view = self.view(state, self.BEFORE, self.AFTER, comment_at(5, PLAN_MERGED_AT), after_plan)
+        self.assertEqual(view.comments, (after_plan,))
+        odd_plan = EpicState(merged_pull(1, DESIGN_MERGED_AT), merged_pull(2, ""))
+        self.assertIsNone(self.view(odd_plan, *self.ALL))
+
+    def test_an_issue_without_epic_state_has_no_view(self):
+        self.assertIsNone(epics.phase_view(stream_epic(None, self.BEFORE)))
 
 
 if __name__ == "__main__":

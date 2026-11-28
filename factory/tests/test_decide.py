@@ -7,10 +7,10 @@ from datetime import datetime, timezone
 from factory import config as factory_config
 from factory import compose, markers
 from factory.decide import (
-    CloseJob, HandOff, JobView, PostNotice, PublishRun, SetStatus, StartJob, decide, reviews_to_answer,
-    revise_instruction,
+    DESIGN_STATUS, PLAN_STATUS, CloseJob, HandOff, JobView, PostNotice, PublishRun, SetStatus, StartJob, decide,
+    reviews_to_answer, revise_instruction,
 )
-from factory.snapshot import Bot, Check, Comment, Issue, PullRequest, Review, Snapshot
+from factory.snapshot import Bot, Check, Comment, EpicState, Issue, PullRequest, Review, Snapshot
 
 CONFIG = factory_config.load()
 BOT = Bot("mk-factory[bot]", 4242)
@@ -933,6 +933,466 @@ class DescribeTest(unittest.TestCase):
         self.assertIn("status:building", SetStatus(12, BUILDING, (QUEUED,)).describe())
         self.assertIn("#12", PostNotice(12, "needs-app").describe())
         self.assertIn("needs-app", PostNotice(12, "needs-app").describe())
+
+
+# An epic in its design and plan phases ----------------------------------------------------------------------------
+
+MERGED_AT = "2026-01-01T10:30:00Z"  # when the design pull request merged: the plan phase's view starts after it
+LATER = "2026-01-01T11:00:00Z"  # a comment of a phase's own view
+APP_FORM = "### App\n\ndemo\n"
+NEW_APP_FORM = "### App\n\nbrand-new\n"
+
+
+def merged(number: int = 5, merged_at: str = MERGED_AT) -> PullRequest:
+    return PullRequest(number, False, True, f"https://github.com/owner/repo/pull/{number}", merged_at=merged_at)
+
+
+def plan_checks_pull(state: str) -> PullRequest:
+    return dataclasses.replace(checks_pull(state), number=6)
+
+
+def current_pull(design: PullRequest | None, plan: PullRequest | None) -> PullRequest | None:
+    """The epic's current pull request as the snapshot gives it."""
+    if design is None or not design.merged:
+        return design
+    return None if plan is not None and plan.merged else plan
+
+
+def epic_issue(
+    number: int = 12, *, design: PullRequest | None = None, plan: PullRequest | None = None, body: str = APP_FORM,
+    author: str = "Marfusios", trigger: str | None = "Marfusios", open: bool = True,
+    labels: tuple[str, ...] = ("factory:epic",), comments: tuple[Comment, ...] = (),
+) -> Issue:
+    return dataclasses.replace(
+        issue(number, author=author, open=open, labels=labels, trigger=trigger, comments=comments,
+              pull=current_pull(design, plan)),
+        body=body, kind="epic", epic=EpicState(design, plan),
+    )
+
+
+def in_view(*comments: Comment) -> tuple[Comment, ...]:
+    """The comments as written in the plan phase's view: after the design's merge."""
+    return tuple(dataclasses.replace(c, created_at=LATER) for c in comments)
+
+
+class EpicRows:
+    """The rows of "An epic in the design and plan phases", read in each phase's own view.
+
+    A subclass sets the phase: its first stage, its working status and how its epic and its open pull request look.
+    """
+
+    stage: str
+    status: str
+
+    def epic(self, *comments: Comment, pull: PullRequest | None = None, **options) -> Issue:
+        raise NotImplementedError
+
+    def open_pull(self, state: str = "pending") -> PullRequest:
+        raise NotImplementedError
+
+    def starts(self, stage: str | None = None, round: int = 0) -> list:
+        return [SetStatus(12, self.status, ()), StartJob(12, "demo", stage or self.stage, round)]
+
+    def own(self, id: int, outcome: str = "done", **options) -> Comment:
+        return stage_comment(id, self.stage, outcome, **options)
+
+    def working(self, *comments: Comment, pull: PullRequest | None = None) -> Issue:
+        """The epic as the rows leave it while its pull request is in flight: the working status already shown."""
+        return self.epic(*comments, pull=pull, labels=("factory:epic", self.status))
+
+    def test_a_fresh_trusted_epic_starts_the_phases_first_stage(self):
+        self.assertEqual(run(self.epic()), self.starts())
+
+    def test_a_label_from_an_untrusted_actor_does_nothing(self):
+        self.assertEqual(run(self.epic(trigger="stranger")), [])
+        self.assertEqual(run(self.epic(trigger=None)), [])
+
+    def test_an_untrusted_author_gets_the_notice_and_a_trusted_restatement_starts(self):
+        stranger = self.epic(author="stranger")
+        self.assertEqual(run(stranger), [PostNotice(12, "untrusted-author"), SetStatus(12, NEEDS_HUMAN, ())])
+        self.assertEqual(run(self.epic(comment(2, "app: demo"), author="stranger")), self.starts())
+        outsider = self.epic(comment(2, "app: demo", author="other"), author="stranger")
+        self.assertEqual(run(outsider), [PostNotice(12, "untrusted-author"), SetStatus(12, NEEDS_HUMAN, ())])
+
+    def test_no_marker_and_an_open_pull_request_does_nothing(self):
+        self.assertEqual(run(self.epic(pull=self.open_pull())), [])
+
+    def test_a_finished_job_is_published_even_when_halted_or_paused(self):
+        job = JobView("j", 12, "finished")
+        self.assertEqual(run(self.epic(), jobs=[job], halted=True), [PublishRun("j", 12)])
+        paused = self.epic(labels=("factory:epic", "factory:pause"))
+        self.assertEqual(run(paused, jobs=[job]), [PublishRun("j", 12)])
+
+    def test_a_queued_or_running_job_shows_the_phases_working_status_once(self):
+        job = JobView("j", 12, "running")
+        self.assertEqual(run(self.epic(), jobs=[job]), [SetStatus(12, self.status, ())])
+        self.assertEqual(run(self.working(), jobs=[job]), [])
+
+    def test_a_closed_job_whose_marker_is_not_visible_yet_means_no_actions(self):
+        closed = JobView(JOB1, 12, "closed")
+        self.assertEqual(run(self.epic(), jobs=[closed]), [])
+        self.assertEqual(run(self.epic(), issue(13), jobs=[closed]), [SetStatus(13, QUEUED, ())])
+        seen = self.epic(self.own(3, "needs_input", job_id=JOB1))
+        self.assertEqual(run(seen, jobs=[closed]), HUMAN_12)
+
+    def test_done_with_an_open_pull_request_keeps_the_working_status(self):
+        pr = self.open_pull()
+        self.assertEqual(run(self.epic(self.own(3), pull=pr)), [SetStatus(12, self.status, ())])
+        self.assertEqual(run(self.working(self.own(3), pull=pr)), [])
+
+    def test_a_failed_check_starts_fix_at_round_one_and_then_the_next_round(self):
+        failed = self.open_pull("failed")
+        self.assertEqual(run(self.epic(self.own(3), pull=failed)), self.starts("fix", 1))
+        self.assertEqual(run(self.epic(stage_comment(3, "fix", round=2), pull=failed)), self.starts("fix", 3))
+
+    def test_the_last_fix_round_ends_in_the_notice(self):
+        actions = run(self.epic(stage_comment(3, "fix", round=3), pull=self.open_pull("failed")))
+        self.assertEqual(actions, [PostNotice(12, "fix-rounds-exhausted"), SetStatus(12, NEEDS_HUMAN, ())])
+        history = (stage_comment(3, "fix", round=3), notice_comment(4, "fix-rounds-exhausted"), comment(5, "/factory retry"))
+        self.assertEqual(run(self.epic(*history, pull=self.open_pull("failed"))), self.starts("fix", 1))
+
+    def test_passing_checks_hand_the_pull_request_over_and_the_epic_keeps_its_status(self):
+        passed = self.open_pull("passed")
+        self.assertEqual(run(self.working(self.own(3), pull=passed)), [HandOff(12)])
+        handed = self.working(self.own(3), handoff_comment(4), pull=passed)
+        self.assertEqual(run(handed), [])
+        self.assertEqual(run(self.epic(self.own(3), handoff_comment(4), pull=passed)), [SetStatus(12, self.status, ())])
+
+    def test_a_review_after_the_hand_off_starts_revise_and_the_command_too(self):
+        asked = dataclasses.replace(self.open_pull("passed"), reviews=(review("changes_requested", at=LATER),))
+        self.assertEqual(run(self.epic(self.own(3), handoff_comment(4), pull=asked)), self.starts("revise"))
+        pr = self.open_pull("passed")
+        command = (self.own(3), handoff_comment(4), comment(5, "/factory revise tidy"))
+        self.assertEqual(run(self.epic(*command, pull=pr)), self.starts("revise"))
+
+    def test_a_question_waits_for_a_trusted_reply_and_the_reply_starts_the_stage_again(self):
+        self.assertEqual(run(self.epic(self.own(3, "needs_input"))), HUMAN_12)
+        self.assertEqual(run(self.epic(self.own(3, "needs_input"), comment(4, "hi", author="stranger"))), HUMAN_12)
+        self.assertEqual(run(self.epic(self.own(3, "needs_input"), comment(4))), self.starts())
+
+    def test_a_question_of_the_phases_stage_with_an_open_pull_request_starts_the_stage_again(self):
+        asked = self.epic(self.own(3, "needs_input"), comment(4), pull=self.open_pull("failed"))
+        self.assertEqual(run(asked), self.starts())
+
+    def test_a_question_of_a_fix_or_revise_run_restarts_that_stage(self):
+        pr = self.open_pull("failed")
+        self.assertEqual(run(self.epic(stage_comment(3, "fix", "needs_input", round=2), comment(4), pull=pr)),
+                         self.starts("fix", 1))
+        self.assertEqual(run(self.epic(stage_comment(3, "revise", "needs_input"), comment(4), pull=pr)),
+                         self.starts("revise"))
+
+    def test_a_failure_waits_for_a_retry_and_the_retry_starts_the_stage_again(self):
+        for outcome in ("failed", "timeout", "crashed", "refused", "rejected"):
+            with self.subTest(outcome=outcome):
+                self.assertEqual(run(self.epic(self.own(3, outcome))), HUMAN_12)
+                self.assertEqual(run(self.epic(self.own(3, outcome), comment(4, "thanks"))), HUMAN_12)
+                self.assertEqual(run(self.epic(self.own(3, outcome), comment(4, "/factory retry"))), self.starts())
+
+    def test_a_failure_of_a_fix_or_revise_run_is_retried_as_that_stage(self):
+        pr = self.open_pull("failed")
+        retry = comment(4, "/factory retry")
+        self.assertEqual(run(self.epic(stage_comment(3, "fix", "failed", round=2), retry, pull=pr)), self.starts("fix", 1))
+        self.assertEqual(run(self.epic(stage_comment(3, "revise", "timeout"), retry, pull=pr)), self.starts("revise"))
+
+    def test_a_usage_limit_waits_for_its_time_and_a_fix_run_keeps_its_round(self):
+        self.assertEqual(run(self.epic(self.own(3, "usage_limit", retry_at=FUTURE))), QUEUED_12)
+        self.assertEqual(run(self.epic(self.own(3, "usage_limit", retry_at=PAST))), self.starts())
+        resumed = self.epic(stage_comment(3, "fix", "usage_limit", round=2, retry_at=PAST), pull=self.open_pull("failed"))
+        self.assertEqual(run(resumed), self.starts("fix", 2))
+
+    def test_a_closed_pull_request_gets_the_notice_and_a_retry_starts_the_stage_again(self):
+        closed = dataclasses.replace(self.open_pull(), open=False)
+        notice = [PostNotice(12, "pr-closed"), SetStatus(12, NEEDS_HUMAN, ())]
+        self.assertEqual(run(self.epic(self.own(3), pull=closed)), notice)
+        after = (self.own(3), notice_comment(4, "pr-closed"))
+        self.assertEqual(run(self.epic(*after, pull=closed)), HUMAN_12)
+        self.assertEqual(run(self.epic(*after, comment(5, "/factory retry"), pull=closed)), self.starts())
+
+    def test_a_run_that_ended_done_without_a_pull_request_and_an_unknown_marker_do_nothing(self):
+        self.assertEqual(run(self.epic(self.own(3))), [])
+        for outcome in ("mystery", "published"):
+            with self.subTest(outcome=outcome):
+                self.assertEqual(run(self.epic(odd_run_comment(3, outcome, stage=self.stage))), [])
+        self.assertEqual(run(self.epic(odd_marker_comment(3, {"job": "x"}))), [])
+
+    def test_a_missing_app_asks_once_and_a_reply_naming_it_starts_the_stage(self):
+        no_app = {"body": "A body"}
+        apps = ("alpha", "beta")
+        self.assertEqual(run(self.epic(**no_app), apps=apps), [PostNotice(12, "needs-app"), SetStatus(12, NEEDS_HUMAN, ())])
+        asked = (notice_comment(3, "needs-app"),)
+        self.assertEqual(run(self.epic(*asked, **no_app), apps=apps), HUMAN_12)
+        named = self.epic(*asked, comment(4, "app: beta"), **no_app)
+        self.assertEqual(run(named, apps=apps), [SetStatus(12, self.status, ()), StartJob(12, "beta", self.stage)])
+
+    def test_pause_halt_a_live_job_and_a_usage_limit_hold_a_start_back(self):
+        paused = self.epic(labels=("factory:epic", "factory:pause"))
+        self.assertEqual(run(paused), QUEUED_12)
+        self.assertEqual(run(self.epic(), halted=True), QUEUED_12)
+        self.assertEqual(run(self.epic(), issue(13), jobs=[JobView("j", 13, "running")]),
+                         [*QUEUED_12, SetStatus(13, BUILDING, ())])
+        waiting = with_marker(13, "usage_limit", retry_at=FUTURE)
+        self.assertEqual(run(self.epic(), waiting)[:1], QUEUED_12)
+
+    def test_a_settling_job_of_another_issue_holds_a_start_back(self):
+        lagging = issue(13, comments=(marker_comment(3, "needs_input"),))
+        self.assertEqual(run(self.epic(), lagging, jobs=[JobView("j", 13, "closed")]), QUEUED_12)
+
+    def test_an_epic_and_a_small_change_start_in_the_order_of_their_numbers(self):
+        self.assertEqual(run(self.epic(), issue(13)), [*self.starts(), SetStatus(13, QUEUED, ())])
+        small_first = run(issue(11), self.epic())
+        self.assertEqual(small_first, [SetStatus(11, BUILDING, ()), StartJob(11, "demo"), *QUEUED_12])
+
+    def test_a_paused_epic_does_not_hold_back_the_next_issue(self):
+        paused = self.epic(labels=("factory:epic", "factory:pause"))
+        self.assertEqual(run(paused, issue(13)), [*QUEUED_12, SetStatus(13, BUILDING, ()), StartJob(13, "demo")])
+
+    def test_an_epic_that_waits_for_a_person_does_not_take_the_start_slot(self):
+        waiting = self.epic(self.own(3, "failed"))
+        self.assertEqual(run(waiting, issue(13)), [*HUMAN_12, SetStatus(13, BUILDING, ()), StartJob(13, "demo")])
+
+    def test_decide_is_deterministic(self):
+        epic = self.epic(self.own(3, "needs_input"), comment(4))
+        self.assertEqual(run(epic, issue(13)), run(epic, issue(13)))
+
+
+class EpicDesignRowsTest(EpicRows, unittest.TestCase):
+    stage, status = "design", "status:design"
+
+    def epic(self, *comments, pull=None, **options):
+        return epic_issue(design=pull, comments=in_view(*comments), **options)
+
+    def open_pull(self, state="pending"):
+        return checks_pull(state)
+
+    def test_a_design_for_a_new_app_starts_under_its_name(self):
+        actions = run(self.epic(body=NEW_APP_FORM), apps=("demo",))
+        self.assertEqual(actions, [SetStatus(12, DESIGN_STATUS, ()), StartJob(12, "brand-new", "design")])
+
+    def test_a_design_with_no_app_does_not_fall_back_to_the_only_app(self):
+        self.assertEqual(run(self.epic(body="A body")), [PostNotice(12, "needs-app"), SetStatus(12, NEEDS_HUMAN, ())])
+
+    def test_a_design_with_a_closed_design_pull_request_is_the_design_phase_still(self):
+        closed = dataclasses.replace(checks_pull("failed"), open=False)
+        self.assertEqual(run(self.epic(pull=closed)), [SetStatus(12, DESIGN_STATUS, ()), StartJob(12, "demo", "design")])
+
+    def test_the_whole_stream_is_the_design_phases_view(self):
+        early = dataclasses.replace(marker_comment(3, "needs_input", stage="design"), created_at=BEFORE)
+        reply = dataclasses.replace(comment(4), created_at=BEFORE)
+        self.assertEqual(run(epic_issue(comments=(early, reply))), self.starts())
+
+
+class EpicPlanRowsTest(EpicRows, unittest.TestCase):
+    stage, status = "plan", "status:plan"
+
+    def epic(self, *comments, pull=None, **options):
+        return epic_issue(design=merged(), plan=pull, comments=in_view(*comments), **options)
+
+    def open_pull(self, state="pending"):
+        return plan_checks_pull(state)
+
+    def test_a_plan_needs_an_app_that_exists(self):
+        actions = run(self.epic(body=NEW_APP_FORM), apps=("demo",))
+        self.assertEqual(actions, [PostNotice(12, "needs-app"), SetStatus(12, NEEDS_HUMAN, ())])
+        self.assertEqual(run(self.epic(body=NEW_APP_FORM), apps=("demo", "brand-new"))[-1],
+                         StartJob(12, "brand-new", "plan"))
+
+
+class DesignHandedToPlanTest(unittest.TestCase):
+    """The plan phase reads only what was written after the design merged: a design marker never steers it."""
+
+    PLAN = [SetStatus(12, PLAN_STATUS, ()), StartJob(12, "demo", "plan")]
+
+    def test_a_merged_design_pull_request_starts_plan_not_design(self):
+        self.assertEqual(run(epic_issue(design=merged())), self.PLAN)
+
+    def test_the_design_runs_done_marker_is_not_read(self):
+        done = dataclasses.replace(stage_comment(3, "design"), created_at=BEFORE)
+        self.assertEqual(run(epic_issue(design=merged(), comments=(done,))), self.PLAN)
+
+    def test_a_design_question_answered_before_the_merge_does_not_restart_or_settle_anything(self):
+        asked = dataclasses.replace(stage_comment(3, "design", "needs_input"), created_at=BEFORE)
+        reply = dataclasses.replace(comment(4), created_at="2026-01-01T10:10:00Z")
+        self.assertEqual(run(epic_issue(design=merged(), comments=(asked, reply))), self.PLAN)
+
+    def test_an_unanswered_design_question_does_not_hold_the_plan_back(self):
+        asked = dataclasses.replace(stage_comment(3, "design", "needs_input"), created_at=BEFORE)
+        self.assertEqual(run(epic_issue(design=merged(), comments=(asked,))), self.PLAN)
+
+    def test_a_design_failure_merged_by_a_person_anyway_does_not_wait_for_a_retry(self):
+        failed = dataclasses.replace(stage_comment(3, "design", "failed"), created_at=BEFORE)
+        retry = dataclasses.replace(comment(4, "/factory retry"), created_at="2026-01-01T10:10:00Z")
+        self.assertEqual(run(epic_issue(design=merged(), comments=(failed,))), self.PLAN)
+        self.assertEqual(run(epic_issue(design=merged(), comments=(failed, retry))), self.PLAN)
+
+    def test_a_design_usage_limit_does_not_hold_the_plan_back_once_its_time_passed(self):
+        limited = dataclasses.replace(stage_comment(3, "design", "usage_limit", retry_at=PAST), created_at=BEFORE)
+        self.assertEqual(run(epic_issue(design=merged(), comments=(limited,))), self.PLAN)
+
+    def test_a_design_usage_limit_still_ahead_holds_every_start_back_as_the_whole_stream_is_searched_for_it(self):
+        limited = dataclasses.replace(stage_comment(3, "design", "usage_limit", retry_at=FUTURE), created_at=BEFORE)
+        self.assertEqual(run(epic_issue(design=merged(), comments=(limited,))), QUEUED_12)
+
+    def test_a_trusted_comment_written_before_the_merge_is_not_a_reply_in_the_plan_phase(self):
+        asked = dataclasses.replace(stage_comment(5, "plan", "needs_input"), created_at=LATER)
+        before = dataclasses.replace(comment(6), created_at=BEFORE)  # contrived ids: a later id with an earlier time
+        self.assertEqual(run(epic_issue(design=merged(), comments=(asked, before))), HUMAN_12)
+
+    def test_a_comment_written_in_the_second_of_the_merge_is_not_in_the_view(self):
+        asked = dataclasses.replace(stage_comment(3, "plan", "needs_input"), created_at=MERGED_AT)
+        self.assertEqual(run(epic_issue(design=merged(), comments=(asked,))), self.PLAN)
+
+    def test_a_trusted_comment_before_the_merge_still_counts_for_the_untrusted_author_row(self):
+        said = dataclasses.replace(comment(2, "app: demo"), created_at=BEFORE)
+        self.assertEqual(run(epic_issue(design=merged(), author="stranger", comments=(said,))), self.PLAN)
+        self.assertEqual(run(epic_issue(design=merged(), author="stranger")),
+                         [PostNotice(12, "untrusted-author"), SetStatus(12, NEEDS_HUMAN, ())])
+
+    def test_an_app_named_before_the_merge_is_the_plans_app(self):
+        said = dataclasses.replace(comment(2, "app: beta"), created_at=BEFORE)
+        actions = run(epic_issue(design=merged(), body="A body", comments=(said,)), apps=("alpha", "beta"))
+        self.assertEqual(actions, [SetStatus(12, PLAN_STATUS, ()), StartJob(12, "beta", "plan")])
+
+    def test_a_cut_time_that_does_not_parse_leaves_the_epic_without_actions(self):
+        for merged_at in ("", "2026-01-01 10:30:00"):
+            with self.subTest(merged_at=merged_at):
+                odd = epic_issue(design=merged(merged_at=merged_at))
+                self.assertEqual(run(odd), [])
+                self.assertEqual(run(odd, issue(13)), [SetStatus(13, BUILDING, ()), StartJob(13, "demo")])
+
+    def test_a_revise_job_still_running_on_a_merged_design_pull_request_shows_plan_and_starts_nothing(self):
+        running = JobView(f"{JOB_AT}-revise-12-0a1b2c3d", 12, "running")
+        self.assertEqual(run(epic_issue(design=merged()), jobs=[running]), [SetStatus(12, PLAN_STATUS, ())])
+        self.assertEqual(run(epic_issue(design=merged()), issue(13), jobs=[running]),
+                         [SetStatus(12, PLAN_STATUS, ()), SetStatus(13, QUEUED, ())])
+
+    def test_once_published_the_epic_settles_and_then_starts_plan(self):
+        closed = JobView(f"{JOB_AT}-revise-12-0a1b2c3d", 12, "closed")  # its comment is on the merged pull request
+        epic = epic_issue(design=merged(), labels=("factory:epic", PLAN_STATUS))
+        self.assertEqual(run(epic, jobs=[closed]), [])
+        self.assertEqual(run(epic, issue(13), jobs=[closed]), [SetStatus(13, QUEUED, ())])
+        self.assertEqual(run(epic), [StartJob(12, "demo", "plan")])
+
+    def test_a_fix_runs_marker_that_lands_after_the_merge_with_no_plan_pull_request_starts_nothing(self):
+        """A tie the table leaves open: a design run's marker in the plan view has no pull request to read it by."""
+        late = dataclasses.replace(stage_comment(3, "fix", round=1), created_at=LATER)
+        self.assertEqual(run(epic_issue(design=merged(), comments=(late,))), [])
+
+    def test_a_plan_marker_in_the_plan_view_steers_the_plan_phase(self):
+        asked = dataclasses.replace(stage_comment(3, "plan", "needs_input"), created_at=LATER)
+        reply = dataclasses.replace(comment(4), created_at="2026-01-01T11:30:00Z")
+        self.assertEqual(run(epic_issue(design=merged(), comments=(asked,))), HUMAN_12)
+        self.assertEqual(run(epic_issue(design=merged(), comments=(asked, reply))), self.PLAN)
+
+    def test_a_plan_run_that_ended_done_keeps_the_plan_status_while_its_pull_request_is_open(self):
+        done = dataclasses.replace(stage_comment(3, "plan"), created_at=LATER)
+        epic = epic_issue(design=merged(), plan=plan_checks_pull("pending"), comments=(done,))
+        self.assertEqual(run(epic), [SetStatus(12, PLAN_STATUS, ())])
+
+    def test_the_design_markers_do_not_read_against_the_plan_pull_request(self):
+        done = dataclasses.replace(stage_comment(3, "design"), created_at=BEFORE)
+        failing = epic_issue(design=merged(), plan=plan_checks_pull("failed"), comments=(done,))
+        self.assertEqual(run(failing), [])  # no marker in the view and the plan pull request is open
+
+
+class EpicPhaseEndTest(unittest.TestCase):
+    def merged_epic(self, *comments: Comment, **options) -> Issue:
+        return epic_issue(design=merged(), plan=merged(6, "2026-01-01T10:45:00Z"), comments=comments, **options)
+
+    def test_a_merged_plan_pull_request_starts_no_plan_run(self):
+        for comments in ((), in_view(stage_comment(3, "plan")), in_view(stage_comment(3, "plan", "failed"))):
+            with self.subTest(comments=comments):
+                self.assertEqual(run(self.merged_epic(*comments)), [])
+
+    def test_an_epic_in_the_steps_phase_gets_no_action_from_these_rows_not_even_for_a_job(self):
+        job = JobView("j", 12, "running")
+        self.assertEqual(run(self.merged_epic(), jobs=[job]), [])
+        self.assertEqual(run(self.merged_epic(), issue(13)), [SetStatus(13, BUILDING, ()), StartJob(13, "demo")])
+
+    def test_a_closed_epic_keeps_status_done_and_otherwise_loses_its_status(self):
+        done = epic_issue(9, open=False, labels=("factory:epic", DONE))
+        self.assertEqual(run(done), [])
+        stale = epic_issue(9, open=False, labels=("factory:epic", DESIGN_STATUS, PLAN_STATUS))
+        self.assertEqual(run(stale), [SetStatus(9, None, (DESIGN_STATUS, PLAN_STATUS))])
+        crowded = epic_issue(9, open=False, labels=("factory:epic", PLAN_STATUS, DONE))
+        self.assertEqual(run(crowded), [SetStatus(9, None, (PLAN_STATUS,))])
+        merged_plan = epic_issue(9, open=False, labels=("factory:epic", PLAN_STATUS), plan=merged(6))
+        self.assertEqual(run(merged_plan), [SetStatus(9, None, (PLAN_STATUS,))])
+
+    def test_a_closed_epics_jobs_close_by_rule_one(self):
+        closed = epic_issue(9, open=False)
+        self.assertEqual(run(closed, jobs=[JobView("j", 9, "queued")]), [CloseJob("j", CLOSE_REASON)])
+
+    def test_an_epic_that_lost_its_label_gets_no_rows_and_loses_its_jobs(self):
+        lost = epic_issue(trigger="stranger")
+        self.assertEqual(run(lost, jobs=[JobView("j", 12, "queued")]), [CloseJob("j", CLOSE_REASON)])
+
+    def test_an_unreadable_epic_gets_no_actions_and_blocks_nothing(self):
+        unreadable = dataclasses.replace(epic_issue(trigger=None), unreadable=True, epic=None)
+        for state in ("queued", "running", "finished"):
+            with self.subTest(state=state):
+                self.assertEqual(run(unreadable, jobs=[JobView("j", 12, state)]), [])
+        self.assertEqual(run(unreadable, issue(13)), [SetStatus(13, BUILDING, ()), StartJob(13, "demo")])
+
+
+class OtherKindsTest(unittest.TestCase):
+    """A step issue is Task 9's, and a kind this code does not know has no rows: neither falls into a small change's."""
+
+    def of_kind(self, kind: str, **options) -> Issue:
+        return dataclasses.replace(issue(12, labels=("factory:step",), **options), kind=kind)
+
+    def test_a_step_issue_gets_no_action_and_does_not_start(self):
+        for options in ({}, {"comments": (marker_comment(3, "needs_input"),)},
+                        {"comments": (marker_comment(3, "done"),), "pull": pull(open=True)}, {"pull": pull(merged=True)}):
+            with self.subTest(options=options):
+                self.assertEqual(run(self.of_kind("step", **options)), [])
+
+    def test_a_step_issue_does_not_hold_another_issue_back_and_its_jobs_are_left_to_rule_one(self):
+        step = self.of_kind("step")
+        self.assertEqual(run(step, issue(13)), [SetStatus(13, BUILDING, ()), StartJob(13, "demo")])
+        self.assertEqual(run(step, jobs=[JobView("j", 12, "finished")]), [])
+
+    def test_a_kind_this_code_does_not_know_gets_no_action(self):
+        self.assertEqual(run(self.of_kind("mystery")), [])
+        self.assertEqual(run(self.of_kind("mystery", open=False)), [])
+
+    def test_a_closed_step_issue_gets_no_action_from_rule_two_yet(self):
+        closed = dataclasses.replace(issue(12, open=False, labels=("factory:step", BUILDING), pull=pull(merged=True)),
+                                     kind="step")
+        self.assertEqual(run(closed), [])
+
+
+class SmallChangeUnchangedTest(unittest.TestCase):
+    """The places that assumed a small change, shown with a small change and with an epic side by side."""
+
+    def test_the_first_stage_and_the_working_status_of_a_start(self):
+        self.assertEqual(run(issue(12)), STARTS_12)
+        self.assertEqual(run(epic_issue()), [SetStatus(12, DESIGN_STATUS, ()), StartJob(12, "demo", "design")])
+
+    def test_a_live_job_and_a_finished_run_with_an_open_pull_request_show_the_working_status(self):
+        job = JobView("j", 12, "running")
+        self.assertEqual(run(issue(12), jobs=[job]), [SetStatus(12, BUILDING, ())])
+        self.assertEqual(run(epic_issue(), jobs=[job]), [SetStatus(12, DESIGN_STATUS, ())])
+        self.assertEqual(run(with_marker(12, "done", pr=pull(open=True))), [SetStatus(12, BUILDING, ())])
+
+    def test_a_merged_pull_request_means_done_for_a_small_change_and_moves_the_phase_of_an_epic(self):
+        self.assertEqual(run(issue(12, pull=pull(merged=True))), [SetStatus(12, DONE, ())])
+        self.assertEqual(run(epic_issue(design=merged()))[-1], StartJob(12, "demo", "plan"))
+
+    def test_the_app_comes_from_the_form_for_an_epic_only_and_from_the_only_app_for_a_small_change(self):
+        self.assertEqual(run(issue(12), apps=("alpha",))[-1], StartJob(12, "alpha"))
+        self.assertEqual(run(epic_issue(body="A body"), apps=("alpha",)),
+                         [PostNotice(12, "needs-app"), SetStatus(12, NEEDS_HUMAN, ())])
+
+    def test_a_closed_small_change_follows_its_pull_request_and_a_closed_epic_its_label(self):
+        merged_fix = issue(3, open=False, labels=("factory:fix", BUILDING), pull=pull(merged=True))
+        self.assertEqual(run(merged_fix), [SetStatus(3, DONE, (BUILDING,))])
+        closed_epic = epic_issue(3, open=False, labels=("factory:epic", BUILDING), plan=merged())
+        self.assertEqual(run(closed_epic), [SetStatus(3, None, (BUILDING,))])
+
+    def test_the_untrusted_author_row_serves_both_kinds(self):
+        both = [PostNotice(12, "untrusted-author"), SetStatus(12, NEEDS_HUMAN, ())]
+        self.assertEqual(run(issue(12, author="stranger")), both)
+        self.assertEqual(run(epic_issue(author="stranger")), both)
 
 
 if __name__ == "__main__":
