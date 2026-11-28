@@ -1101,8 +1101,10 @@ and Tailwind CSS 4. It implements the "Sectional" design system from
 breakpoints. Components never use raw colours.
 
 Pages (UI_DESIGN §3–§7): Home ("Clear sky"), Explore (keyword search with facet
-counts, the case drawer and the compare tray), the full case page and Compare
-(flight strips with NTSB columns, "Same in all", sort and Print for class), the AI
+counts, the case drawer and the compare tray), the full case page ("+ Compare",
+"Print for class", and "Copy reference", which copies the case reference as plain
+text for lesson material and, when the browser refuses the clipboard, shows the text
+to copy by hand) and Compare (flight strips with NTSB columns, "Same in all", sort and Print for class), the AI
 evidence search (`/ai/:id`), AI briefs that exist (`/briefs/:id`; the interface starts
 none), the admin page for admin accounts (`/admin`), plus About and Privacy. View state is in the URL: the search
 keys of `SearchRequest` (`q`, `mentionedIn`, the facet names, `yearFrom`, `yearTo`,

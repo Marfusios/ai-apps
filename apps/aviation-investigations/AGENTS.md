@@ -21,8 +21,13 @@ older name `aviation-casebook`). For anything beyond this file read `README.md` 
     `docs/epics/14-copy-a-case-reference-for-lesson/DESIGN.md`). It imports only `shared/` and
     `web/src/features/case/display.ts`, takes the origin as a parameter, and uses no React and no
     browser API, which an override in `.oxlintrc.json` enforces.
-  - Planned in epic #14: `web/src/lib/use-copy-text.ts` copies a string and holds the outcome,
-    and `web/src/features/case/CopyReference.tsx` is the action that the case page and Compare use.
+  - `web/src/lib/use-copy-text.ts` (`useCopyText`) copies a string to the clipboard and holds
+    the copy outcome (`idle`, `copied`, `failed` with the text). It imports React only and knows
+    nothing about cases.
+  - `web/src/features/case/CopyReference.tsx` is the copy action (button, status line, and the
+    text to copy by hand after a failure). The page gives its label, its messages and a
+    `reference` callback returning `{ text }` or `{ notReady }`; the case page uses it, and
+    Compare is planned to (epic #14, step S3).
 - `worker/`: command-line jobs (`worker/cli.ts`): ingestion, index building, the importer. Imports `shared/` and `server/`.
 - `scripts/`: operator and build scripts (fixtures, compose, release, provisioning). Imports the four above.
 - `evals/`: retrieval and ranking evaluations. Imports `shared/`, `server/`, `worker/`, and in places `scripts/`.
@@ -61,6 +66,7 @@ Not a clean layering, so do not add to it:
 - Place: a case's city with its state or non-US country (`placeName`, null when none is recorded;
   `placeShort` for display); not `CaseDetail.location`, which holds the coordinates.
 - AirCase link: the canonical case page URL, `<origin>/cases/<ntsbNo>`, with no query or hash.
+- Copy outcome: `idle`, `copied` or `failed` (with the text that failed), for one copy action on one page.
 
 ## Commands
 
