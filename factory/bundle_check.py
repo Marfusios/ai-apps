@@ -14,7 +14,11 @@
 9. no added blob is too large, no link leaves the repository, holds a character a path may not, points into
    .git or names a credential, no other content has a hygiene finding, and all of it together stays within what
    the factory scans (stop);
-10. at most 2,000 changed entries over all commits, listed within a cap (stop).
+10. at most 2,000 changed entries over all commits, listed within a cap (stop);
+11. only when the caller gives `Documents` (a design or a plan branch): over all commits, only paths that
+    `epics.outside_scope` allows are changed; the head holds the epic's one directory with a regular `DESIGN.md`;
+    a plan's `PLAN.md` follows the plan format as `plan.lint_change` judges it against the base's plan. Check 6
+    also refuses, on such a branch, a commit message that would close the epic when the pull request merges.
 
 Everything git prints about the bundle is read under a cap, so that a small bundle cannot make the dispatcher
 hold much memory, and git's own failures become problems, so that `check` never raises for a bundle.
@@ -29,7 +33,9 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from factory import hygiene, spool
+from collections import deque
+
+from factory import epics, gitops, hygiene, plan, spool
 from factory.config import Config, is_writable
 from factory.gitops import ANSWERED_NO, SHA, WORK_BRANCH, GitError, GitOutputTooLarge, resolve, run_git
 from factory.snapshot import Bot
@@ -73,6 +79,8 @@ COMMITS_TOO_LONG = "the list of commits is too long to check"
 TOO_MANY_FILES = f"the commits change more than {MAX_ENTRIES:,} files"
 FILES_TOO_LONG = f"{TOO_MANY_FILES}, or their paths are too long to check"  # the cap on git's output says no more
 WITHHELD_PATH = "a path that is not shown"
+SEVERAL_AT_BASE = "the base commit holds several directories for this epic"
+PLAN_PROBLEMS = 5  # of a plan's problems, as many as a sentence gives
 
 Problem = tuple[int, str]  # the number of the check that found it, then the sentence
 
@@ -95,6 +103,15 @@ class _Stop(Exception):
     def __init__(self, check: int, sentence: str) -> None:
         super().__init__(sentence)
         self.problem: Problem = (check, sentence)
+
+
+@dataclass(frozen=True)
+class Documents:
+    """What the work branch is for, when it is for an epic's documents: its kind (`design` or `plan`), app and epic."""
+
+    kind: str
+    app: str
+    epic: int
 
 
 @dataclass(frozen=True)
@@ -243,11 +260,13 @@ def _header_problems(raw: bytes, identity: re.Pattern[bytes], where: str) -> lis
     return problems
 
 
-def _commit_problems(workrepo: Path, sha: str, identity: re.Pattern[bytes], own_issue: int) -> list[Problem]:
+def _commit_problems(workrepo: Path, sha: str, identity: re.Pattern[bytes], own_issue: int,
+                     epic: int | None) -> list[Problem]:
     """Checks 5 and 6 on one commit object; its message and headers are published with it.
 
     GitHub acts on the message once it is pushed, so beyond the hygiene scan it may mention no person and refer to
-    no issue but `own_issue`. The headers do not count there: the bot's own email holds an `@`.
+    no issue but `own_issue`. The headers do not count there: the bot's own email holds an `@`. With an `epic`
+    (the commit is on a design or plan branch) the message must not close it either: merging would.
     """
     where = f"commit {sha[:SHORT_SHA]}"
     if _number(run_git(workrepo, "cat-file", "-s", sha)) > MAX_COMMIT_BYTES:
@@ -257,9 +276,11 @@ def _commit_problems(workrepo: Path, sha: str, identity: re.Pattern[bytes], own_
     message = raw.partition(b"\n\n")[2].decode("utf-8", "replace")
     mentions = [(6, f"{where} has a message that mentions people or other issues")] if hygiene.message_problems(
         message, own_issue) else []
+    closing = [(6, f"{where} has a message that closes the epic")] if epic is not None and hygiene.closes_epic(
+        message, epic) else []
     return _header_problems(raw, identity, where) + [
         (6, f"{where} has a message or header that contains {label}") for label in labels
-    ] + mentions
+    ] + mentions + closing
 
 
 def _changes(workrepo: Path, parent: str, sha: str) -> list[_Entry]:
@@ -431,15 +452,15 @@ def _entry_problems(entry: _Entry, config: Config, blobs: _Blobs) -> list[Proble
 
 
 def _judge_commits(workrepo: Path, commits: list[tuple[str, list[str]]], bot: Bot, config: Config, own_issue: int,
-                   problems: list[Problem]) -> None:
-    """Checks 5 to 10 over the commits, oldest first.
+                   epic: int | None, problems: list[Problem]) -> list[_Entry]:
+    """Checks 5 to 10 over the commits, oldest first; returns every entry they change.
 
     Problems go into `problems` as they are found, so that they survive a stop or a git failure further on.
     """
     identity = _identity(bot)
     entries: list[_Entry] = []
     for sha, parents in commits:
-        problems.extend(_commit_problems(workrepo, sha, identity, own_issue))
+        problems.extend(_commit_problems(workrepo, sha, identity, own_issue, epic))
         if len(parents) == 1:
             entries.extend(_changes(workrepo, parents[0], sha))
             if len(entries) > MAX_ENTRIES:
@@ -447,16 +468,92 @@ def _judge_commits(workrepo: Path, commits: list[tuple[str, list[str]]], bot: Bo
     blobs = _Blobs(workrepo, config.dispatcher.max_file_megabytes)
     for entry in entries:
         problems.extend(_entry_problems(entry, config, blobs))
+    return entries
+
+
+def _where(documents: Documents) -> str:
+    if not epics.names_a_path(documents.app, documents.epic):
+        return "apps/<app>/docs/epics/<epic>-<slug>/"
+    return f"apps/{documents.app}/docs/epics/{documents.epic}-<slug>/"
+
+
+def _scope_problems(documents: Documents, entries: list[_Entry]) -> list[Problem]:
+    """Check 11's first part: each changed entry, over all commits, whose path the kind may not change."""
+    outside = deque(epics.outside_scope(documents.kind, documents.app, documents.epic, [e.path for e in entries]))
+    problems = []
+    for entry in entries:
+        # `outside_scope` answers the paths it refuses in the order given, and a path is always judged alike
+        if outside and entry.path == outside[0]:
+            outside.popleft()
+            problems.append((11, f"commit {entry.commit[:SHORT_SHA]} changes {_shown(entry.path)}, which a "
+                                 f"{documents.kind} may not change"))
+    return problems
+
+
+def _epic_directories(workrepo: Path, commit: str, documents: Documents) -> list[str]:
+    root = epics.EPICS_ROOT.format(app=documents.app)
+    listed = gitops.list_directory(workrepo, commit, root) or ()
+    return epics.epic_directories((name for kind, name in listed if kind == "tree"), documents.epic)
+
+
+def _file(workrepo: Path, commit: str, path: str, limit: int) -> bytes | None:
+    """The regular file at `path`, or None; one over `limit` reads as `limit + 1` zero bytes: too large to be valid."""
+    try:
+        return gitops.read_file(workrepo, commit, path, limit)
+    except GitOutputTooLarge:
+        return bytes(limit + 1)
+
+
+def _base_plan(workrepo: Path, base: str, documents: Documents) -> tuple[bytes | None, bool]:
+    """The `PLAN.md` of the epic's directory at the base, found by the epic's number; and whether several exist."""
+    found = _epic_directories(workrepo, base, documents)
+    if len(found) > 1:
+        return None, True
+    if not found:
+        return None, False
+    path = epics.document_paths(documents.app, found[0])[2]
+    return _file(workrepo, base, path, plan.MAX_PLAN_BYTES), False
+
+
+def _plan_problems(workrepo: Path, base: str, head: str, documents: Documents, name: str) -> list[Problem]:
+    path = epics.document_paths(documents.app, name)[2]
+    data = _file(workrepo, head, path, plan.MAX_PLAN_BYTES)
+    if data is None:
+        return [(11, "the commits leave no PLAN.md in the epic's directory")]
+    previous, several = _base_plan(workrepo, base, documents)
+    if several:
+        return [(11, SEVERAL_AT_BASE)]
+    shown = plan.lint_change(data, epic=documents.epic, base=previous)[:PLAN_PROBLEMS]
+    if not shown:
+        return []
+    return [(11, "the plan does not follow factory/PLAN_FORMAT.md: " + "; ".join(str(problem) for problem in shown))]
+
+
+def _document_problems(workrepo: Path, base: str, head: str, documents: Documents) -> list[Problem]:
+    """Check 11's second part: the head holds the epic's one directory with its `DESIGN.md`, and for a plan a
+    `PLAN.md` that follows the format."""
+    missing = [(11, f"the commits leave no DESIGN.md in one directory {_where(documents)}")]
+    if not epics.names_a_path(documents.app, documents.epic):
+        return missing
+    found = _epic_directories(workrepo, head, documents)
+    if len(found) != 1:
+        return missing
+    design = epics.document_paths(documents.app, found[0])[1]
+    if _file(workrepo, head, design, 1) is None:
+        return missing
+    return _plan_problems(workrepo, base, head, documents, found[0]) if documents.kind == "plan" else []
 
 
 def check(bundle: Path, *, workrepo: Path, base_sha: str, branch: str, job_id: str, bot: Bot,
-          config: Config) -> Verdict:
+          config: Config, documents: Documents | None = None) -> Verdict:
     """Decide whether the bundle's commits may be pushed to `branch` under the factory's name.
 
     Never raises for anything a bundle can hold: every failure, git's included, becomes a problem in the verdict.
     The fetched head stays at `refs/quarantine/<job_id>` in the work repository for the push. The job's issue, the
-    one its commit messages may refer to, is the third field of the job id.
+    one its commit messages may refer to, is the third field of the job id. `documents` is given for a design or a
+    plan branch (check 11); any other kind of branch is checked as before.
     """
+    scoped = documents if documents is not None and documents.kind in epics.SCOPED_KINDS else None
     if not _job_is_wellformed(base_sha, branch, job_id):
         return _verdict(None, 0, [(0, MALFORMED)])
     own_issue = int(job_id.split("-")[2])
@@ -471,7 +568,10 @@ def check(bundle: Path, *, workrepo: Path, base_sha: str, branch: str, job_id: s
     try:
         head = _fetch(workrepo, path, branch, job_id, listed)
         commits = _commits_on_base(workrepo, base_sha, head, config.dispatcher.max_commits)
-        _judge_commits(workrepo, commits, bot, config, own_issue, problems)
+        entries = _judge_commits(workrepo, commits, bot, config, own_issue, scoped.epic if scoped else None, problems)
+        if scoped:
+            problems.extend(_scope_problems(scoped, entries))
+            problems.extend(_document_problems(workrepo, base_sha, head, scoped))
     except _Stop as stop:
         problems.append(stop.problem)
     except (GitError, _Unreadable):

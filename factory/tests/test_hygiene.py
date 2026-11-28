@@ -114,6 +114,27 @@ class MessageProblemTests(unittest.TestCase):
         self.assertEqual(hygiene.message_problems("Closes #12", None), [hygiene.MESSAGE_LABELS[2]])
 
 
+class ClosesEpicTests(unittest.TestCase):
+    def test_a_closing_keyword_directly_before_the_epic_is_named(self) -> None:
+        for message in ("Closes #12", "fixes: #12", "RESOLVED #12", "closed:#12", "Fix #12", "Resolve  #12",
+                        "Add the design\n\nCloses #12", "closes\n#12", "Fixes #012",
+                        "Closes https://github.com/o/r/issues/12", "Fixes github.com/o/r/pull/12",
+                        "Fixes o/r#12", "Resolves GH-12", "see #3, then closes #12"):
+            with self.subTest(message=message):
+                self.assertTrue(hygiene.closes_epic(message, 12))
+
+    def test_other_messages_do_not_close_the_epic(self) -> None:
+        for message in ("See #12", "Closes #13", "Fixes #123", "Closes #1", "Fix the bug in #12", "Closes the epic #12",
+                        "Add a prefix #12", "Closes # 12", "Count to 12", ""):
+            with self.subTest(message=message):
+                self.assertFalse(hygiene.closes_epic(message, 12))
+
+    def test_a_number_that_cannot_be_an_epic_closes_nothing(self) -> None:
+        for epic in (0, -1, True, None, "12"):
+            with self.subTest(epic=epic):
+                self.assertFalse(hygiene.closes_epic("Closes #12", epic))
+
+
 class LabelTests(unittest.TestCase):
     def test_the_personal_path_label_is_the_one_the_patterns_carry(self) -> None:
         self.assertEqual(hygiene.PERSONAL_PATH_LABEL, "personal filesystem path")

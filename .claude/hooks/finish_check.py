@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -26,6 +27,13 @@ NO_COMMIT_STAGES = ("revise", "fix")
 QUICK_STAGES = ("step", "fix", "revise", "fix_issue")
 REQUIRED_VARIABLES = ("FACTORY_STAGE", "FACTORY_RESULT_PATH", "FACTORY_BASE_SHA")
 MAX_JOB_FILE_BYTES = 1_000_000
+MAX_SCOPE_PROBLEMS = 20
+COMMIT_ID = re.compile(r"[0-9a-f]{40}")  # what scripts/check_repo.py accepts as its --plan-base
+SCOPE_RULE = {
+    "design": "a design may change only apps/README.md, AGENTS.md, README.md, factory.toml and .env.example of its "
+              "app, and files under the app's docs/ (never a PLAN.md).",
+    "plan": "a plan may change only the PLAN.md of the epic's directory.",
+}
 
 Run = Callable[[Sequence[str], Path, int], tuple[int, str]]
 
@@ -78,10 +86,11 @@ def posted_text_problems(data: Mapping) -> list[str]:
             for label in dict.fromkeys(label for _, label in hygiene.text_problems(text))]
 
 
-def commit_message_problems(log: str, issue: int | None) -> list[str]:
+def commit_message_problems(log: str, issue: int | None, epic: int | None = None) -> list[str]:
     """What the dispatcher would refuse in the messages `git log -z --format=%h%x00%B` lists, commit by commit.
 
-    The problems name the commit and the label, never the text that matched.
+    The problems name the commit and the label, never the text that matched. With an `epic` (the run is on a design
+    or plan branch) a message that would close it when the pull request merges is refused too.
     """
     from factory import hygiene
 
@@ -98,7 +107,30 @@ def commit_message_problems(log: str, issue: int | None) -> list[str]:
             problems.append(f"The message of commit {sha} holds {' and '.join(mentions)}. GitHub acts on these when "
                             "the commit is pushed, so the dispatcher publishes a commit only when its message "
                             f"mentions no person and refers to no issue but its own, as #<issue>. {reword}")
+        if epic is not None and hygiene.closes_epic(message, epic):
+            problems.append(f"The message of commit {sha} has a closing keyword before the epic's number: merging "
+                            "the pull request would close the epic, which only the factory does once its steps are "
+                            f"done. Say `See #{epic}` or leave the number out. {reword}")
     return problems
+
+
+def document_branch(job: Mapping | None) -> tuple[str, str | None, int | None] | None:
+    """The kind of a design or plan branch the job file names, with its usable app and epic (None where unusable).
+
+    None when the job file does not name such a branch; then the run is checked as any other.
+    """
+    from factory import epics, snapshot
+
+    branch = job.get("branch") if job else None
+    named = snapshot.branch_kind(branch) if isinstance(branch, str) else None
+    if named is None or named[0] not in epics.SCOPED_KINDS:
+        return None
+    app, epic = job.get("app"), job.get("epic")
+    usable = epics.names_a_path(app, epic)
+    return named[0], app if usable else None, epic if usable else None
+
+
+
 
 
 class Budget:
@@ -126,6 +158,39 @@ def git(budget: Budget, repo: Path, label: str, *args: str) -> tuple[str | None,
     if code != 0:
         return None, f"`git {' '.join(args)}` failed, so the finish check cannot tell whether your work is ready: {tail(output)}"
     return output, ""
+
+
+def document_problems(kind: str, app: str, epic: int, repo: Path, base: str, budget: Budget) -> list[str]:
+    """What a design or plan branch may not hold: a changed path outside the kind's scope in any commit above the
+    base (the dispatcher judges every commit, so a later commit that undoes a change does not help), and a checkout
+    without the epic's one directory and its documents."""
+    from factory import epics
+
+    problems = []
+    log, problem = git(budget, repo, "git log, with the scope checks that depend on it", "-c", "core.quotePath=false",
+                       "log", "-z", "-m", "--reverse", "--no-renames", "--name-only", "--format=", f"{base}..HEAD")
+    if log is None:
+        return [problem] if problem else []
+    outside = epics.outside_scope(kind, app, epic, [path for path in log.split("\0") if path])
+    for path in outside[:MAX_SCOPE_PROBLEMS]:
+        problems.append(f"{path} is changed by a commit of this {kind} branch, and {SCOPE_RULE[kind]} Take the change "
+                        "out of every commit above FACTORY_BASE_SHA, not only the last: the dispatcher judges each.")
+    if len(outside) > MAX_SCOPE_PROBLEMS:
+        problems.append(f"and {len(outside) - MAX_SCOPE_PROBLEMS} more paths outside what a {kind} may change.")
+    root = repo / epics.EPICS_ROOT.format(app=app)
+    names = [entry.name for entry in root.iterdir() if entry.is_dir() and not entry.is_symlink()] if root.is_dir() else []
+    found = epics.epic_directories(sorted(names), epic)
+    where = f"{epics.EPICS_ROOT.format(app=app)}/{epic}-<slug>"
+    if len(found) != 1:
+        return problems + [f"{where} must be the one directory of epic #{epic} ({len(found)} found); "
+                           f"{epics.DESIGN_FILE} goes in it, and for a plan {epics.PLAN_FILE} too."]
+    required = (epics.DESIGN_FILE, epics.PLAN_FILE) if kind == "plan" else (epics.DESIGN_FILE,)
+    for name in required:
+        path = root / found[0] / name
+        if path.is_symlink() or not path.is_file():
+            problems.append(f"{epics.EPICS_ROOT.format(app=app)}/{found[0]}/{name} must be a regular file; the "
+                            f"dispatcher refuses a {kind} without it.")
+    return problems
 
 
 def check_app(app: str, repo: Path, env: Mapping[str, str], budget: Budget, registries: Sequence[str]) -> list[str]:
@@ -201,12 +266,13 @@ def evaluate(env: Mapping[str, str], repo: Path, run: Run, *,
                 problems.append(problem)
         elif not count.strip().isdigit() or int(count) < 1:
             problems.append("There are no commits on top of the base; commit your work.")
+    scope = document_branch(job)  # a design or plan branch: its pull request says what the run is for
     log, problem = git(budget, repo, "git log", "log", "-z", "--format=%h%x00%B", f"{base}..HEAD")
     if log is None:
         if problem:
             problems.append(problem)
     else:
-        problems.extend(commit_message_problems(log, own_issue(job)))
+        problems.extend(commit_message_problems(log, own_issue(job), scope[2] if scope else None))
     # core.quotePath=false keeps non-ASCII names readable instead of octal-escaped and quoted; --no-renames
     # lists the old path of a move too, so a protected file cannot be moved out of its place unseen
     diff, problem = git(budget, repo, "git diff, with the path and touched-app checks that depend on it",
@@ -227,9 +293,16 @@ def evaluate(env: Mapping[str, str], repo: Path, run: Run, *,
         for path in changed:
             if not factory_config.is_writable(path, settings):
                 problems.append(f"{path} is in a path that factory runs may not write; move the change out of it.")
+    if scope is not None and scope[1] is None:
+        problems.append("The job file names a design or plan branch but no usable app and epic number, so the finish "
+                        "check cannot tell what the run may change; tell the person.")
+    elif scope is not None:
+        problems.extend(document_problems(scope[0], scope[1], scope[2], repo, base, budget))
     # Started with the environment ignored, as the image starts the hooks, the check starts its child the same way.
     isolated = ("-E", "-s") if sys.flags.ignore_environment else ()
-    checked = budget("scripts/check_repo.py", [sys.executable, *isolated, "scripts/check_repo.py"], repo, GIT_TIMEOUT)
+    plan_base = ("--plan-base", base) if COMMIT_ID.fullmatch(base) else ()
+    checked = budget("scripts/check_repo.py", [sys.executable, *isolated, "scripts/check_repo.py", *plan_base], repo,
+                     GIT_TIMEOUT)
     if checked is not None and checked[0] != 0:
         problems.append("The repository checks (scripts/check_repo.py) fail; fix what they report:\n"
                         + tail(checked[1]))

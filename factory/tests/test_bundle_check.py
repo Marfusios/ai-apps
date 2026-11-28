@@ -138,7 +138,9 @@ GIT_MAY_REFUSE = {"link into .git", "link into .git in another spelling",
                   "an ident with a third bracket", "no author line", "a zero-padded date", "a date longer than git reads"}
 
 
-class BundleCheckTestCase(unittest.TestCase):
+class BundleFixture(unittest.TestCase):
+    """A work repository, a mirror and the helpers that build and check bundles; it holds no test."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -189,6 +191,8 @@ class BundleCheckTestCase(unittest.TestCase):
         if fragment is not None:
             self.assertTrue(any(fragment in problem for problem in verdict.problems), verdict.problems)
 
+
+class BundleCheckTestCase(BundleFixture):
     def test_a_clean_bundle_passes(self):
         verdict = self.check(self.bundle_of({"apps/demo/a.txt": "new"}))
         self.assertTrue(verdict.ok)
@@ -462,6 +466,239 @@ class BundleCheckTestCase(unittest.TestCase):
         for name, overrides in cases.items():
             with self.subTest(name):
                 self.assertEqual(self.check(bundle, **overrides), bundle_check.Verdict(False, None, 0, (MALFORMED,)))
+
+
+EPICS = "apps/demo/docs/epics"
+DESIGN = f"{EPICS}/12-search/DESIGN.md"
+PLAN = f"{EPICS}/12-search/PLAN.md"
+PLAN_HEAD = "# Plan: Search\n\nEpic: #12\n\n## Overview\n\nOne step.\n\n"
+PLAN_STEP = """\
+## S{number}: Store
+
+- **Depends on:** none
+- **Risk:** low
+- **Scope:** apps/demo
+
+### Acceptance criteria
+
+- It stores.
+
+### Verification
+
+- `make check`
+
+"""
+DOCUMENT_BASE = {**BASE_FILES, "apps/demo/AGENTS.md": "# Agents\n"}
+
+
+def plan_of(*numbers: int) -> str:
+    return PLAN_HEAD + "".join(PLAN_STEP.format(number=number) for number in numbers)
+
+
+class DocumentsCheckTestCase(BundleFixture):
+    """Check 11: what the commits of a design or a plan may change, and what they must leave behind."""
+
+    def new_base(self, files: Mapping) -> None:
+        """Move main on by a commit of `files`, in the work repository and the mirror, and make it the base."""
+        self.work.switch("main", self.base)
+        self.base = self.work.commit(files)
+        git("-C", str(self.mirror), "fetch", "-q", str(self.work.path), "+refs/heads/main:refs/heads/main")
+
+    def judge(self, kind: str, *commits: Mapping, app: str = "demo", epic: int = 12, **options) -> bundle_check.Verdict:
+        bundle = self.bundle_of(*commits, **options)
+        return self.check(bundle, documents=bundle_check.Documents(kind, app, epic))
+
+    def test_a_design_that_adds_its_document_and_updates_the_apps_description_passes(self):
+        self.new_base(DOCUMENT_BASE)
+        verdict = self.judge("design", {DESIGN: "# Design\n", "apps/demo/AGENTS.md": "# Agents\n\nMore.\n",
+                                        "apps/README.md": "# Apps\n", "apps/demo/docs/glossary.md": "words\n"})
+        self.assertEqual(verdict.problems, ())
+        self.assertTrue(verdict.ok)
+
+    def test_a_design_that_changes_application_code_is_refused_and_the_path_is_named(self):
+        self.new_base(DOCUMENT_BASE)
+        verdict = self.judge("design", {DESIGN: "# Design\n", "apps/demo/src/x.ts": "export {};\n"})
+        self.assertEqual(verdict.problems,
+                         (f"commit {self.work.head[:12]} changes apps/demo/src/x.ts, which a design may not change",))
+
+    def test_code_added_by_one_commit_and_removed_by_a_later_one_is_still_refused(self):
+        self.new_base(DOCUMENT_BASE)
+        verdict = self.judge("design", {DESIGN: "# Design\n", "apps/demo/src/x.ts": "export {};\n"},
+                             {"apps/demo/src/x.ts": None})
+        self.assertRejected(verdict, "changes apps/demo/src/x.ts, which a design may not change")
+        self.assertEqual(len(verdict.problems), 2, verdict.problems)  # the addition and the removal
+
+    def test_a_rename_counts_as_a_change_of_both_paths(self):
+        self.new_base({**DOCUMENT_BASE, "apps/demo/docs/notes.md": "notes\n"})
+        out = self.judge("design", {DESIGN: "# Design\n"},
+                         {"apps/demo/docs/notes.md": None, "apps/demo/src/notes.md": "notes\n"})
+        self.assertEqual([problem.split(" changes ")[1] for problem in out.problems],
+                         ["apps/demo/src/notes.md, which a design may not change"])
+        into = self.judge("design", {DESIGN: "# Design\n"}, {"apps/demo/a.txt": None, "apps/demo/docs/a.txt": "old\n"})
+        self.assertEqual([problem.split(" changes ")[1] for problem in into.problems],
+                         ["apps/demo/a.txt, which a design may not change"])
+        both = self.judge("design", {DESIGN: "# Design\n"}, {"apps/demo/a.txt": None, "apps/demo/b.txt": "old\n"})
+        self.assertEqual(len(both.problems), 2, both.problems)
+
+    def test_a_mode_change_counts_as_a_change(self):
+        self.new_base(DOCUMENT_BASE)
+        verdict = self.judge("design", {DESIGN: "# Design\n"},
+                             {"apps/demo/a.txt": "old\n"}, mode={"apps/demo/a.txt": "100755"})
+        self.assertEqual(self.check(self.bundle_of({DESIGN: "# Design\n"})).problems, ())
+        self.assertRejected(verdict, "changes apps/demo/a.txt, which a design may not change")
+
+    def test_a_path_is_shown_the_way_the_module_shows_paths(self):
+        self.new_base(DOCUMENT_BASE)
+        verdict = self.judge("design", {DESIGN: "# Design\n", f"apps/demo/src/{KEY}.ts": "x"})
+        self.assertRejected(verdict, "changes a path that is not shown, which a design may not change")
+        self.assertFalse(any(KEY in problem for problem in verdict.problems))
+
+    def test_a_design_that_leaves_no_design_document_is_refused(self):
+        self.new_base(DOCUMENT_BASE)
+        expected = "the commits leave no DESIGN.md in one directory apps/demo/docs/epics/12-<slug>/"
+        for name, commits in {
+            "none at all": [{"apps/demo/AGENTS.md": "# Agents\n\nMore.\n"}],
+            "another epic's": [{f"{EPICS}/13-other/DESIGN.md": "# Design\n"}],
+            "two directories": [{DESIGN: "# Design\n", f"{EPICS}/12-other/DESIGN.md": "# Design\n"}],
+            "a file in an odd place": [{f"{EPICS}/12-search/notes/DESIGN.md": "# Design\n"}],
+            "removed again": [{DESIGN: "# Design\n"}, {DESIGN: None}],
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.judge("design", *commits).problems, (expected,))
+
+    def test_a_design_document_that_is_a_link_is_no_document(self):
+        self.new_base(DOCUMENT_BASE)
+        verdict = self.judge("design", {DESIGN: "../../README.md"}, mode={DESIGN: LINK})
+        self.assertRejected(verdict, "the commits leave no DESIGN.md in one directory")
+
+    def test_a_design_may_not_touch_a_plan(self):
+        self.new_base(DOCUMENT_BASE)
+        verdict = self.judge("design", {DESIGN: "# Design\n", PLAN: plan_of(1)})
+        self.assertEqual(verdict.problems,
+                         (f"commit {self.work.head[:12]} changes {PLAN}, which a design may not change",))
+
+    def test_a_plan_that_changes_only_its_plan_beside_the_design_passes(self):
+        self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n"})
+        verdict = self.judge("plan", {PLAN: plan_of(1, 2)})
+        self.assertEqual(verdict.problems, ())
+
+    def test_a_plan_that_also_touches_the_design_or_anything_else_is_refused(self):
+        self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n"})
+        for path in (DESIGN, "apps/demo/AGENTS.md", "apps/demo/docs/x.md", "apps/README.md", f"{EPICS}/12-search/x.md"):
+            with self.subTest(path):
+                verdict = self.judge("plan", {PLAN: plan_of(1), path: "changed\n"})
+                self.assertEqual(verdict.problems,
+                                 (f"commit {self.work.head[:12]} changes {path}, which a plan may not change",))
+
+    def test_a_plan_with_a_problem_is_refused_with_its_line_and_none_of_its_text(self):
+        self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n"})
+        text = plan_of(1) + "## Bogus ZZQUUX heading\n"
+        verdict = self.judge("plan", {PLAN: text})
+        (problem,) = verdict.problems
+        self.assertTrue(problem.startswith("the plan does not follow factory/PLAN_FORMAT.md: line "), problem)
+        self.assertNotIn("ZZQUUX", problem)
+        self.assertLessEqual(problem.count("line "), 5)
+
+    def test_at_most_five_of_a_plans_problems_are_given(self):
+        self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n"})
+        verdict = self.judge("plan", {PLAN: PLAN_HEAD + "".join(f"## Bogus {n}\n\n" for n in range(9))})
+        (problem,) = verdict.problems
+        self.assertEqual(problem.count("; "), 4, problem)  # five problems, one of them of no line
+
+    def test_a_plan_is_judged_against_the_plan_at_the_base(self):
+        self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n", PLAN: plan_of(1, 3)})
+        refused = self.judge("plan", {PLAN: plan_of(1, 2, 3)})  # S2 was never in the base, and is below S3
+        self.assertRejected(refused, "the plan does not follow factory/PLAN_FORMAT.md: line ")
+        self.assertEqual(self.judge("plan", {PLAN: plan_of(1, 3, 4)}).problems, ())
+
+    def test_a_plan_without_a_base_plan_must_number_its_steps_from_one(self):
+        self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n"})
+        self.assertRejected(self.judge("plan", {PLAN: plan_of(2, 3)}), "the plan does not follow")
+
+    def test_a_renamed_directory_does_not_hide_a_reused_identifier(self):
+        old = f"{EPICS}/12-old"
+        self.new_base({**DOCUMENT_BASE, f"{old}/DESIGN.md": "# Design\n", f"{old}/PLAN.md": plan_of(1, 3)})
+        renamed = {f"{old}/DESIGN.md": None, f"{old}/PLAN.md": None, DESIGN: "# Design\n", PLAN: plan_of(1, 2, 3)}
+        verdict = self.judge("plan", renamed)
+        self.assertRejected(verdict, "the plan does not follow factory/PLAN_FORMAT.md: line ")  # against 12-old
+        self.assertRejected(verdict, f"changes {old}/DESIGN.md, which a plan may not change")
+
+    def test_two_directories_for_the_epic_are_refused_at_the_head_and_at_the_base(self):
+        self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n"})
+        both = self.judge("plan", {PLAN: plan_of(1), f"{EPICS}/12-other/PLAN.md": plan_of(1)})
+        self.assertRejected(both, "the commits leave no DESIGN.md in one directory")
+        self.new_base({f"{EPICS}/12-a/DESIGN.md": "# Design\n", f"{EPICS}/12-b/DESIGN.md": "# Design\n",
+                       f"{EPICS}/12-a/PLAN.md": plan_of(1)})
+        again = self.judge("plan", {f"{EPICS}/12-a/PLAN.md": plan_of(1, 2)})
+        self.assertRejected(again, "the commits leave no DESIGN.md in one directory")
+
+    def test_several_directories_at_the_base_only_are_refused(self):
+        self.new_base({**DOCUMENT_BASE, f"{EPICS}/12-a/X.md": "x\n", f"{EPICS}/12-b/X.md": "x\n"})
+        verdict = self.judge("plan", {f"{EPICS}/12-a/DESIGN.md": "# Design\n", f"{EPICS}/12-a/PLAN.md": plan_of(1),
+                                      f"{EPICS}/12-b/X.md": None})  # the head has one directory, the base two
+        self.assertRejected(verdict, "the base commit holds several directories for this epic")
+
+    def test_a_plan_that_is_a_link_or_missing_is_refused(self):
+        self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n"})
+        linked = self.judge("plan", {PLAN: "DESIGN.md"}, mode={PLAN: LINK})
+        self.assertRejected(linked, "the commits leave no PLAN.md in the epic's directory")
+        missing = self.judge("plan", {"apps/demo/docs/epics/12-search/DESIGN.md": "# Design\n\nMore.\n"})
+        self.assertRejected(missing, "which a plan may not change")
+
+    def test_a_plan_larger_than_the_parser_reads_is_refused_as_the_parser_refuses_it(self):
+        self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n"})
+        huge = plan_of(1) + "x" * 200_001
+        verdict = self.judge("plan", {PLAN: huge})
+        (problem,) = verdict.problems
+        self.assertTrue(problem.startswith("the plan does not follow factory/PLAN_FORMAT.md:"), problem)
+
+    def test_a_commit_that_would_close_the_epic_is_refused_for_every_kind_of_run(self):
+        messages = ["Closes #12", "fixes: #12", "RESOLVED #12", "Add the design\n\nFixes #12",
+                    "Closes https://github.com/o/r/issues/12", "closed:#12"]
+        for kind, files, base in (("design", {DESIGN: "# Design\n"}, DOCUMENT_BASE),
+                                  ("plan", {PLAN: plan_of(1)}, {**DOCUMENT_BASE, DESIGN: "# Design\n"})):
+            self.new_base(base)
+            for message in messages:
+                with self.subTest(kind=kind, message=message):
+                    verdict = self.judge(kind, files, message=message)  # the job id is that of a fix run
+                    self.assertRejected(verdict, f"commit {self.work.head[:12]} has a message that closes the epic")
+
+    def test_other_messages_follow_the_rule_that_holds_without_documents(self):
+        self.new_base(DOCUMENT_BASE)
+        for message in ("See #12", "Design for #12", "Add the design (#12)"):
+            with self.subTest(message=message):
+                self.assertEqual(self.judge("design", {DESIGN: "# Design\n"}, message=message).problems, ())
+        verdict = self.judge("design", {DESIGN: "# Design\n"}, message="Closes #13")
+        self.assertEqual(verdict.problems,
+                         (f"commit {self.work.head[:12]} has a message that mentions people or other issues",))
+
+    def test_without_documents_nothing_changes(self):
+        bundle = self.bundle_of({"apps/demo/src/x.ts": "export {};\n"}, message="Closes #12")
+        self.assertEqual(self.check(bundle).problems, ())
+        self.assertEqual(self.check(bundle, documents=None).problems, ())
+        self.new_base(DOCUMENT_BASE)
+        again = self.bundle_of({"apps/demo/src/x.ts": "export {};\n"}, message="Closes #12")
+        self.assertRejected(self.check(again, documents=bundle_check.Documents("design", "demo", 12)))
+
+    def test_other_kinds_are_neither_limited_nor_asked_for_documents(self):
+        self.new_base(DOCUMENT_BASE)
+        verdict = self.judge("fix", {"apps/demo/src/x.ts": "export {};\n"})
+        self.assertEqual(verdict.problems, ())
+
+    def test_an_app_or_epic_that_cannot_name_a_path_is_refused_without_asking_git(self):
+        self.new_base(DOCUMENT_BASE)
+        for app, epic in (("../x", 12), ("", 12), ("demo", 0), ("demo", True)):
+            with self.subTest(app=app, epic=epic):
+                verdict = self.judge("design", {DESIGN: "# Design\n"}, app=app, epic=epic)
+                self.assertFalse(verdict.ok)
+                self.assertNotIn(UNREADABLE, verdict.problems)
+
+    def test_a_problem_in_check_11_does_not_hide_the_earlier_checks_and_comes_after_them(self):
+        self.new_base(DOCUMENT_BASE)
+        verdict = self.judge("design", {"apps/demo/src/x.ts": KEY})
+        self.assertRejected(verdict, "possible provider key")
+        self.assertEqual(verdict.problems[-1], "the commits leave no DESIGN.md in one directory "
+                                               "apps/demo/docs/epics/12-<slug>/")
 
 
 if __name__ == "__main__":

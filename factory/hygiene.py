@@ -35,7 +35,13 @@ _MENTION = re.compile(r"@[A-Za-z0-9]")
 _GITHUB_LINK = re.compile(r"github\.com/", re.IGNORECASE)
 _ISSUE_NUMBER = re.compile(r"#([0-9]+)")  # explicit [0-9]: \d would accept other scripts' digits
 # `GH-<n>` names an issue too, and `owner/repo#<n>` one in another repository even when the number is the job's own
-_OTHER_REFERENCE = re.compile(r"GH-[0-9]|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]", re.IGNORECASE)
+_REPOSITORY = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+_OTHER_REFERENCE = re.compile(rf"GH-[0-9]|{_REPOSITORY}#[0-9]", re.IGNORECASE)
+# The words GitHub closes an issue for, unless a letter precedes them (`prefix #12` closes nothing), with an optional
+# colon and any space before the reference. A message is judged for any repository's reference to the number: it
+# is the conservative reading, and a reference to another repository is refused by `message_problems` anyway.
+_CLOSING_KEYWORD = r"(?<![A-Za-z])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s*"
+_ISSUE_LOCATION = rf"(?:#|GH-|{_REPOSITORY}#|(?:https?://)?(?:www\.)?github\.com/{_REPOSITORY}/(?:issues|pull)/)"
 _SEPARATORS = "  "  # the bot removes the line and paragraph separators before posting, as it removes controls
 
 
@@ -108,3 +114,14 @@ def message_problems(message: str, own_issue: int | None) -> list[str]:
         match.group(1) != str(own_issue) for match in _ISSUE_NUMBER.finditer(message))
     found = (_MENTION.search(message) is not None, _GITHUB_LINK.search(message) is not None, others)
     return [label for label, holds in zip(MESSAGE_LABELS, found) if holds]
+
+
+def closes_epic(message: str, epic: int) -> bool:
+    """Whether a closing keyword stands directly before a reference to issue `epic` in a commit message.
+
+    Merging a pull request whose commit says so closes the epic, which only the factory may do once its steps are
+    done; the rule is for the commits of a design or a plan. A number that cannot be an issue's closes nothing.
+    """
+    if not isinstance(epic, int) or isinstance(epic, bool) or epic < 1:
+        return False
+    return re.search(rf"{_CLOSING_KEYWORD}{_ISSUE_LOCATION}0*{epic}(?![0-9])", message, re.IGNORECASE) is not None
