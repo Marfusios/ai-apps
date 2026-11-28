@@ -26,6 +26,16 @@ CHUNK = 65536
 PUSH_OUTPUT_LIMIT = 100_000  # bytes of `git push --porcelain` output that are read, far more than a push prints
 # Automatic gc and maintenance would start a git that outlives the call and holds its pipes.
 NO_MAINTENANCE = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+NO_REPLACE = "--no-replace-objects"  # a replace ref in pushed content must not change what a read returns
+PATH_COMPONENT = re.compile(r"[A-Za-z0-9._-]+")
+MAX_PATH_CHARS = 512
+ENTRY_LIMIT = 4096  # bytes of the one `ls-tree` line a path can give: a mode, a type, an id and a path
+DIRECTORY_LIMIT = 1_000_000  # bytes of a directory listing that are read
+NOT_A_COMMIT = 1  # `rev-parse --verify --quiet` exits 1 when the name is no commit, 128 when git itself fails
+UNKNOWN_COMMIT = 128  # `merge-base --is-ancestor` exits 128 for a commit the repository lacks, and for a failure
+REGULAR_FILE_MODES = ("100644", "100755")
+TREE_MODE = "040000"
+LISTED_TYPES = ("blob", "tree", "commit")
 
 
 class GitError(Exception):
@@ -54,10 +64,10 @@ class GitOutputTooLarge(GitError):
 
 
 def _subcommand(args: tuple[str, ...]) -> str:
-    """The git command's name, past the `-c name=value` pairs that may come before it."""
+    """The git command's name, past the `-c name=value` pairs and the global options that may come before it."""
     index = 0
-    while index < len(args) and args[index] == "-c":
-        index += 2
+    while index < len(args) and args[index] in ("-c", NO_REPLACE):
+        index += 2 if args[index] == "-c" else 1
     return args[index] if index < len(args) else ""
 
 
@@ -256,3 +266,153 @@ def push(workrepo: Path, url: str, token: str, sha: str, branch: str) -> None:
     if any(line.startswith("!	") for line in output.decode("utf-8", "replace").splitlines()):
         raise PushRefused("push", status)
     raise GitError("push", status)
+
+
+# Reading the mirror as data. What is in a commit is whatever was pushed to GitHub, so these readers run only
+# plumbing that prints stored objects (`rev-parse`, `merge-base`, `ls-tree`, `cat-file blob`): none of them checks
+# anything out, runs a hook, or applies a filter, a textconv or an external diff, which belong to porcelain such as
+# `diff` and `checkout` and to `cat-file --filters` and `--textconv`, never used here. `.gitattributes` in the
+# content is therefore never read. A replace ref could change what an id returns, and it comes with the content,
+# so every command runs with `--no-replace-objects`. A commit is taken only as 40 lower-case hex digits and a path
+# only in a strict form, both refused before git runs, so neither can be read as an option, a revision expression
+# or a pathspec with magic.
+
+
+def _checked_commit(sha: object) -> str:
+    if not isinstance(sha, str) or not SHA.fullmatch(sha):
+        raise GitError("read", "refused: a commit must be 40 lower-case hexadecimal digits")
+    return sha
+
+
+def _checked_path(path: object) -> str:
+    """A path of letters, digits, dots, hyphens and underscores in components, none made only of dots or led by `-`."""
+    components = path.split("/") if isinstance(path, str) and len(path) <= MAX_PATH_CHARS else [""]
+    for component in components:
+        if not PATH_COMPONENT.fullmatch(component) or component.startswith("-") or not component.strip("."):
+            raise GitError("read", "refused: a path must be components of letters, digits, dots, hyphens and underscores")
+    return path
+
+
+def _plumbing(repo: Path, *args: str, max_output: int | None = None) -> tuple[int, bytes]:
+    return run_git_status(repo, NO_REPLACE, *args, max_output=max_output)
+
+
+def has_commit(repo: Path, sha: str) -> bool:
+    """Whether the repository holds that commit. A missing object and one that is no commit both answer False.
+
+    The answer comes from the exit status of `rev-parse --verify --quiet`: 0 for a commit, 1 for none, and any other
+    status (128 for a missing repository, say) is a failure that raises GitError. The wording of git's complaint,
+    which depends on its locale and version, is never read.
+    """
+    status, _ = _plumbing(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{_checked_commit(sha)}^{{commit}}")
+    if status == 0:
+        return True
+    if status == NOT_A_COMMIT:
+        return False
+    raise GitError("rev-parse", status)
+
+
+def is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    """Whether `ancestor` is `descendant` or lies in its history; False too when the repository lacks either commit.
+
+    `merge-base --is-ancestor` exits 0 for yes and 1 for no. It exits 128 both for an unknown commit and for a
+    failure, so on 128 `has_commit` tells them apart by its own exit status: a lacking commit is "no", and a
+    repository that cannot be read raises GitError there.
+    """
+    first, second = _checked_commit(ancestor), _checked_commit(descendant)
+    status, _ = _plumbing(repo, "merge-base", "--is-ancestor", first, second)
+    if status == 0:
+        return True
+    if status == ANSWERED_NO:
+        return False
+    if status == UNKNOWN_COMMIT and not (has_commit(repo, first) and has_commit(repo, second)):
+        return False
+    raise GitError("merge-base", status)
+
+
+def _entry(repo: Path, commit: str, path: str) -> tuple[str, str, str] | None:
+    """The mode, type and id of the one tree entry at `path`, from a single `ls-tree` answer; None when there is none.
+
+    A path that git matched under another case (a mirror on a case-insensitive file system) is no entry.
+    """
+    status, output = _plumbing(repo, "ls-tree", "-z", _checked_commit(commit), "--", _checked_path(path),
+                               max_output=ENTRY_LIMIT)
+    if status != 0:
+        raise GitError("ls-tree", status)
+    records = [record for record in output.split(b"\0") if record]
+    if not records:
+        return None
+    parsed = _parse_entry(records[0]) if len(records) == 1 else None
+    if parsed is None:
+        raise GitError("ls-tree", "output of an unexpected form")
+    mode, kind, oid, name = parsed
+    return (mode, kind, oid) if name == path else None
+
+
+def _parse_entry(record: bytes) -> tuple[str, str, str, str] | None:
+    head, tab, name = record.partition(b"\t")
+    fields = head.decode("ascii", "replace").split(" ")
+    if not tab or len(fields) != 3 or not SHA.fullmatch(fields[2]):
+        return None
+    try:
+        return fields[0], fields[1], fields[2], name.decode("utf-8")
+    except UnicodeDecodeError:
+        return fields[0], fields[1], fields[2], ""
+
+
+def list_directory(repo: Path, commit: str, path: str) -> tuple[tuple[str, str], ...] | None:
+    """The `(type, name)` of each entry of the tree at `path` in `commit`, as git prints them (`blob`, `tree`,
+    `commit`); None when that path is no tree there (a file, a link, a submodule or nothing).
+
+    A name that is not a strict path component is left out, since no later path could use it. The listing is read
+    under a cap of DIRECTORY_LIMIT bytes, and more raises GitOutputTooLarge; a failure of git raises GitError.
+    """
+    entry = _entry(repo, commit, path)
+    if entry is None or entry[0] != TREE_MODE or entry[1] != "tree":
+        return None
+    status, output = _plumbing(repo, "ls-tree", "-z", entry[2], max_output=DIRECTORY_LIMIT)
+    if status != 0:
+        raise GitError("ls-tree", status)
+    listed = []
+    for record in output.split(b"\0"):
+        parsed = _parse_entry(record) if record else None
+        if parsed is not None and parsed[1] in LISTED_TYPES and _is_component(parsed[3]):
+            listed.append((parsed[1], parsed[3]))
+    return tuple(listed)
+
+
+def _is_component(name: str) -> bool:
+    return bool(PATH_COMPONENT.fullmatch(name)) and not name.startswith("-") and bool(name.strip("."))
+
+
+def read_file(repo: Path, commit: str, path: str, limit: int) -> bytes | None:
+    """The bytes of the regular file at `path` in `commit`; None when there is none, or the entry is a link, a tree
+    or a submodule (a link's content is only a path, which must never be followed).
+
+    The entry's mode and blob id come from one `ls-tree` answer and that blob is read by its id, so the type that
+    was checked is the object that is read. The read is capped at `limit` bytes: git is stopped at the first byte
+    past it and GitOutputTooLarge is raised, so a huge blob is never held.
+    """
+    entry = _entry(repo, commit, path)
+    if entry is None or entry[0] not in REGULAR_FILE_MODES or entry[1] != "blob":
+        return None
+    return run_git(repo, NO_REPLACE, "cat-file", "blob", entry[2], max_output=limit)
+
+
+class MirrorReader:
+    """The four readers on one repository, which is what `factory.epics.Mirror` asks for."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def has_commit(self, sha: str) -> bool:
+        return has_commit(self.path, sha)
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        return is_ancestor(self.path, ancestor, descendant)
+
+    def list_directory(self, commit: str, path: str) -> tuple[tuple[str, str], ...] | None:
+        return list_directory(self.path, commit, path)
+
+    def read_file(self, commit: str, path: str, limit: int) -> bytes | None:
+        return read_file(self.path, commit, path, limit)
