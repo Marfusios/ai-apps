@@ -730,3 +730,113 @@ Plain words, short sentences, present tense, no em dashes; nothing described as 
 
    The plan should come out at about three steps: the reference as a pure function in `shared/` with its unit tests, the case page action with a web test, and the Compare page action with a web test. Watch, in order: the design pull request with `status:design` and the document review; a `/factory revise` on it; the merge, then the plan pull request with `status:plan` and the linter in its `repository` check; the merge, then the split (three step issues attached as sub-issues, the checklist in the epic's body); each step's pull request, its checks, review, fix rounds if any and hand-off; a small merged change to `PLAN.md` that rewords a step not started yet, and its issue's body following it; the summary and `status:done` after the last merge. Write down, for "As built", every API answer that differed from this plan, starting with the items marked "to confirm on the first live run". A formatter for AirCase, the follow-up its `factory.toml` names, was considered for the rehearsal and set aside: it reformats the whole app in one step, a diff too large to watch the pipeline by, and it is a chore for the `factory:fix` track.
 5. Write this plan's "As built" section from the reviews and the rehearsal.
+
+---
+
+## As built
+
+This plan was carried out task by task, each with its own review and fix rounds, and then a review
+of the whole branch. The reviews changed a number of details, so where a task's text above and the
+code differ, the code and [the design](../DESIGN.md) are right. The task texts are kept as the
+record of what was planned. The rulings that changed how an epic moves are in
+[Rulings made during the build](#rulings-made-during-the-build); they are not repeated here. The
+other differences that matter:
+
+- **Job files.** `job.json` holds `epic` as `0` and `step_id` as `""` for a run that belongs to no
+  epic or step, not `null`, and every `job.json` holds `plan_base`: the head of `main` on a plan
+  branch and `""` on any other. The agent contract says so.
+- **The unit of a run.** A module the file structure does not list, `factory/units.py`, holds the
+  unit of work a run belongs to (its branch, its epic and its step) and what a run needs before it
+  starts. It brings two recoverable errors: `NotReady`, when the mirror does not yet show what the
+  run needs, such as the design's merge in a plan run's base or a dependency's merge in a step
+  run's, and `PlanChanged`, when a step's first run would build another text than its step issue
+  was made from. Either fails the action for the poll, and the next poll decides again.
+- **The split's result.** `Splitter.sync` returns a `SyncResult`, the number of writing requests
+  and the reason the sync ended (`split.SYNC_REASONS`), instead of an integer, and the dispatcher
+  logs one fixed line for each reason but `done`.
+- **The create.** A create is up to three requests (the issue, the label when GitHub's answer lacks
+  it, and the attach) and starts only when all three fit within `MAX_SYNC_WRITES`, so a sync never
+  leaves an orphan of its own making. Its guard looks through the epic's sub-issues, the open
+  `factory:step` issues and one page of the bot's own open issues, where an orphan whose label
+  GitHub dropped shows, and then only labels and attaches.
+- **The epic, read afresh.** The checklist write is planned only once every step of the plan has an
+  issue. The splitter reads the epic again just before it writes the checklist, and `sync`, the
+  checklist write and `finish` write nothing for an epic that the fresh read shows closed or
+  without `factory:epic`.
+- **A unit merged before its run is published.** A design or plan run whose branch already has a
+  merged pull request, and a fix or revise run whose pull request GitHub shows merged, push none of
+  their commits, open or change no pull request, post no thread reply and set no status label; the
+  run's comment says why the commits were not published. What the unit was found in is stored with
+  the outcome, so a repeat does what the first call did. Task 10 asked only for the missing status.
+- **The finish check's plan base.** The finish check starts the repository checker with
+  `--plan-base` on every run, with the job's `plan_base` when it is a full commit id and the job's
+  base otherwise (Task 7 named the base alone), so a run that touches any plan is held to the
+  rules of a change.
+- **The linter.** Besides the rules of Task 2 it refuses a `PLAN.md` that is a link.
+- **The plan format.** `factory/PLAN_FORMAT.md` states every rule the parser applies, and these
+  grew beyond Task 1's list: a fence after quote and list markers, HTML blocks, link reference
+  definitions and underlines in the Overview, bidirectional controls and line separators, a closing
+  run of `#` in a title, the one-space rules of the title and field lines, and the cap of 100
+  problems.
+- **Closing keywords.** `hygiene.closes_epic` finds a closing keyword before any reference GitHub
+  resolves to the epic: `#<n>`, `GH-<n>`, `owner/repo#<n>` and a link to its issue or pull request
+  page, leading zeros included.
+- **The runner.** A design run skips the toolchain check only when nothing exists at the app's
+  path; a broken link or a `factory.toml` that does not load there is refused as for any run.
+
+Known limits, each a candidate for later work:
+
+- A person who detaches a closed step issue, lets the split create a new one, then reopens and
+  reattaches the old one gets a second run for that step, and the newer issue's pull request is
+  left without the factory's attention until a person closes it. An open step issue that is
+  detached is found by the create's guard and attached again, labelled again when it lacks
+  `factory:step`. The ruling above names a started step issue; with the guard as built, only a
+  closed one leads to a new issue.
+- An issue with more comments than the factory reads (ten pages of a hundred) stays unreadable.
+  An unreadable step issue holds its epic's split, summary and starts until a person closes it.
+  Removing its label does not help, since the snapshot reads every open step issue of the epic in
+  full, labelled or not.
+- A notice that is the newest marker of the view is not posted again when its cause returns after
+  having been cleared (`needs-app`, `plan-invalid`, `step-blocked`); the status label still shows
+  it.
+- A `step-changed` notice posted on a pull request is posted once more on the step issue when that
+  pull request is closed. A step's text that changes, changes back and then changes to the first
+  new version again while the step is in progress is not announced a second time.
+- A checklist that would make an epic's body longer than GitHub allows (65,536 characters) is not
+  written, and then no step of that epic starts until a person shortens the body.
+- An open step issue of the bot that a person attached to another parent makes each poll's attach
+  fail, and holds the epic's starts, until the person detaches it.
+- Once the removal of a plan's highest identifier has merged, a later change can reuse it unseen
+  (`factory/PLAN_FORMAT.md`, "Changing a plan").
+- An epic whose sub-issue listing is longer than one page of 100 is unreadable.
+- After a design that scaffolds a new app merges, the plan phase needs the app on `main`; when
+  GitHub lists the merge before the app's directory, the epic asks with `needs-app` and needs a
+  reply. A run on a pull request that merged while it ran holds every start until ten minutes
+  after it is published, since its comment is on a pull request the epic no longer reads.
+- Two texts the agent reads say what is not so. The finish check's message for a closing keyword
+  (`.claude/hooks/finish_check.py`) and the docstring of `hygiene.closes_epic` say that only the
+  factory closes an epic once its steps are done; a person closes it (decision 9). The sentence of
+  `## Merged design` says "on main at commit", and the commit is the run's base, which is the plan
+  branch's head when an earlier plan run left commits there.
+
+The first live run must confirm what the table "The GitHub API this plan uses" marks as not
+documented:
+
+- that each entry of `GET /issues/<epic>/sub_issues` is a full issue object with `id`, `number`,
+  `user`, `labels`, `state`, `state_reason` and `body`, and how many sub-issues GitHub allows a
+  parent (a plan holds at most 30 steps);
+- that `POST /issues` keeps the labels for the App's Issues write permission (when the answer lacks
+  the label, the create adds it with `POST /issues/<n>/labels`);
+- that attaching an issue that is already attached answers 422 (the splitter accepts a 422 that a
+  fresh listing shows attached);
+- the order of a merge's effects: whether `merged_at` can show before `refs/heads/main` moves (the
+  ancestor test turns that into a wait either way);
+- and what the rulings ask the rehearsal to watch: the plan phase of an epic that creates a new
+  app, and the settle wait after a merge during a run.
+
+Already confirmed against GitHub: an entry of the pull request list carries `merge_commit_sha`, so
+the snapshot's read of a merged plan pull request by number is only a fallback.
+
+### From the rehearsal
+
+The rehearsal's findings are added here after it runs.
