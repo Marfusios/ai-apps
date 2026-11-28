@@ -1007,7 +1007,11 @@ answers with a normal reply and no reset time, counts the same way and waits a m
   `issue #30: sync the step issues with the plan (3 writes)`,
   `issue #30: post the plan-invalid notice` or `issue #30: post the epic's summary`, and why a
   split wrote nothing, such as
-  `issue #30: the plan changed since the poll; the split waits for the next one`. A line names
+  `issue #30: the plan changed since the poll; the split waits for the next one`. A warning
+  that starts `issue #30: the split planned writes that were already made` on poll after poll
+  means the factory and GitHub disagree about the epic's step issues, and no step of that epic
+  starts until they agree: look at the step issues under the epic. A start that is held back
+  says why in words, such as a step it depends on whose merge is not on `main` yet. A line names
   the action or the job and the kind of error, or for a poll that failed GitHub's own message,
   never a secret and never the text of an issue. Where a user's journal is not kept apart,
   root reads the same lines with `journalctl --user-unit factory-runner.service`.
