@@ -294,9 +294,9 @@ def run_comment(
         marker["round"] = round
     if head:
         marker["head"] = head
-    round_part = f" · round {round}" if round else ""
-    header = (f"**Factory run** · stage `{stage}`{round_part} · **{OUTCOME_WORDS[outcome]}** · "
-              f"{_duration(duration_seconds)} · model `{model or 'unknown'}`")
+    round_part = f" \u00b7 round {round}" if round else ""
+    header = (f"**Factory run** \u00b7 stage `{stage}`{round_part} \u00b7 **{OUTCOME_WORDS[outcome]}** \u00b7 "
+              f"{_duration(duration_seconds)} \u00b7 model `{model or 'unknown'}`")
     reason_line = f"This run ended because {REASON_WORDS[reason]}." if reason is not None else ""
     problems_section = _problems_section(problems)
     follow_ups_section = _follow_ups_section(follow_ups)
@@ -462,13 +462,11 @@ def _step_id(value: object) -> str:
 def step_title(step: plan.Step) -> str:
     """`S<n>: ` and the title as one neutral line, within `STEP_TITLE_LIMIT` characters.
 
-    A cut title loses a character to the whitespace collapse after the cut, so the limit asked of
-    `single_line` is one above the room, and the one title that fits it exactly one character too long is
-    clipped.
+    The room left after the prefix is the limit `single_line` neutralises and cuts to, so the title is
+    neutralised once and a title that does not fit always ends with the truncation mark.
     """
     prefix = f"{_step_id(step.id)}: "
-    room = STEP_TITLE_LIMIT - len(prefix)
-    return (prefix + textsafe.single_line(step.title, room + 1)[:room]).rstrip()
+    return (prefix + textsafe.single_line(step.title, STEP_TITLE_LIMIT - len(prefix))).rstrip()
 
 
 def _code_span(text: str) -> str:
@@ -495,6 +493,8 @@ def step_body(step: plan.Step, *, epic: int, repository: str, plan_path: str) ->
     _check("digest", step.digest, _DIGEST)
     _check("repository", repository, _REPOSITORY)
     _check("plan_path", plan_path, _PLAN_PATH)
+    if int(_PLAN_PATH.fullmatch(plan_path)[1]) != epic:
+        raise ValueError("plan_path is not the plan of epic")
     mirror = (
         f"This issue mirrors step `{step_id}` of the plan for epic #{epic}. The plan on `main` is the authority: "
         f"[{plan_path}](https://github.com/{repository}/blob/main/{plan_path}). The factory rewrites this text "
@@ -543,11 +543,13 @@ def checklist(entries: Sequence[ChecklistEntry]) -> str:
 
 
 def _section_span(body: str) -> tuple[int, int] | None:
-    """Where the section stands: from the first begin marker to the first end marker after it.
+    """Where the section stands: the last begin marker that precedes the first end marker, to that end marker.
 
-    When another begin marker stands between them (a stray one a person typed, or one an earlier append left
-    in place) the section starts at the last of them, so that the text of a person between a stray marker and
-    the section is never taken for part of it. Markers count wherever they stand, a code fence included.
+    The "first end marker" is the first one after the first begin marker, so an end marker standing before every
+    begin marker is not one. When more begin markers stand before it (a stray one a person typed, or one an
+    earlier append left in place) the section starts at the last of them, so that the text of a person between
+    a stray marker and the section is never taken for part of it. A begin marker with no end marker after it
+    makes no section. Markers count wherever they stand: a marker inside a code fence is still a marker.
     """
     first = body.find(CHECKLIST_BEGIN)
     if first < 0:
@@ -564,12 +566,32 @@ def checklist_of(body: str | None) -> str | None:
     return None if span is None else (body or "")[span[0]:span[1]]
 
 
+def _check_section(section: object) -> None:
+    """Refuse text `checklist_of` would not read back whole, since a later write would then append again."""
+    if (
+        not isinstance(section, str)
+        or not section.startswith(CHECKLIST_BEGIN)
+        or not section.endswith(CHECKLIST_END)
+        or section.count(CHECKLIST_BEGIN) != 1
+        or section.count(CHECKLIST_END) != 1
+        or checklist_of(section) != section
+    ):
+        raise ValueError("section is not a checklist section")
+
+
 def with_checklist(body: str | None, section: str) -> str:
     """The body with its section replaced by `section`, or `section` appended after a blank line without one.
 
-    This rewrites text a person wrote, so everything outside the section comes back byte for byte: line
-    endings, a missing final newline, a stray marker. A missing body (GitHub's null) is an empty one.
+    The section replaced is the one `checklist_of` finds: from the last begin marker that precedes the first end
+    marker (the first one after the first begin marker), to that end marker; markers inside a code fence are
+    still markers. This rewrites text a person
+    wrote, so everything outside it comes back byte for byte: line endings, a missing final newline, a stray
+    marker. A missing body (GitHub's null) is an empty one.
+
+    Writing it twice must change nothing, which holds only when `checklist_of(section) == section`: so a
+    `section` that `checklist` did not write, in shape, is a `ValueError`.
     """
+    _check_section(section)
     text = body or ""
     span = _section_span(text)
     if span is not None:

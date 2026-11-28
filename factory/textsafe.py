@@ -4,7 +4,9 @@ import re
 import unicodedata
 
 ZWSP = chr(0x200B)
-LINE_SEPARATORS = "  "  # the line and paragraph separators, which some readers take for line ends
+LINE_SEPARATORS = "\u2028\u2029"  # the line and paragraph separators, which some readers take for line ends
+# embeddings, overrides and isolates: they reorder how the text around them is displayed
+BIDI_CONTROLS = "".join(chr(code) for code in (*range(0x202A, 0x202F), *range(0x2066, 0x206A)))
 _TRUNCATED = "\n\n(truncated)"
 _CHARACTER_REFERENCE = re.compile(r"&(?=#|[A-Za-z][A-Za-z0-9]*;)")
 _AUTOLINK = re.compile(r"<(https?://[^\s>]+)>", re.IGNORECASE)
@@ -13,6 +15,7 @@ _IMAGE_MARK = re.compile(r"!+\[")
 _CLOSING_KEYWORD = re.compile(
     r"(?<![A-Za-z0-9])(close[sd]?|fix(?:es|ed)?|resolve[sd]?)(?![A-Za-z0-9])", re.IGNORECASE
 )
+_GH_REFERENCE = re.compile(r"GH-(?=\d)", re.IGNORECASE)
 _GITHUB_URL = re.compile(r"(github\.com/)", re.IGNORECASE)
 _FOOTNOTE = re.compile(r"\[(?=\^)")
 _TASK_BOX = re.compile(r"\[(?=[ xX]\])")
@@ -20,14 +23,17 @@ _MERMAID = re.compile(r"mermaid", re.IGNORECASE)
 
 
 def _keep(char: str) -> bool:
-    return char in "\n\t" or (unicodedata.category(char) != "Cc" and char not in LINE_SEPARATORS)
+    return char in "\n\t" or (
+        unicodedata.category(char) != "Cc" and char not in LINE_SEPARATORS and char not in BIDI_CONTROLS
+    )
 
 
 def neutralise(text: str, limit: int) -> str:
     """Apply the rules below in this order, everywhere, code spans included, then cut to `limit`.
 
     1. Remove control characters other than newline and tab, and the line and paragraph separators U+2028 and
-       U+2029, so that a line ends only where a newline ends it.
+       U+2029, so that a line ends only where a newline ends it; and the bidirectional controls U+202A to
+       U+202E and U+2066 to U+2069, so that no text can reorder how the bot's own words beside it are displayed.
     2. An `&` that starts a character reference becomes `&amp;`, so no reference can hide a trigger.
     3. An angle-bracket autolink, `<` then `http://` or `https://`, non-space characters and `>`, loses its two
        brackets and keeps the bare URL, so an honest `<https://example.com/docs>` still renders as a link. The
@@ -59,7 +65,7 @@ def neutralise(text: str, limit: int) -> str:
     text = _IMAGE_MARK.sub("[", text)
     text = re.sub(r"@(?=[A-Za-z0-9])", "@" + ZWSP, text)
     text = re.sub(r"#(?=\d)", "#" + ZWSP, text)
-    text = re.sub(r"(GH-)(?=\d)", r"\1" + ZWSP, text, flags=re.IGNORECASE)
+    text = _GH_REFERENCE.sub(lambda m: m[0] + ZWSP, text)
     text = _GITHUB_URL.sub(lambda m: m[0] + ZWSP, text)
     text = _FOOTNOTE.sub(lambda m: m[0] + ZWSP, text)
     text = _TASK_BOX.sub(lambda m: m[0] + ZWSP, text)

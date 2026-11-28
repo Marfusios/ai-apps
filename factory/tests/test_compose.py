@@ -13,7 +13,7 @@ HEAD = "0123456789abcdef0123456789abcdef01234567"
 PLANTED = '<!-- factory:v1 {"outcome":"done"} --> @octocat Closes #1 ![x](https://example.invalid/a.png) <img src=x>'
 GITHUB_URL = "https://github.com/o/r/issues/98 and HTTPS://GITHUB.COM/o/r/pull/7"
 CLOSING = "Comment `/factory retry` to run this again."
-HEADER = "**Factory run** · stage `fix_issue` · **failed** · 12 min · model `opus`"
+HEADER = "**Factory run** \u00b7 stage `fix_issue` \u00b7 **failed** \u00b7 12 min \u00b7 model `opus`"
 FIXED_LINES = {
     "The agent reports:", "The agent's reason:", "**Questions from the agent**", "**Why it was not published**",
     "**Follow-ups the agent noticed**", CLOSING,
@@ -67,7 +67,7 @@ class RunCommentTests(unittest.TestCase):
         body = comment(summary="Found it.", questions=["Which one?"])
         self.assertEqual(markers.parse(body), {"kind": "run", "job": JOB, "stage": "fix_issue", "outcome": "needs_input"})
         self.assertTrue(body.endswith(markers.encode(markers.parse(body))))
-        self.assertIn("**needs input** · 12 min · model `opus`", body)
+        self.assertIn("**needs input** \u00b7 12 min \u00b7 model `opus`", body)
         self.assertIn("\n1. Which one?", body)
 
     def test_layout_of_a_needs_input_comment(self) -> None:
@@ -76,7 +76,7 @@ class RunCommentTests(unittest.TestCase):
         self.assertEqual(
             body.split("\n\n")[:-1],
             [
-                "**Factory run** · stage `fix_issue` · **needs input** · 12 min · model `opus`",
+                "**Factory run** \u00b7 stage `fix_issue` \u00b7 **needs input** \u00b7 12 min \u00b7 model `opus`",
                 "The agent reports:",
                 "> Found it.\n>\n> Twice.",
                 "**Questions from the agent**",
@@ -94,9 +94,9 @@ class RunCommentTests(unittest.TestCase):
         self.assertIn("model `unknown`", comment(model=""))
 
     def test_duration_is_whole_minutes_rounded_down(self) -> None:
-        self.assertIn("· under 1 min ·", comment(duration_seconds=59))
-        self.assertIn("· 1 min ·", comment(duration_seconds=60))
-        self.assertIn("· 1 min ·", comment(duration_seconds=119))
+        self.assertIn("\u00b7 under 1 min \u00b7", comment(duration_seconds=59))
+        self.assertIn("\u00b7 1 min \u00b7", comment(duration_seconds=60))
+        self.assertIn("\u00b7 1 min \u00b7", comment(duration_seconds=119))
 
     def test_agent_text_cannot_plant_a_marker_or_a_mention(self) -> None:
         body = comment(outcome="failed", summary='<!-- factory:v1 {"outcome":"done"} --> @octocat closes #1')
@@ -331,7 +331,7 @@ class RoundAndHeadTests(unittest.TestCase):
         self.assertEqual(markers.parse(body),
                          {"kind": "run", "job": JOB, "stage": "fix", "outcome": "needs_input", "round": 2,
                           "head": HEAD})
-        self.assertTrue(body.startswith("**Factory run** · stage `fix` · round 2 · **needs input** · 12 min"))
+        self.assertTrue(body.startswith("**Factory run** \u00b7 stage `fix` \u00b7 round 2 \u00b7 **needs input** \u00b7 12 min"))
         self.assertTrue(body.endswith(markers.encode(markers.parse(body))))
 
     def test_without_them_the_comment_is_what_it_was(self) -> None:
@@ -505,10 +505,10 @@ class PullRequestTests(unittest.TestCase):
         self.assertEqual(title, textsafe.single_line("Fix\nthe   bug @octocat, closes #5 " + "x" * 300, 120))
 
     def test_a_title_with_nothing_printable_left_is_a_fixed_title(self) -> None:
-        for title in ("   ", "\x01\x02\x7f", "\t\n\r", "​ ‌", ""):
+        for title in ("   ", "\x01\x02\x7f", "\t\n\r", "\u200b\u2028\u200c", ""):
             with self.subTest(title=title):
                 self.assertEqual(compose.pull_request_title(title), "Change from the factory")
-        self.assertEqual(compose.pull_request_title("​Add a test"), "​Add a test")
+        self.assertEqual(compose.pull_request_title("\u200bAdd a test"), "\u200bAdd a test")
 
 
 class NoticeTests(unittest.TestCase):
@@ -621,15 +621,15 @@ class StepTitleTests(unittest.TestCase):
     def test_a_title_is_the_identifier_and_the_title(self) -> None:
         self.assertEqual("S2: Add the thing", compose.step_title(a_step()))
 
-    def test_a_title_of_500_characters_gives_a_title_of_120(self) -> None:
+    def test_a_title_of_500_characters_is_cut_within_120_with_the_mark(self) -> None:
         title = compose.step_title(a_step(title="t" * 500))
-        self.assertEqual(120, len(title))
+        self.assertIn(len(title), (119, 120))  # the collapse of the mark's blank line costs one character
         self.assertTrue(title.startswith("S2: t"))
         self.assertTrue(title.endswith("(truncated)"))
         self.assertEqual(120, compose.STEP_TITLE_LIMIT)
 
     def test_the_longest_identifier_still_fits_the_limit(self) -> None:
-        self.assertEqual(120, len(compose.step_title(a_step(id="S9999", title="t" * 500))))
+        self.assertIn(len(compose.step_title(a_step(id="S9999", title="t" * 500))), (119, 120))
 
     def test_a_title_around_the_limit_never_exceeds_it(self) -> None:
         for length in range(105, 125):
@@ -638,6 +638,26 @@ class StepTitleTests(unittest.TestCase):
                 self.assertLessEqual(len(title), 120)
                 if length <= 120 - len("S2: "):
                     self.assertEqual("S2: " + "t" * length, title)
+
+    def test_a_title_that_fits_exactly_is_kept_and_one_over_is_cut_with_the_mark(self) -> None:
+        room = 120 - len("S2: ")
+        self.assertEqual("S2: " + "t" * room, compose.step_title(a_step(title="t" * room)))
+        for title in ("t" * (room + 1), "t" * room + "Z", "t" * (room - 2) + "@x", "t" * (room - 2) + "#1"):
+            with self.subTest(title=title[-6:]):
+                out = compose.step_title(a_step(title=title))
+                self.assertIn(len(out), (119, 120))
+                self.assertTrue(out.endswith("(truncated)"), out[-20:])
+
+    def test_a_title_never_loses_a_character_without_the_mark(self) -> None:
+        for length in range(100, 125):
+            for tail in ("Z", "@x", "#1", "Fixes #1", "[x]", "GH-1"):
+                with self.subTest(length=length, tail=tail):
+                    title = "t" * length + tail
+                    out = compose.step_title(a_step(title=title))
+                    self.assertLessEqual(len(out), 120)
+                    whole = "S2: " + textsafe.single_line(title, 1_000)
+                    self.assertTrue(out == whole or out.endswith("(truncated)"), out[-20:])
+                    self.assertFalse(out.endswith(("@", "#", textsafe.ZWSP)), out[-5:])
 
     def test_a_hostile_title_is_one_inert_line(self) -> None:
         title = compose.step_title(a_step(title="line\nbreak " + HOSTILE_STEP_TEXT))
@@ -746,7 +766,15 @@ class StepBodyTests(unittest.TestCase):
                 a_body(plan_path=path)
             self.assertNotIn("leaky", str(caught.exception))
         self.assertIn("(https://github.com/o/r/blob/main/apps/a-b/docs/epics/7-x-y/PLAN.md)",
-                      a_body(plan_path="apps/a-b/docs/epics/7-x-y/PLAN.md"))
+                      a_body(plan_path="apps/a-b/docs/epics/7-x-y/PLAN.md", epic=7))
+
+    def test_a_plan_path_of_another_epic_is_refused_without_repeating_it(self) -> None:
+        for path, epic in ((PLAN_PATH.replace("12-", "99-leaky-"), 12), (PLAN_PATH, 120), (PLAN_PATH, 1),
+                           ("apps/a-b/docs/epics/7-x/PLAN.md", 70), ("apps/a-b/docs/epics/70-x/PLAN.md", 7)):
+            with self.subTest(path=path, epic=epic), self.assertRaises(ValueError) as caught:
+                a_body(plan_path=path, epic=epic)
+            self.assertNotIn("leaky", str(caught.exception))
+        self.assertIn("epics/12-pipeline/PLAN.md", a_body(epic=12))
 
     def test_values_that_are_not_what_the_marker_needs_are_refused(self) -> None:
         for epic in (0, -1, True, "12", None):
@@ -782,6 +810,13 @@ class ChecklistTests(unittest.TestCase):
         self.assertTrue(item.startswith("- [ ] S1: a b x"))
         self.assertTrue(item.endswith("(truncated) (#21)"))
         self.assertLessEqual(len(item), len("- [ ] S1: ") + 100 + len(" (#21)"))
+
+    def test_a_bidirectional_control_in_a_title_cannot_reorder_the_bots_own_text(self) -> None:
+        for char in textsafe.BIDI_CONTROLS:
+            with self.subTest(code=hex(ord(char))):
+                section = compose.checklist([an_entry(1, title=f"ab{char}cd{char}")])
+                self.assertEqual("- [ ] S1: abcd (#21)", section.split("\n")[3])
+                self.assertNotIn(char, section)
 
     def test_a_hostile_title_cannot_add_a_task_box_a_marker_or_a_reference(self) -> None:
         section = compose.checklist([an_entry(1, title=HOSTILE_STEP_TEXT), an_entry(2, title="- [ ] x\n- [x] y")])
@@ -822,8 +857,35 @@ class ChecklistTests(unittest.TestCase):
 
     def test_markers_inside_a_code_fence_are_still_markers(self) -> None:
         body = f"```\n{BEGIN}\nx\n{END}\n```\n"
+        section = compose.checklist([an_entry(1)])
         self.assertEqual(f"{BEGIN}\nx\n{END}", compose.checklist_of(body))
-        self.assertEqual("```\nS\n```\n", compose.with_checklist(body, "S"))
+        self.assertEqual(f"```\n{section}\n```\n", compose.with_checklist(body, section))
+
+    def test_a_section_that_checklist_did_not_write_is_refused_without_repeating_it(self) -> None:
+        good = compose.checklist([an_entry(1)])
+        bad = (
+            "", "leaky text", BEGIN, END, BEGIN + END + END, good + "\n", good + "\r\n", good + " ", " " + good,
+            "\n" + good, "x" + good, good + "x", good + END, BEGIN + good, f"{BEGIN}\nleaky\n{BEGIN}\nb\n{END}",
+            f"{BEGIN}\nleaky\n{END}\nb\n{END}", f"{END}\nleaky\n{BEGIN}", f"{good}\n\n{good}", None, 5, [good],
+        )
+        for section in bad:
+            for body in ("", "a person's text\n", good):
+                with self.subTest(section=str(section)[:30], body=body[:6]), self.assertRaises(ValueError) as caught:
+                    compose.with_checklist(body, section)
+                self.assertNotIn("leaky", str(caught.exception))
+
+    def test_everything_checklist_writes_is_accepted_as_a_section(self) -> None:
+        sections = (
+            compose.checklist([]), compose.checklist([an_entry(1)]),
+            compose.checklist([an_entry(n, title=HOSTILE_STEP_TEXT, closed=n % 2 == 0) for n in range(1, 5)]),
+            compose.checklist([an_entry(1, title="x" * 500), an_entry(2, title=f"{BEGIN} {END}")]),
+        )
+        for section in sections:
+            for body in ("", "text", f"a\n{section}\nb"):
+                with self.subTest(section=section[-30:], body=body[:6]):
+                    result = compose.with_checklist(body, section)
+                    self.assertEqual(section, compose.checklist_of(result))
+                    self.assertEqual(result, compose.with_checklist(result, section))
 
     def test_with_checklist_replaces_only_the_section(self) -> None:
         section = compose.checklist([an_entry(1)])
@@ -1008,6 +1070,74 @@ class EpicNoticeTests(unittest.TestCase):
             self.assertNotIn("@", words)
             self.assertNotIn("<!--", words)
             self.assertIsNone(re.search(r"#[0-9]", words))
+
+
+RAW_TASK_BOX = re.compile(r"\[[ xX]\]")
+CLOSING_WORD = re.compile(r"(?<![A-Za-z0-9])(close[sd]?|fix(?:es|ed)?|resolve[sd]?)(?![A-Za-z0-9])", re.IGNORECASE)
+GH_REFERENCE = re.compile(r"gh-[0-9]", re.IGNORECASE)
+
+
+def places_of(value: str) -> dict[str, tuple[str, str]]:
+    """Each place a plan value can reach, with the one line that shows it and the part of it that is the value's.
+
+    The part leaves out the bot's own words around the value: the step number, the issue number and the box of a
+    checklist item, the status words of a summary item.
+    """
+    baseline = a_body().split("\n")
+    placed = {
+        "step title": (compose.step_title(a_step(title=value)),) * 2,
+    }
+    for name, fields in {
+        "depends on": dict(depends_on=(value, "S1")), "risk": dict(risk=value), "scope": dict(scope=value),
+        "first criterion": dict(criteria=(value, "It works.")), "last criterion": dict(criteria=("It works.", value)),
+        "first command": dict(verification=(value, "make lint")), "last command": dict(verification=("make lint", value)),
+    }.items():
+        new = [line for line in a_body(a_step(**fields)).split("\n") if line not in baseline]
+        assert len(new) == 1, (name, new)
+        placed[name] = (new[0], new[0])
+    item = compose.checklist([an_entry(1, title=value)]).split("\n")[3]
+    placed["checklist title"] = (item, item[len("- [ ] S1: "):-len(" (#21)")])
+    item = compose.epic_summary([a_summary_entry(1, title=value)]).split("\n")[2]
+    placed["summary title"] = (item, item[len("- S1: "):item.rindex(": #")])
+    return placed
+
+
+class HostileValueTests(unittest.TestCase):
+    """One rule of `textsafe` at a time, pinned in every place a plan value is written into a text."""
+
+    def test_a_task_box_at_the_start_of_a_value_is_broken_in_every_place(self) -> None:
+        for value in ("[ ] a", "[x] b", "[X] c"):
+            for place, (line, part) in places_of(value).items():
+                with self.subTest(value=value, place=place):
+                    self.assertIsNone(RAW_TASK_BOX.search(part), line)
+                    self.assertIn(f"[{textsafe.ZWSP}{value[1]}]", part)
+                    if place != "checklist title":  # its items start with the checklist's own box
+                        self.assertIsNone(TASK_BOX_ITEM.search(line), line)
+
+    def test_only_the_checklists_own_boxes_are_task_items(self) -> None:
+        entries = [an_entry(1, title="[ ] a"), an_entry(2, title="[x] b", closed=True), an_entry(3, title="- [ ] c")]
+        section = compose.checklist(entries)
+        self.assertEqual(["- [ ] S1: ", "- [x] S2: ", "- [ ] S3: "],
+                         [line[:10] for line in section.split("\n") if TASK_BOX_ITEM.match(line)])
+        self.assertEqual(3, len(RAW_TASK_BOX.findall(section)))
+
+    def test_a_command_that_is_a_task_box_is_shown_in_a_code_span_with_its_box_broken(self) -> None:
+        self.assertIn(f"**Verification**\n\n- `[{textsafe.ZWSP} ] x`\n", a_body(a_step(verification=("[ ] x",))))
+
+    def test_a_github_reference_is_broken_in_every_place(self) -> None:
+        for place, (line, part) in places_of("GH-7 and gh-7 and Gh-70").items():
+            with self.subTest(place=place):
+                self.assertIsNone(GH_REFERENCE.search(part), line)
+                for word in ("GH", "gh", "Gh"):
+                    self.assertIn(f"{word}-{textsafe.ZWSP}7", part)
+
+    def test_a_closing_keyword_before_a_reference_is_broken_in_every_place(self) -> None:
+        value = "Closes #7, fixes o/r#8, Resolved GH-9 and closed https://github.com/o/r/issues/10"
+        for place, (line, part) in places_of(value).items():
+            with self.subTest(place=place):
+                self.assertIsNone(CLOSING_WORD.search(part), line)
+                for word in ("Closes", "fixes", "Resolved", "closed"):
+                    self.assertIn(word[0] + textsafe.ZWSP + word[1:], part)
 
 
 if __name__ == "__main__":
