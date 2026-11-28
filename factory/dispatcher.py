@@ -155,6 +155,16 @@ def _closed_recently(spool: Spool, job_id: str, now: datetime) -> bool:
     return now - closed_at < SETTLE_WINDOW
 
 
+def _epic_of(spool: Spool, job_id: str) -> int:
+    """The epic the job's own `job.json` names, 0 for none: no job file, an odd one, or no usable number in it."""
+    try:
+        record = spool.read_job_json(job_id, "job.json")
+    except SpoolError:
+        return 0
+    epic = record.get("epic") if record else None
+    return epic if isinstance(epic, int) and not isinstance(epic, bool) and epic > 0 else 0
+
+
 def job_views(spool: Spool, now: datetime, *, close_unreadable: bool = True) -> list[JobView]:
     """A view of every job that is not closed, and of each job published within the last ten minutes.
 
@@ -170,12 +180,12 @@ def job_views(spool: Spool, now: datetime, *, close_unreadable: bool = True) -> 
             issue = None
         if state == "closed":
             if issue is not None and _closed_recently(spool, job_id, now):
-                views.append(JobView(job_id, issue, state))
+                views.append(JobView(job_id, issue, state, _epic_of(spool, job_id)))
         elif issue is None:
             if close_unreadable:
                 spool.close(job_id, UNREADABLE_REQUEST, now)
         else:
-            views.append(JobView(job_id, issue, state))
+            views.append(JobView(job_id, issue, state, _epic_of(spool, job_id)))
     return views
 
 

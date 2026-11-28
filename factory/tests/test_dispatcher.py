@@ -118,16 +118,33 @@ class JobViewsTest(unittest.TestCase):
         self.spool = Spool(self.root / "spool")
         self.spool.prepare("dispatcher")
 
-    def submit(self, issue: int = 12, *, request: bytes | None = None) -> str:
+    def submit(self, issue: int = 12, *, request: bytes | None = None, job_file: bytes | None = None) -> str:
         job = new_job_id("fix_issue", issue, NOW)
         record = jobs.request_file(job_id=job, stage="fix_issue", app="demo", branch=f"factory/fix-{issue}",
                                    base_sha="a" * 40, repository=REPOSITORY, config=CONFIG, bot=BOT)
-        self.spool.submit(job, {"request.json": request if request is not None else json.dumps(record).encode()})
+        files = {"request.json": request if request is not None else json.dumps(record).encode()}
+        if job_file is not None:
+            files["job.json"] = job_file
+        self.spool.submit(job, files)
         return job
 
     def test_a_live_job_has_a_view_with_its_issue_and_state(self):
         job = self.submit(12)
         self.assertEqual([(v.job_id, v.issue, v.state) for v in job_views(self.spool, NOW)], [(job, 12, "queued")])
+
+    def test_a_view_names_the_epic_of_the_jobs_own_file(self):
+        job = self.submit(12, job_file=json.dumps({"epic": 7, "step_id": "S1"}).encode())
+        self.assertEqual([(v.job_id, v.issue, v.epic) for v in job_views(self.spool, NOW)], [(job, 12, 7)])
+
+    def test_a_view_names_no_epic_when_the_job_file_gives_none_or_none_that_can_be_one(self):
+        cases = (None, b"not json", b"[]", json.dumps({"epic": None}).encode(), json.dumps({"epic": "7"}).encode(),
+                 json.dumps({"epic": True}).encode(), json.dumps({"epic": 0}).encode(),
+                 json.dumps({"epic": -3}).encode(), json.dumps({"epic": 1.5}).encode())
+        for job_file in cases:
+            with self.subTest(job_file=job_file):
+                job = self.submit(12, job_file=job_file)
+                views = [v for v in job_views(self.spool, NOW) if v.job_id == job]
+                self.assertEqual([(v.issue, v.epic) for v in views], [(12, 0)])
 
     def test_a_job_with_an_unreadable_request_is_closed_and_has_no_view(self):
         for request in (b"not json", b"[]", b'{"branch": "main"}'):

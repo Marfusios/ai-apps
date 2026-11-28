@@ -5,12 +5,15 @@ import unittest
 from datetime import datetime, timezone
 
 from factory import config as factory_config
-from factory import compose, markers
+from factory import compose, markers, plan
 from factory.decide import (
-    DESIGN_STATUS, PLAN_STATUS, CloseJob, HandOff, JobView, PostNotice, PublishRun, SetStatus, StartJob, decide,
-    reviews_to_answer, revise_instruction,
+    DESIGN_STATUS, PLAN_STATUS, CloseJob, FinishEpic, HandOff, JobView, PostNotice, PublishRun, SetStatus, StartJob,
+    SyncSteps, decide, reviews_to_answer, revise_instruction,
 )
-from factory.snapshot import Bot, Check, Comment, EpicState, Issue, PullRequest, Review, Snapshot
+from factory.epics import Write
+from factory.snapshot import (
+    Bot, Check, Comment, EpicDocuments, EpicState, Issue, PullRequest, Review, Snapshot, StepLink,
+)
 
 CONFIG = factory_config.load()
 BOT = Bot("mk-factory[bot]", 4242)
@@ -1518,6 +1521,731 @@ class SmallChangeUnchangedTest(unittest.TestCase):
         both = [PostNotice(12, "untrusted-author"), SetStatus(12, NEEDS_HUMAN, ())]
         self.assertEqual(run(issue(12, author="stranger")), both)
         self.assertEqual(run(epic_issue(author="stranger")), both)
+
+
+# An epic in its steps phase, its step issues, the split and done ---------------------------------------------------
+
+REPOSITORY = "owner/repo"
+MAIN = "a" * 40
+DIGEST = "d" * 64  # the digest of the plan file the decision saw
+PLAN_MERGED_AT = "2026-01-01T10:45:00Z"
+STEPS_LATER = "2026-01-01T11:30:00Z"  # a comment of the steps phase's own view
+STEP = "factory:step"
+PAUSE = "factory:pause"
+AUTO = object()  # "the epic's documents are the plan's"
+
+
+def plan_of(*steps: tuple[str, str], criterion: str = "It works.", title: str = "Title") -> plan.Plan:
+    """A plan parsed from real plan text: each step is (identifier, `Depends on` value)."""
+    lines = ["# Plan: Search", "", "Epic: #12", "", "## Overview", "", "The overview.", ""]
+    for step_id, depends in steps:
+        lines += [
+            f"## {step_id}: {title} {step_id}", "", f"- **Depends on:** {depends}", "- **Risk:** low",
+            "- **Scope:** apps/demo", "", "### Acceptance criteria", "", f"- {criterion}", "", "### Verification", "",
+            "- `make check`", "",
+        ]
+    parsed = plan.parse("\n".join(lines), epic=12)
+    if not parsed.ok:
+        raise AssertionError("the fixture plan must be valid")
+    return parsed
+
+
+PLAN3 = plan_of(("S1", "none"), ("S2", "none"), ("S3", "S1"))
+PLAN1 = plan_of(("S1", "none"))
+
+
+def plan_path(epic: int) -> str:
+    return f"apps/demo/docs/epics/{epic}-search/PLAN.md"
+
+
+def docs(parsed: plan.Plan | None, *, directory: str = "apps/demo/docs/epics/12-search") -> EpicDocuments:
+    return EpicDocuments(MAIN, directory, parsed, DIGEST)
+
+
+def write_text(parsed: plan.Plan, step_id: str, epic: int = 12) -> tuple[str, str]:
+    step = parsed.step(step_id)
+    return (compose.step_title(step), compose.step_body(step, epic=epic, repository=REPOSITORY, plan_path=plan_path(epic)))
+
+
+def create_write(parsed: plan.Plan, step_id: str) -> Write:
+    return Write("create", step_id, 0, *write_text(parsed, step_id))
+
+
+def step_issue(
+    number: int, step_id: str, parsed: plan.Plan = PLAN3, *, open: bool = True, labels: tuple[str, ...] = (STEP,),
+    comments: tuple[Comment, ...] = (), pr: PullRequest | None = None, unreadable: bool = False,
+    digest: str | None = None, epic: int = 12, linked: bool = True, author: str = BOT.login,
+    trigger: str | None = "auto",
+) -> Issue:
+    """A step issue as the snapshot gives it; `digest` stands for the text the body was written from."""
+    step = parsed.step(step_id)
+    if digest:
+        step = dataclasses.replace(step, digest=digest)
+    body = compose.step_body(step, epic=epic, repository=REPOSITORY, plan_path=plan_path(epic))
+    if trigger == "auto":
+        trigger = "Marfusios" if open and STEP in labels and linked and not unreadable else None
+    link = StepLink(epic, step_id, step.digest) if linked else None
+    return Issue(number, compose.step_title(step), body, author, open, labels, trigger, comments, pr,
+                 unreadable=unreadable, kind="step", author_id=BOT.user_id if linked else 0, step=link)
+
+
+def finished(number: int, step_id: str, parsed: plan.Plan = PLAN3, **options) -> Issue:
+    """A closed step issue whose pull request merged, with the status the rows leave it."""
+    shown = {"labels": (STEP, DONE), "open": False, "pr": merged(100 + number, "2026-01-01T10:50:00Z")}
+    return step_issue(number, step_id, parsed, **{**shown, **options})
+
+
+def in_progress(number: int, step_id: str, parsed: plan.Plan = PLAN3, *comments: Comment, **options) -> Issue:
+    """A step issue whose run ended `done` and whose pull request is open with pending checks."""
+    shown = {"labels": (STEP, BUILDING), "pr": checks_pull("pending"), "comments": (stage_comment(3, "step"), *comments)}
+    return step_issue(number, step_id, parsed, **{**shown, **options})
+
+
+def synced_body(parsed: plan.Plan, issues: tuple[Issue, ...], form: str = APP_FORM) -> str:
+    """The epic's body with the checklist the split would write for these step issues (the lowest number of each)."""
+    chosen: dict[str, Issue] = {}
+    for found in sorted(issues, key=lambda i: i.number):
+        if found.step is not None and found.step.epic == 12:
+            chosen.setdefault(found.step.step_id, found)
+    if not chosen:
+        return form
+    ids = [s.id for s in parsed.steps if s.id in chosen]
+    ids += sorted((k for k in chosen if parsed.step(k) is None), key=lambda k: int(k[1:]))
+    entries = [
+        compose.ChecklistEntry(k, parsed.step(k).title if parsed.step(k) else k, chosen[k].number, not chosen[k].open)
+        for k in ids
+    ]
+    return compose.with_checklist(form, compose.checklist(entries))
+
+
+def steps_epic(
+    *issues: Issue, parsed: plan.Plan = PLAN3, documents: object = AUTO, body: str | None = None,
+    comments: tuple[Comment, ...] = (), earlier: tuple[Comment, ...] = (), labels: tuple[str, ...] = ("factory:epic",),
+    trigger: str | None = "Marfusios", form: str = APP_FORM, open: bool = True, number: int = 12,
+) -> Issue:
+    """An epic in its steps phase with the step issues named; its body holds the checklist unless `body` is given."""
+    listed = tuple(i.number for i in issues if i.step is not None and i.step.epic == number)
+    state = EpicState(merged(5), merged(6, PLAN_MERGED_AT), listed, docs(parsed) if documents is AUTO else documents)
+    stream = (*earlier, *in_steps_view(*comments))
+    return dataclasses.replace(
+        issue(number, open=open, labels=labels, trigger=trigger, comments=stream),
+        body=synced_body(parsed, issues, form) if body is None else body, kind="epic", epic=state,
+    )
+
+
+def in_steps_view(*comments: Comment) -> tuple[Comment, ...]:
+    return tuple(dataclasses.replace(c, created_at=STEPS_LATER) for c in comments)
+
+
+def run_steps(*issues: Issue, jobs=(), halted: bool = False, apps: tuple[str, ...] = ("demo",)):
+    snapshot = Snapshot(tuple(issues), halted, apps, MAIN, REPOSITORY)
+    return decide(snapshot, list(jobs), NOW, CONFIG, BOT)
+
+
+def digest_notice(id: int, key: str, digest: str) -> Comment:
+    return bot_comment(id, compose.notice(key, digest=digest))
+
+
+def summary_comment(id: int, *entries: compose.SummaryEntry) -> Comment:
+    return bot_comment(id, compose.epic_summary(entries))
+
+
+EPIC_BUILDING = SetStatus(12, BUILDING, ())
+EPIC_HUMAN = SetStatus(12, NEEDS_HUMAN, ())
+
+
+def starts_step(number: int, stage: str = "step", round: int = 0) -> list:
+    return [SetStatus(number, BUILDING, ()), StartJob(number, "demo", stage, round)]
+
+
+def three_steps(**options) -> tuple[Issue, Issue, Issue]:
+    return (step_issue(21, "S1", **options), step_issue(22, "S2", **options), step_issue(23, "S3", **options))
+
+
+class StepsEpicRowsTest(unittest.TestCase):
+    def test_an_epic_without_an_app_asks_once_and_its_steps_wait(self):
+        steps = three_steps()
+        epic = steps_epic(*steps, form="A body\n")
+        self.assertEqual(run_steps(epic, *steps), [PostNotice(12, "needs-app"), EPIC_HUMAN])
+        asked = steps_epic(*steps, form="A body\n", comments=(notice_comment(3, "needs-app"),))
+        self.assertEqual(run_steps(asked, *steps), [EPIC_HUMAN])
+
+    def test_a_trusted_reply_naming_the_app_clears_the_notice_and_the_steps_go_on(self):
+        steps = three_steps()
+        asked = (notice_comment(3, "needs-app"), comment(4, "app: demo"))
+        epic = steps_epic(*steps, form="A body\n", comments=asked)
+        self.assertEqual(run_steps(epic, *steps), [EPIC_BUILDING, *starts_step(21)])
+
+    def test_no_documents_means_wait_in_every_row_that_would_otherwise_act(self):
+        late = (step_issue(21, "S1", digest="e" * 64, labels=(STEP, BUILDING), pr=checks_pull("pending"),
+                           comments=(stage_comment(3, "step"),)),)
+        cases = {
+            "no step issues": (),
+            "a first step to start": three_steps(),
+            "every step closed": (finished(21, "S1"), finished(22, "S2"), finished(23, "S3")),
+            "a step whose text changed": late,
+            "a step added after done": (finished(21, "S1"), finished(22, "S2")),
+        }
+        for name, steps in cases.items():
+            with self.subTest(name=name):
+                epic = steps_epic(*steps, documents=None, labels=("factory:epic", DONE))
+                self.assertEqual(run_steps(epic, *steps), [])
+
+    def test_no_documents_holds_back_the_restart_of_a_started_step_too(self):
+        asked = step_issue(21, "S1", PLAN1, labels=(STEP, BUILDING),
+                           comments=(stage_comment(3, "step", "needs_input"), comment(4)))
+        self.assertEqual(run_steps(steps_epic(asked, parsed=PLAN1, documents=None), asked), [])
+        self.assertEqual(run_steps(steps_epic(asked, parsed=PLAN1), asked), [EPIC_BUILDING, StartJob(21, "demo", "step")])
+
+    def test_documents_that_are_not_usable_give_plan_invalid_once_and_no_step_starts(self):
+        steps = three_steps()
+        broken = {
+            "no directory": EpicDocuments(MAIN, "", None, ""),
+            "no plan": EpicDocuments(MAIN, "apps/demo/docs/epics/12-search", None, ""),
+            "a plan with problems": docs(plan.parse("not a plan", epic=12)),
+        }
+        for name, documents in broken.items():
+            with self.subTest(name=name):
+                epic = steps_epic(*steps, documents=documents)
+                self.assertEqual(run_steps(epic, *steps), [PostNotice(12, "plan-invalid"), EPIC_HUMAN])
+                posted = steps_epic(*steps, documents=documents, comments=(notice_comment(3, "plan-invalid"),))
+                self.assertEqual(run_steps(posted, *steps), [EPIC_HUMAN])
+                done = steps_epic(*steps, documents=documents, labels=("factory:epic", NEEDS_HUMAN),
+                                  comments=(notice_comment(3, "plan-invalid"),))
+                self.assertEqual(run_steps(done, *steps), [])
+
+    def test_plan_invalid_answers_no_reply_and_no_retry(self):
+        steps = three_steps()
+        said = (notice_comment(3, "plan-invalid"), comment(4, "thanks"), comment(5, "/factory retry"))
+        epic = steps_epic(*steps, documents=EpicDocuments(MAIN, "", None, ""), comments=said)
+        self.assertEqual(run_steps(epic, *steps), [EPIC_HUMAN])
+
+    def test_plan_invalid_is_not_repeated_but_clears_when_the_plan_is_valid_again(self):
+        steps = three_steps()
+        posted = (notice_comment(3, "plan-invalid"),)
+        epic = steps_epic(*steps, comments=posted, labels=("factory:epic", NEEDS_HUMAN))
+        self.assertEqual(run_steps(epic, *steps), [SetStatus(12, BUILDING, (NEEDS_HUMAN,)), *starts_step(21)])
+
+    def test_a_marker_of_an_earlier_phases_run_in_the_view_is_looked_through(self):
+        bad = EpicDocuments(MAIN, "", None, "")
+        for stage in ("plan", "design"):
+            with self.subTest(stage=stage):
+                late = stage_comment(4, stage, "needs_input")
+                epic = steps_epic(documents=bad, comments=(notice_comment(3, "plan-invalid"), late))
+                self.assertEqual(run_steps(epic), [EPIC_HUMAN])
+
+    def test_a_marker_that_is_not_an_earlier_phases_run_is_newer_than_the_notice(self):
+        bad = EpicDocuments(MAIN, "", None, "")
+        newer = stage_comment(4, "fix", round=1)
+        epic = steps_epic(documents=bad, comments=(notice_comment(3, "plan-invalid"), newer))
+        self.assertEqual(run_steps(epic), [PostNotice(12, "plan-invalid"), EPIC_HUMAN])
+
+    def test_a_late_plan_marker_does_not_change_the_split(self):
+        late = stage_comment(3, "plan", "failed")
+        epic = steps_epic(comments=(late,))
+        writes = tuple(create_write(PLAN3, step_id) for step_id in ("S1", "S2", "S3"))
+        self.assertEqual(run_steps(epic), [SyncSteps(12, DIGEST, writes), EPIC_BUILDING])
+
+    def test_an_epic_whose_view_cannot_be_cut_gets_no_step_rows_and_its_steps_do_not_start(self):
+        steps = three_steps()
+        odd = steps_epic(*steps)
+        odd = dataclasses.replace(odd, epic=dataclasses.replace(odd.epic, plan=merged(6, "")))
+        self.assertEqual(run_steps(odd, *steps), [])
+
+
+class StepsSplitTest(unittest.TestCase):
+    def test_a_merged_plan_without_step_issues_gives_a_create_for_each_step_and_starts_nothing(self):
+        writes = tuple(create_write(PLAN3, step_id) for step_id in ("S1", "S2", "S3"))
+        self.assertEqual(run_steps(steps_epic()), [SyncSteps(12, DIGEST, writes), EPIC_BUILDING])
+
+    def test_a_split_in_sync_gives_no_sync_steps_and_the_next_step_starts(self):
+        steps = three_steps()
+        self.assertEqual(run_steps(steps_epic(*steps), *steps), [EPIC_BUILDING, *starts_step(21)])
+
+    def test_a_split_in_sync_plans_nothing_on_every_poll(self):
+        steps = three_steps()
+        epic = steps_epic(*steps)
+        first = run_steps(epic, *steps)
+        self.assertEqual(first, run_steps(epic, *steps))
+        self.assertFalse(any(isinstance(action, SyncSteps) for action in first))
+
+    def test_a_not_started_step_edited_by_a_person_is_rewritten_and_no_step_starts(self):
+        steps = list(three_steps())
+        steps[1] = dataclasses.replace(steps[1], title="My own title")
+        epic = steps_epic(*steps)
+        rewrite = Write("rewrite", "S2", 22, *write_text(PLAN3, "S2"))
+        self.assertEqual(run_steps(epic, *steps), [SyncSteps(12, DIGEST, (rewrite,)), EPIC_BUILDING])
+
+    def test_a_step_removed_from_the_plan_and_not_started_is_closed(self):
+        old = plan_of(("S1", "none"), ("S2", "none"), ("S3", "S1"), ("S4", "none"))
+        steps = (*three_steps(), step_issue(24, "S4", old))
+        epic = steps_epic(*steps)
+        self.assertEqual(run_steps(epic, *steps), [SyncSteps(12, DIGEST, (Write("close-removed", "S4", 24),)), EPIC_BUILDING])
+
+    def test_a_finished_step_is_left_alone_and_the_next_one_starts(self):
+        steps = (finished(21, "S1"), step_issue(22, "S2"), step_issue(23, "S3"))
+        self.assertEqual(run_steps(steps_epic(*steps), *steps), [EPIC_BUILDING, *starts_step(22)])
+
+    def test_an_open_step_with_a_merged_pull_request_is_closed_and_shows_done(self):
+        merged_one = in_progress(21, "S1", pr=merged(40, "2026-01-01T10:50:00Z"))
+        steps = (merged_one, step_issue(22, "S2"), step_issue(23, "S3"))
+        epic = steps_epic(*steps)
+        sync = SyncSteps(12, DIGEST, (Write("close-finished", "S1", 21),))
+        self.assertEqual(run_steps(epic, *steps), [sync, EPIC_BUILDING, SetStatus(21, DONE, (BUILDING,))])
+
+    def test_two_step_issues_for_one_step_close_the_higher_not_started_one_and_nothing_starts(self):
+        steps = (*three_steps(), step_issue(24, "S1"))
+        epic = steps_epic(*steps)
+        sync = SyncSteps(12, DIGEST, (Write("close-duplicate", "S1", 24),))
+        self.assertEqual(run_steps(epic, *steps), [sync, EPIC_BUILDING])
+
+    def test_a_duplicate_never_starts_even_when_it_has_started_and_was_answered(self):
+        asked = step_issue(24, "S1", comments=(stage_comment(3, "step", "needs_input"), comment(4)),
+                           labels=(STEP, NEEDS_HUMAN))
+        steps = (*three_steps(), asked)
+        self.assertEqual(run_steps(steps_epic(*steps), *steps), [EPIC_BUILDING, *starts_step(21)])
+
+    def test_a_checklist_that_differs_or_a_body_without_one_gives_the_checklist_write_last(self):
+        steps = three_steps()
+        wanted = Write("checklist", body=compose.checklist_of(synced_body(PLAN3, steps)))
+        for name, body in (("no checklist", APP_FORM), ("another checklist", synced_body(PLAN3, steps[:1]))):
+            with self.subTest(name=name):
+                epic = steps_epic(*steps, body=body)
+                self.assertEqual(run_steps(epic, *steps), [SyncSteps(12, DIGEST, (wanted,)), EPIC_BUILDING])
+
+    def test_a_checklist_with_crlf_line_ends_is_in_sync(self):
+        steps = three_steps()
+        body = synced_body(PLAN3, steps).replace("\n", "\r\n")
+        self.assertEqual(run_steps(steps_epic(*steps, body=body), *steps), [EPIC_BUILDING, *starts_step(21)])
+
+    def test_the_checklist_comes_after_the_other_writes(self):
+        merged_one = in_progress(21, "S1", pr=merged(40, "2026-01-01T10:50:00Z"))
+        steps = (merged_one, step_issue(22, "S2"), step_issue(23, "S3"))
+        epic = steps_epic(*steps, body=APP_FORM)
+        actions = run_steps(epic, *steps)
+        self.assertEqual([w.kind for w in actions[0].writes], ["close-finished", "checklist"])
+
+    def test_a_pause_on_the_epic_holds_the_steps_back_and_not_the_split(self):
+        paused = ("factory:epic", PAUSE)
+        steps = three_steps()
+        self.assertEqual(run_steps(steps_epic(*steps, labels=paused), *steps), [EPIC_BUILDING, SetStatus(21, QUEUED, ())])
+        writes = tuple(create_write(PLAN3, step_id) for step_id in ("S1", "S2", "S3"))
+        self.assertEqual(run_steps(steps_epic(labels=paused)), [SyncSteps(12, DIGEST, writes), EPIC_BUILDING])
+
+    def test_the_split_goes_on_while_halted(self):
+        writes = tuple(create_write(PLAN3, step_id) for step_id in ("S1", "S2", "S3"))
+        self.assertEqual(run_steps(steps_epic(), halted=True), [SyncSteps(12, DIGEST, writes), EPIC_BUILDING])
+
+    def test_an_unreadable_step_issue_stops_the_split_done_and_every_start_of_its_epic_for_the_poll(self):
+        unreadable = step_issue(22, "S2", unreadable=True)
+        missing = (step_issue(21, "S1"), unreadable)  # S3 has no issue: a create would be planned
+        self.assertEqual(run_steps(steps_epic(*missing), *missing), [])
+        closed = (finished(21, "S1"), unreadable, finished(23, "S3"))  # everything else is closed: done would be
+        self.assertEqual(run_steps(steps_epic(*closed), *closed), [])
+        waiting = (in_progress(21, "S1", comments=(comment(4),)), step_issue(22, "S2", unreadable=True), step_issue(23, "S3"))
+        asked = dataclasses.replace(waiting[0], comments=(stage_comment(3, "step", "needs_input"), comment(4)))
+        self.assertEqual(run_steps(steps_epic(asked, *waiting[1:]), asked, *waiting[1:]), [])
+
+    def test_the_polls_after_the_unreadable_one_go_on_as_usual(self):
+        steps = three_steps()
+        self.assertEqual(run_steps(steps_epic(*steps), *steps), [EPIC_BUILDING, *starts_step(21)])
+
+
+class StepsDoneTest(unittest.TestCase):
+    def closed_steps(self) -> tuple[Issue, ...]:
+        return (finished(21, "S1"), finished(22, "S2"), finished(23, "S3"))
+
+    def entries(self) -> tuple[compose.SummaryEntry, ...]:
+        return tuple(compose.SummaryEntry(f"S{n}", f"Title S{n}", 20 + n, 120 + n, True) for n in (1, 2, 3))
+
+    def test_every_step_closed_gives_the_summary_and_status_done(self):
+        steps = self.closed_steps()
+        self.assertEqual(run_steps(steps_epic(*steps), *steps), [FinishEpic(12, self.entries()), SetStatus(12, DONE, ())])
+
+    def test_with_the_summary_already_in_the_view_only_the_status_is_set(self):
+        steps = self.closed_steps()
+        epic = steps_epic(*steps, comments=(summary_comment(3, *self.entries()),))
+        self.assertEqual(run_steps(epic, *steps), [SetStatus(12, DONE, ())])
+        done = steps_epic(*steps, comments=(summary_comment(3, *self.entries()),), labels=("factory:epic", DONE))
+        self.assertEqual(run_steps(done, *steps), [])
+
+    def test_a_summary_for_other_steps_does_not_count(self):
+        steps = self.closed_steps()
+        other = tuple(dataclasses.replace(e, issue=e.issue + 30) for e in self.entries())
+        epic = steps_epic(*steps, comments=(summary_comment(3, *other),))
+        self.assertEqual(run_steps(epic, *steps), [FinishEpic(12, self.entries()), SetStatus(12, DONE, ())])
+
+    def test_a_summary_from_before_the_plan_merged_is_not_in_the_view(self):
+        steps = self.closed_steps()
+        epic = steps_epic(*steps, earlier=(summary_comment(3, *self.entries()),))
+        self.assertEqual(run_steps(epic, *steps)[0], FinishEpic(12, self.entries()))
+
+    def test_a_closed_step_without_a_merged_pull_request_counts_as_closed_and_is_told_so(self):
+        dropped = step_issue(22, "S2", open=False)
+        steps = (finished(21, "S1"), dropped, finished(23, "S3"))
+        entries = (self.entries()[0], compose.SummaryEntry("S2", "Title S2", 22, 0, False), self.entries()[2])
+        self.assertEqual(run_steps(steps_epic(*steps), *steps), [FinishEpic(12, entries), SetStatus(12, DONE, ())])
+
+    def test_a_step_added_to_the_plan_after_done_gives_a_split_and_building_again(self):
+        bigger = plan_of(("S1", "none"), ("S2", "none"), ("S3", "S1"), ("S4", "none"))
+        steps = self.closed_steps()
+        epic = steps_epic(*steps, parsed=bigger, body=synced_body(PLAN3, steps), labels=("factory:epic", DONE))
+        sync = SyncSteps(12, DIGEST, (create_write(bigger, "S4"),))
+        self.assertEqual(run_steps(epic, *steps), [sync, SetStatus(12, BUILDING, (DONE,))])
+
+    def test_a_step_issue_reopened_after_done_makes_the_epic_building_again(self):
+        reopened = step_issue(22, "S2")
+        steps = (finished(21, "S1"), reopened, finished(23, "S3"))
+        epic = steps_epic(*steps, labels=("factory:epic", DONE))
+        self.assertEqual(run_steps(epic, *steps), [SetStatus(12, BUILDING, (DONE,)), *starts_step(22)])
+
+    def test_an_open_step_issue_of_a_removed_step_keeps_the_epic_from_done(self):
+        old = plan_of(("S1", "none"), ("S2", "none"))
+        keep = plan_of(("S1", "none"))
+        steps = (finished(21, "S1", old), in_progress(22, "S2", old))
+        epic = steps_epic(*steps, parsed=keep)
+        self.assertFalse(any(isinstance(a, FinishEpic) for a in run_steps(epic, *steps)))
+
+
+class StepsBlockedTest(unittest.TestCase):
+    TWO = plan_of(("S1", "none"), ("S2", "S1"))
+
+    def test_a_next_step_whose_dependency_was_dropped_waits_while_the_epic_says_so_once(self):
+        steps = (step_issue(21, "S1", self.TWO, open=False), step_issue(22, "S2", self.TWO))
+        epic = steps_epic(*steps, parsed=self.TWO)
+        self.assertEqual(run_steps(epic, *steps), [PostNotice(12, "step-blocked"), EPIC_HUMAN])
+        posted = steps_epic(*steps, parsed=self.TWO, comments=(notice_comment(3, "step-blocked"),))
+        self.assertEqual(run_steps(posted, *steps), [EPIC_HUMAN])
+
+    def test_step_blocked_answers_no_reply_and_clears_when_the_issue_is_reopened(self):
+        steps = (step_issue(21, "S1", self.TWO, open=False), step_issue(22, "S2", self.TWO))
+        said = (notice_comment(3, "step-blocked"), comment(4, "/factory retry"))
+        epic = steps_epic(*steps, parsed=self.TWO, comments=said)
+        self.assertEqual(run_steps(epic, *steps), [EPIC_HUMAN])
+        reopened = (step_issue(21, "S1", self.TWO), step_issue(22, "S2", self.TWO))
+        later = steps_epic(*reopened, parsed=self.TWO, comments=said, labels=("factory:epic", NEEDS_HUMAN))
+        self.assertEqual(run_steps(later, *reopened), [SetStatus(12, BUILDING, (NEEDS_HUMAN,)), *starts_step(21)])
+
+    def test_a_step_whose_dependency_is_open_waits_without_a_notice_or_a_status(self):
+        steps = (in_progress(21, "S1", self.TWO), step_issue(22, "S2", self.TWO, labels=(STEP, QUEUED)))
+        epic = steps_epic(*steps, parsed=self.TWO)
+        self.assertEqual(run_steps(epic, *steps), [EPIC_BUILDING, SetStatus(22, None, (QUEUED,))])
+
+    def test_a_step_whose_dependency_is_finished_may_start(self):
+        steps = (finished(21, "S1", self.TWO), step_issue(22, "S2", self.TWO))
+        self.assertEqual(run_steps(steps_epic(*steps, parsed=self.TWO), *steps), [EPIC_BUILDING, *starts_step(22)])
+
+    def test_the_step_that_is_not_next_is_not_blocked_by_a_dropped_dependency_of_its_own(self):
+        three = plan_of(("S1", "none"), ("S2", "none"), ("S3", "S1"))
+        steps = (step_issue(21, "S1", three, open=False), step_issue(22, "S2", three), step_issue(23, "S3", three))
+        self.assertEqual(run_steps(steps_epic(*steps), *steps), [EPIC_BUILDING, *starts_step(22)])
+
+
+class StepStartsTest(unittest.TestCase):
+    def test_the_next_step_starts_with_building_and_a_step_waiting_for_earlier_ones_gets_no_status(self):
+        steps = (step_issue(21, "S1"), step_issue(22, "S2", labels=(STEP, BUILDING)), step_issue(23, "S3"))
+        self.assertEqual(run_steps(steps_epic(*steps), *steps), [EPIC_BUILDING, *starts_step(21), SetStatus(22, None, (BUILDING,))])
+
+    def test_an_issue_that_is_not_the_factorys_step_starts_nothing(self):
+        stranger = step_issue(21, "S1", linked=False, author="stranger", trigger=None)
+        unlabelled = step_issue(21, "S1", labels=())
+        other_epic = step_issue(21, "S1", epic=99)
+        for name, odd in (("created by another account", stranger), ("without the label", unlabelled),
+                          ("naming another epic", other_epic)):
+            with self.subTest(name=name):
+                epic = steps_epic(odd)
+                actions = run_steps(epic, odd)
+                self.assertFalse(any(isinstance(a, StartJob) for a in actions))
+                self.assertFalse(any(getattr(a, "issue", 0) == 21 for a in actions))
+
+    def test_an_open_step_without_the_label_is_open_for_the_order_and_for_done(self):
+        taken = step_issue(21, "S1", labels=())
+        rest = (step_issue(22, "S2"), step_issue(23, "S3"))
+        epic = steps_epic(taken, *rest)
+        self.assertEqual(run_steps(epic, taken, *rest), [EPIC_BUILDING])
+        closed = (finished(21, "S1"), finished(22, "S2"), step_issue(23, "S3", labels=()))
+        self.assertEqual(run_steps(steps_epic(*closed), *closed), [EPIC_BUILDING])
+
+    def test_a_step_whose_identifier_is_not_in_the_plan_does_not_start(self):
+        old = plan_of(("S1", "none"), ("S2", "none"), ("S3", "S1"), ("S9", "none"))
+        gone = step_issue(21, "S9", old)
+        epic = steps_epic(gone)
+        actions = run_steps(epic, gone)
+        self.assertFalse(any(isinstance(a, StartJob) for a in actions))
+        self.assertIsInstance(actions[0], SyncSteps)
+
+    def test_a_started_step_needs_only_the_plan_and_the_gates_to_start_again(self):
+        asked = step_issue(22, "S2", labels=(STEP, NEEDS_HUMAN),
+                           comments=(stage_comment(3, "step", "needs_input"), comment(4)))
+        steps = (in_progress(21, "S1"), asked)  # an earlier step is open and the split has a create to make
+        epic = steps_epic(*steps)
+        actions = run_steps(epic, *steps)
+        self.assertIsInstance(actions[0], SyncSteps)
+        self.assertEqual(actions[1:], [EPIC_BUILDING, SetStatus(22, BUILDING, (NEEDS_HUMAN,)), StartJob(22, "demo", "step")])
+
+    def test_a_step_that_started_and_is_no_longer_in_the_plan_does_not_start_again(self):
+        old = plan_of(("S1", "none"), ("S2", "none"))
+        keep = plan_of(("S1", "none"))
+        removed = step_issue(22, "S2", old, labels=(STEP, NEEDS_HUMAN),
+                             comments=(stage_comment(3, "step", "needs_input"), digest_notice(4, "step-changed", plan.REMOVED), comment(5)))
+        steps = (finished(21, "S1", old), removed)
+        epic = steps_epic(*steps, parsed=keep)
+        self.assertEqual(run_steps(epic, *steps), [EPIC_BUILDING])
+
+    def test_a_pause_on_the_step_or_its_epic_a_halt_and_a_live_job_queue_the_step(self):
+        steps = three_steps()
+        epic = steps_epic(*steps)
+        paused_step = (step_issue(21, "S1", labels=(STEP, PAUSE)), *steps[1:])
+        self.assertEqual(run_steps(steps_epic(*paused_step), *paused_step), [EPIC_BUILDING, SetStatus(21, QUEUED, ())])
+        self.assertEqual(run_steps(epic, *steps, halted=True), [EPIC_BUILDING, SetStatus(21, QUEUED, ())])
+        running = [JobView("j", 13, "running")]
+        self.assertEqual(run_steps(epic, *steps, issue(13), jobs=running),
+                         [EPIC_BUILDING, SetStatus(13, BUILDING, ()), SetStatus(21, QUEUED, ())])
+
+    def test_a_usage_limit_ahead_queues_the_step(self):
+        waiting = with_marker(13, "usage_limit", retry_at=FUTURE)
+        steps = three_steps()
+        self.assertEqual(run_steps(steps_epic(*steps), *steps, waiting),
+                         [EPIC_BUILDING, SetStatus(13, QUEUED, ()), SetStatus(21, QUEUED, ())])
+
+    def test_a_job_that_is_settling_queues_the_step_and_the_step_with_the_job_does_nothing(self):
+        steps = three_steps()
+        closed = JobView(f"{JOB_AT}-step-21-0a1b2c3d", 21, "closed")
+        self.assertEqual(run_steps(steps_epic(*steps), *steps, jobs=[closed]), [EPIC_BUILDING])
+        self.assertEqual(run_steps(steps_epic(*steps), *steps, issue(30), jobs=[closed]), [EPIC_BUILDING, SetStatus(30, QUEUED, ())])
+
+    def test_the_epics_app_is_the_steps_app(self):
+        steps = three_steps()
+        epic = steps_epic(*steps, form="### App\n\nbeta\n")
+        self.assertEqual(run_steps(epic, *steps, apps=("alpha", "beta"))[-1], StartJob(21, "beta", "step"))
+
+    def test_a_step_and_other_units_compete_lowest_number_first(self):
+        steps = three_steps()
+        epic = steps_epic(*steps)
+        self.assertEqual(run_steps(issue(11), epic, *steps), [SetStatus(11, BUILDING, ()), StartJob(11, "demo"), EPIC_BUILDING, SetStatus(21, QUEUED, ())])
+        self.assertEqual(run_steps(epic, *steps, issue(30)), [EPIC_BUILDING, *starts_step(21), SetStatus(30, QUEUED, ())])
+        design = epic_issue(5)
+        self.assertEqual(run_steps(design, epic, *steps), [SetStatus(5, DESIGN_STATUS, ()), StartJob(5, "demo", "design"), EPIC_BUILDING, SetStatus(21, QUEUED, ())])
+
+    def test_the_jobs_of_a_step_are_published_shown_and_settled_as_for_any_unit(self):
+        steps = three_steps()
+        epic = steps_epic(*steps)
+        self.assertEqual(run_steps(epic, *steps, jobs=[JobView("j", 21, "finished", 12)]), [EPIC_BUILDING, PublishRun("j", 21)])
+        self.assertEqual(run_steps(epic, *steps, jobs=[JobView("j", 21, "running", 12)]), [EPIC_BUILDING, SetStatus(21, BUILDING, ())])
+
+
+class StepChangedTest(unittest.TestCase):
+    NEW = plan_of(("S1", "none"), criterion="Changed.")
+    OLD_DIGEST = PLAN1.step("S1").digest
+    NEW_DIGEST = NEW.step("S1").digest
+
+    def epic_of(self, step: Issue, parsed: plan.Plan | None = None, **options) -> Issue:
+        return steps_epic(step, parsed=parsed or self.NEW, **options)
+
+    def started(self, *comments: Comment, labels=(STEP, BUILDING), **options) -> Issue:
+        return in_progress(21, "S1", PLAN1, *comments, labels=labels, **options)
+
+    def test_a_started_step_whose_text_changed_gets_the_notice_with_its_new_digest(self):
+        step = self.started()
+        expected = [EPIC_BUILDING, PostNotice(21, "step-changed", self.NEW_DIGEST), SetStatus(21, NEEDS_HUMAN, (BUILDING,))]
+        self.assertEqual(run_steps(self.epic_of(step), step), expected)
+
+    def test_the_notice_is_posted_once_for_a_digest_wherever_it_stands_in_the_stream(self):
+        notice = digest_notice(4, "step-changed", self.NEW_DIGEST)
+        step = self.started(notice, labels=(STEP, NEEDS_HUMAN))
+        self.assertEqual(run_steps(self.epic_of(step), step), [EPIC_BUILDING])
+        after_a_run = self.started(notice, comment(5), stage_comment(6, "step"), labels=(STEP, NEEDS_HUMAN))
+        self.assertEqual(run_steps(self.epic_of(after_a_run), after_a_run),
+                         [EPIC_BUILDING, SetStatus(21, BUILDING, (NEEDS_HUMAN,))])
+
+    def test_a_later_digest_gets_a_notice_again(self):
+        old_notice = digest_notice(4, "step-changed", "b" * 64)
+        step = self.started(old_notice, stage_comment(6, "step"), labels=(STEP, NEEDS_HUMAN))
+        actions = run_steps(self.epic_of(step), step)
+        self.assertIn(PostNotice(21, "step-changed", self.NEW_DIGEST), actions)
+
+    def test_a_trusted_reply_after_the_notice_starts_step_again(self):
+        notice = digest_notice(4, "step-changed", self.NEW_DIGEST)
+        step = self.started(notice, comment(5), labels=(STEP, NEEDS_HUMAN))
+        self.assertEqual(run_steps(self.epic_of(step), step), [EPIC_BUILDING, SetStatus(21, BUILDING, (NEEDS_HUMAN,)), StartJob(21, "demo", "step")])
+
+    def test_a_step_removed_from_the_plan_gets_the_notice_with_the_removed_digest_and_never_starts_again(self):
+        old = plan_of(("S1", "none"), ("S2", "none"))
+        keep = plan_of(("S1", "none"))
+        first = finished(21, "S1", old)
+        removed = in_progress(22, "S2", old)
+        epic = steps_epic(first, removed, parsed=keep)
+        expected = [EPIC_BUILDING, PostNotice(22, "step-changed", plan.REMOVED), SetStatus(22, NEEDS_HUMAN, (BUILDING,))]
+        self.assertEqual(run_steps(epic, first, removed), expected)
+
+    def test_a_started_step_whose_text_did_not_change_gets_no_notice(self):
+        step = in_progress(21, "S1", PLAN1)
+        epic = steps_epic(step, parsed=PLAN1)
+        self.assertEqual(run_steps(epic, step), [EPIC_BUILDING])
+
+    def test_a_finished_or_closed_step_is_left_alone(self):
+        for step in (finished(21, "S1", PLAN1), step_issue(21, "S1", PLAN1, open=False)):
+            with self.subTest(open=step.open):
+                actions = run_steps(self.epic_of(step), step)
+                self.assertFalse(any(isinstance(a, PostNotice) and a.key == "step-changed" for a in actions))
+
+    def test_a_merged_pull_request_shows_done_before_the_text_is_compared(self):
+        step = self.started(pr=merged(40, "2026-01-01T10:50:00Z"))
+        actions = run_steps(self.epic_of(step), step)
+        self.assertIn(SetStatus(21, DONE, (BUILDING,)), actions)
+        self.assertFalse(any(isinstance(a, PostNotice) for a in actions))
+
+    def test_a_not_started_step_whose_text_changed_is_rewritten_and_not_noticed(self):
+        step = step_issue(21, "S1", PLAN1)
+        epic = self.epic_of(step)
+        actions = run_steps(epic, step)
+        self.assertEqual(actions[0], SyncSteps(12, DIGEST, (Write("rewrite", "S1", 21, *write_text(self.NEW, "S1")),)))
+        self.assertFalse(any(isinstance(a, PostNotice) for a in actions))
+
+    def test_a_plan_that_cannot_be_used_makes_no_step_look_removed(self):
+        step = self.started()
+        for documents in (docs(plan.parse("not a plan", epic=12)), None, EpicDocuments(MAIN, "", None, "")):
+            with self.subTest(documents=documents):
+                actions = run_steps(steps_epic(step, documents=documents), step)
+                self.assertFalse(any(isinstance(a, PostNotice) and a.key == "step-changed" for a in actions))
+
+
+class StepLifeTest(unittest.TestCase):
+    """A step's pull request has the life plan 3 gave pull requests, read in the step's own stream."""
+
+    def epic_and(self, step: Issue, parsed: plan.Plan = PLAN1) -> list:
+        return run_steps(steps_epic(step, parsed=parsed), step)
+
+    def step(self, *comments: Comment, pr: PullRequest | None, labels=(STEP, BUILDING)) -> Issue:
+        return in_progress(21, "S1", PLAN1, *comments, labels=labels, pr=pr)
+
+    def test_a_failed_check_starts_a_fix_run_at_round_one_and_then_the_next_round(self):
+        failed = checks_pull("failed")
+        step = self.step(pr=failed)
+        self.assertEqual(self.epic_and(step), [EPIC_BUILDING, StartJob(21, "demo", "fix", 1)])
+        later = self.step(stage_comment(4, "fix", round=2), pr=failed)
+        self.assertEqual(self.epic_and(later), [EPIC_BUILDING, StartJob(21, "demo", "fix", 3)])
+
+    def test_the_last_round_gives_the_notice_and_a_retry_starts_it_again(self):
+        failed = checks_pull("failed")
+        step = self.step(stage_comment(4, "fix", round=3), pr=failed)
+        self.assertEqual(self.epic_and(step), [EPIC_BUILDING, PostNotice(21, "fix-rounds-exhausted"), SetStatus(21, NEEDS_HUMAN, (BUILDING,))])
+        retried = self.step(stage_comment(4, "fix", round=3), notice_comment(5, "fix-rounds-exhausted"), comment(6, "/factory retry"), pr=failed)
+        self.assertEqual(self.epic_and(retried), [EPIC_BUILDING, StartJob(21, "demo", "fix", 1)])
+
+    def test_passing_checks_hand_the_pull_request_over_once(self):
+        passed = checks_pull("passed")
+        self.assertEqual(self.epic_and(self.step(pr=passed)), [EPIC_BUILDING, HandOff(21)])
+        handed = self.step(handoff_comment(4), pr=passed)
+        self.assertEqual(self.epic_and(handed), [EPIC_BUILDING])
+
+    def test_a_review_after_the_hand_off_starts_a_revise_run(self):
+        asked = dataclasses.replace(checks_pull("passed"), reviews=(review("changes_requested", at=LATER),))
+        step = self.step(handoff_comment(4), pr=asked)
+        self.assertEqual(self.epic_and(step), [EPIC_BUILDING, StartJob(21, "demo", "revise")])
+
+    def test_a_question_waits_for_a_trusted_reply_and_the_reply_starts_step_again(self):
+        asked = step_issue(21, "S1", PLAN1, comments=(stage_comment(3, "step", "needs_input"),), labels=(STEP, NEEDS_HUMAN))
+        self.assertEqual(self.epic_and(asked), [EPIC_BUILDING])
+        stranger = dataclasses.replace(asked, comments=(*asked.comments, comment(4, "hi", author="stranger")))
+        self.assertEqual(self.epic_and(stranger), [EPIC_BUILDING])
+        answered = dataclasses.replace(asked, comments=(*asked.comments, comment(4)))
+        self.assertEqual(self.epic_and(answered), [EPIC_BUILDING, SetStatus(21, BUILDING, (NEEDS_HUMAN,)), StartJob(21, "demo", "step")])
+
+    def test_a_failure_waits_for_a_retry_which_starts_step_again(self):
+        failed = step_issue(21, "S1", PLAN1, comments=(stage_comment(3, "step", "failed"),), labels=(STEP, NEEDS_HUMAN))
+        self.assertEqual(self.epic_and(failed), [EPIC_BUILDING])
+        retried = dataclasses.replace(failed, comments=(*failed.comments, comment(4, "/factory retry")))
+        self.assertEqual(self.epic_and(retried), [EPIC_BUILDING, SetStatus(21, BUILDING, (NEEDS_HUMAN,)), StartJob(21, "demo", "step")])
+
+    def test_a_usage_limit_waits_for_its_time_and_then_starts_step(self):
+        later = step_issue(21, "S1", PLAN1, comments=(stage_comment(3, "step", "usage_limit", retry_at=FUTURE),), labels=(STEP, QUEUED))
+        self.assertEqual(self.epic_and(later), [EPIC_BUILDING])
+        due = step_issue(21, "S1", PLAN1, comments=(stage_comment(3, "step", "usage_limit", retry_at=PAST),), labels=(STEP, QUEUED))
+        self.assertEqual(self.epic_and(due), [EPIC_BUILDING, SetStatus(21, BUILDING, (QUEUED,)), StartJob(21, "demo", "step")])
+
+    def test_a_step_that_ran_without_a_pull_request_and_whose_run_ended_done_does_nothing(self):
+        step = step_issue(21, "S1", PLAN1, comments=(stage_comment(3, "step"),), labels=(STEP, BUILDING))
+        self.assertEqual(self.epic_and(step), [EPIC_BUILDING])
+
+    def test_a_closed_pull_request_gets_the_notice_and_a_retry_starts_step_again(self):
+        closed = dataclasses.replace(checks_pull("pending"), open=False)
+        step = self.step(pr=closed)
+        self.assertEqual(self.epic_and(step), [EPIC_BUILDING, PostNotice(21, "pr-closed"), SetStatus(21, NEEDS_HUMAN, (BUILDING,))])
+
+    def test_a_step_issue_has_no_untrusted_author_row(self):
+        closed = dataclasses.replace(checks_pull("pending"), open=False)
+        step = step_issue(21, "S1", PLAN1, pr=closed, labels=(STEP, BUILDING))
+        self.assertEqual(step.author, BOT.login)
+        actions = self.epic_and(step)
+        self.assertFalse(any(isinstance(a, PostNotice) and a.key == "untrusted-author" for a in actions))
+        self.assertEqual(actions, [EPIC_BUILDING, StartJob(21, "demo", "step")])
+
+    def test_a_started_step_waiting_on_the_pull_requests_checks_does_nothing(self):
+        self.assertEqual(self.epic_and(self.step(pr=checks_pull("pending"))), [EPIC_BUILDING])
+
+
+class ClosedStepIssueTest(unittest.TestCase):
+    def test_a_counting_closed_step_follows_its_pull_request(self):
+        merged_one = finished(21, "S1", labels=(STEP, BUILDING))
+        dropped = step_issue(22, "S2", open=False, labels=(STEP, BUILDING))
+        rest = step_issue(23, "S3", open=False, labels=(STEP, DONE), pr=merged(44, "2026-01-01T10:50:00Z"))
+        steps = (merged_one, dropped, rest)
+        actions = run_steps(steps_epic(*steps), *steps)
+        self.assertIn(SetStatus(21, DONE, (BUILDING,)), actions)
+        self.assertIn(SetStatus(22, None, (BUILDING,)), actions)
+        self.assertNotIn(SetStatus(23, DONE, ()), actions)
+
+    def test_a_closed_step_that_does_not_count_gets_no_action(self):
+        epic = steps_epic()
+        alone = run_steps(epic)
+        labels = (STEP, BUILDING)
+        odd = {
+            "another account's": step_issue(21, "S1", open=False, labels=labels, linked=False, author="stranger"),
+            "another epic's": step_issue(21, "S1", open=False, labels=labels, epic=99),
+            "not listed by its epic": step_issue(21, "S1", open=False, labels=labels, pr=merged(40, "2026-01-01T10:50:00Z")),
+        }
+        for name, step in odd.items():
+            with self.subTest(name=name):
+                self.assertEqual(run_steps(epic, step), alone)
+
+
+class JobsOfStepsTest(unittest.TestCase):
+    def unreadable_epic(self, **options) -> Issue:
+        return dataclasses.replace(epic_issue(12, trigger=None, **options), unreadable=True, epic=None)
+
+    def test_a_queued_or_finished_step_job_stays_while_its_epic_is_unreadable(self):
+        for state in ("queued", "finished", "running"):
+            with self.subTest(state=state):
+                job = JobView("j", 21, state, epic=12)
+                self.assertEqual(run_steps(self.unreadable_epic(), jobs=[job]), [])
+
+    def test_a_closed_or_unlabelled_epic_still_loses_the_jobs_of_its_steps(self):
+        job = JobView("j", 21, "queued", epic=12)
+        self.assertEqual(run_steps(epic_issue(12, open=False), jobs=[job]), [CloseJob("j", CLOSE_REASON)])
+        self.assertEqual(run_steps(jobs=[job]), [CloseJob("j", CLOSE_REASON)])
+        self.assertEqual(run_steps(epic_issue(12, trigger="stranger"), jobs=[job]), [CloseJob("j", CLOSE_REASON)])
+
+    def test_another_epics_unreadability_keeps_nothing_and_a_job_without_an_epic_is_closed_as_before(self):
+        other = dataclasses.replace(epic_issue(13, trigger=None), unreadable=True, epic=None)
+        self.assertEqual(run_steps(other, jobs=[JobView("j", 21, "queued", epic=12)]), [CloseJob("j", CLOSE_REASON)])
+        self.assertEqual(run_steps(self.unreadable_epic(), jobs=[JobView("j", 21, "queued")]), [CloseJob("j", CLOSE_REASON)])
+
+    def test_a_job_view_names_no_epic_unless_told(self):
+        self.assertEqual(JobView("j", 21, "queued").epic, 0)
+
+
+class StepActionsTest(unittest.TestCase):
+    def test_describe_is_one_plain_line(self):
+        sync = SyncSteps(12, DIGEST, (Write("create", "S1"), Write("checklist")))
+        self.assertEqual(sync.describe(), "issue #12: sync the step issues with the plan (2 writes)")
+        finish = FinishEpic(12, (compose.SummaryEntry("S1", "@someone\nTitle", 21, 40, True),))
+        self.assertEqual(finish.describe(), "issue #12: post the epic's summary")
+        notice = PostNotice(21, "step-changed", DIGEST)
+        self.assertEqual(notice.describe(), "issue #21: post the step-changed notice")
+
+    def test_a_notice_has_no_digest_by_default(self):
+        self.assertEqual(PostNotice(12, "needs-app").digest, "")
 
 
 if __name__ == "__main__":

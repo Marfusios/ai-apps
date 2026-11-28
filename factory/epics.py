@@ -1,15 +1,15 @@
-"""An epic's documents on `main`, read from the dispatcher's mirror as data and handed to the snapshot's epics."""
+"""An epic: its documents on `main` (read from the mirror as data), its phase, and its steps' standing and writes."""
 
 import hashlib
 import unicodedata
-from collections.abc import Iterable, Sequence
-from dataclasses import replace
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Protocol
 
-from factory import jobs, plan
+from factory import compose, jobs, plan
 from factory.config import Config
 from factory.gitops import SHA, GitError, GitOutputTooLarge
-from factory.snapshot import EpicDocuments, EpicState, Issue, Snapshot, github_time
+from factory.snapshot import STEP_LABEL, EpicDocuments, EpicState, Issue, Snapshot, github_time
 
 EPICS_ROOT = "apps/{app}/docs/epics"
 DESIGN_FILE = "DESIGN.md"
@@ -248,3 +248,221 @@ def phase_view(issue: Issue) -> Issue | None:
         return None
     after = tuple(c for c in issue.comments if (created := github_time(c.created_at)) is not None and created > cut)
     return replace(issue, comments=after)
+
+
+# The steps of an epic: their issues, their standing, the order they run in and the split's writes -------------------
+
+STANDINGS = ("not_started", "in_progress", "taken_over", "finished", "dropped")
+WRITE_KINDS = ("create", "close-duplicate", "rewrite", "close-removed", "close-finished", "checklist")
+_CLOSED = ("finished", "dropped")
+
+
+@dataclass(frozen=True)
+class Write:
+    """One write of the split. `step_id` and `issue` name the step and the issue it concerns (0 for a create, whose
+    issue does not exist yet, and for the checklist); `title` and `body` are what a create or a rewrite writes, and
+    the checklist section the `checklist` write puts into the epic's body."""
+
+    kind: str
+    step_id: str = ""
+    issue: int = 0
+    title: str = ""
+    body: str = ""
+
+
+def usable_plan(documents: EpicDocuments | None) -> plan.Plan | None:
+    """The plan of documents that were read and are usable: a directory, a `PLAN.md` and no problem; else None.
+
+    A plan that is not `ok` has no steps, so no caller reads its steps.
+    """
+    if documents is None or documents.directory == "" or documents.plan is None or not documents.plan.ok:
+        return None
+    return documents.plan
+
+
+def step_issues(epic: Issue, issues: Mapping[int, Issue]) -> tuple[dict[str, Issue], tuple[Issue, ...]]:
+    """The step issue of each identifier, and the duplicates (the issues of a step but its lowest numbered one).
+
+    A step issue of the epic is one the epic lists whose body the bot wrote for this epic (`Issue.step`), whatever its
+    state or label. A number the snapshot does not hold is skipped, and so is an epic that was not read.
+    """
+    state = epic.epic
+    found: dict[str, list[Issue]] = {}
+    for number in dict.fromkeys(state.steps if state is not None else ()):
+        candidate = issues.get(number)
+        link = candidate.step if candidate is not None and candidate.kind == "step" else None
+        if candidate is not None and link is not None and link.epic == epic.number:
+            found.setdefault(link.step_id, []).append(candidate)
+    by_id = {}
+    duplicates = []
+    for step_id, candidates in found.items():
+        ordered = sorted(candidates, key=lambda candidate: candidate.number)
+        by_id[step_id] = ordered[0]
+        duplicates += ordered[1:]
+    return by_id, tuple(sorted(duplicates, key=lambda candidate: candidate.number))
+
+
+def standing(step: Issue, started: bool) -> str:
+    """Where a step issue stands: closed ones are finished (a merged pull request) or dropped, an open one without the
+    step label is taken over by a person, and the rest have started or not. `started` is the decision's own judgement,
+    which sees the jobs. A step issue that could not be read has no standing: callers leave it out."""
+    if not step.open:
+        merged = step.pull_request is not None and step.pull_request.merged
+        return "finished" if merged else "dropped"
+    if STEP_LABEL not in step.labels:
+        return "taken_over"
+    return "in_progress" if started else "not_started"
+
+
+def next_step(parsed: plan.Plan, by_id: Mapping[str, Issue]) -> plan.Step | None:
+    """The first step in plan order whose step issue is open; a step without an issue is passed over."""
+    for step in parsed.steps:
+        found = by_id.get(step.id)
+        if found is not None and found.open:
+            return step
+    return None
+
+
+def may_start(step: plan.Step, parsed: plan.Plan, by_id: Mapping[str, Issue], standings: Mapping[int, str]) -> bool:
+    """The conditions of the order: every step before it is closed, every step it depends on is finished.
+
+    A step without an issue, or whose issue has no standing, is not closed. Pause, halt and the rest are `decide`'s.
+    """
+    for earlier in parsed.steps:
+        if earlier.id == step.id:
+            break
+        found = by_id.get(earlier.id)
+        if found is None or standings.get(found.number) not in _CLOSED:
+            return False
+    return all(
+        (found := by_id.get(dependency)) is not None and standings.get(found.number) == "finished"
+        for dependency in step.depends_on
+    )
+
+
+def blocked(step: plan.Step, by_id: Mapping[str, Issue], standings: Mapping[int, str]) -> bool:
+    """Whether a step it depends on is dropped: closed without a merged pull request."""
+    return any(
+        (found := by_id.get(dependency)) is not None and standings.get(found.number) == "dropped"
+        for dependency in step.depends_on
+    )
+
+
+def _number_of(step_id: str) -> int:
+    return int(step_id[1:])
+
+
+def _listed(parsed: plan.Plan, by_id: Mapping[str, Issue]) -> list[tuple[str, str, Issue]]:
+    """Identifier, title and issue of every step that has an issue: the plan's in plan order, titles as the plan has
+    them, then those no longer in the plan by number. The plan gives such a step no title, so its identifier stands."""
+    in_plan = [(step.id, step.title, by_id[step.id]) for step in parsed.steps if step.id in by_id]
+    gone = sorted((step_id for step_id in by_id if parsed.step(step_id) is None), key=_number_of)
+    return [*in_plan, *((step_id, step_id, by_id[step_id]) for step_id in gone)]
+
+
+def summary_entries(parsed: plan.Plan, by_id: Mapping[str, Issue]) -> tuple[compose.SummaryEntry, ...]:
+    """The summary's entry for each step issue, titles raw: `compose` neutralises them once."""
+    entries = []
+    for step_id, title, found in _listed(parsed, by_id):
+        pull = found.pull_request
+        merged = pull is not None and pull.merged
+        number = pull.number if merged and pull is not None else 0
+        entries.append(compose.SummaryEntry(step_id, title, found.number, number, merged))
+    return tuple(entries)
+
+
+def _texts(step: plan.Step, epic: int, repository: str, plan_path: str) -> tuple[str, str] | None:
+    """The title and body the split writes for a step, None when `compose` refuses them (an unusable repository)."""
+    try:
+        body = compose.step_body(step, epic=epic, repository=repository, plan_path=plan_path)
+        return compose.step_title(step), body
+    except ValueError:
+        return None
+
+
+def _line_feeds(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _step_id_of(found: Issue) -> str:
+    return found.step.step_id if found.step is not None else ""
+
+
+def _creates(
+    parsed: plan.Plan, by_id: Mapping[str, Issue], wanted: Mapping[str, tuple[str, str] | None]
+) -> list[Write]:
+    return [
+        Write("create", step.id, 0, *text) for step in parsed.steps
+        if step.id not in by_id and (text := wanted[step.id]) is not None
+    ]
+
+
+def _rewrites(
+    parsed: plan.Plan, by_id: Mapping[str, Issue], standings: Mapping[int, str],
+    wanted: Mapping[str, tuple[str, str] | None],
+) -> list[Write]:
+    writes = []
+    for step in parsed.steps:
+        found, text = by_id.get(step.id), wanted[step.id]
+        if found is None or text is None or standings.get(found.number) != "not_started":
+            continue
+        if text != (found.title, found.body):
+            writes.append(Write("rewrite", step.id, found.number, *text))
+    return writes
+
+
+def _closes_of_not_started(kind: str, issues: Iterable[Issue], standings: Mapping[int, str]) -> list[Write]:
+    return [
+        Write(kind, _step_id_of(found), found.number) for found in issues
+        if standings.get(found.number) == "not_started"
+    ]
+
+
+def _closes_of_finished(issues: Iterable[Issue], standings: Mapping[int, str]) -> list[Write]:
+    return [
+        Write("close-finished", _step_id_of(found), found.number) for found in issues
+        if standings.get(found.number) == "in_progress"
+        and found.pull_request is not None and found.pull_request.merged
+    ]
+
+
+def _checklist_write(epic: Issue, parsed: plan.Plan, by_id: Mapping[str, Issue]) -> list[Write]:
+    entries = [
+        compose.ChecklistEntry(step_id, title, found.number, not found.open)
+        for step_id, title, found in _listed(parsed, by_id)
+    ]
+    section = compose.checklist(entries)
+    current = compose.checklist_of(epic.body)
+    return [] if current is not None and _line_feeds(current) == section else [Write("checklist", body=section)]
+
+
+def planned_writes(
+    epic: Issue, documents: EpicDocuments, by_id: Mapping[str, Issue], duplicates: Sequence[Issue],
+    standings: Mapping[int, str], repository: str,
+) -> tuple[Write, ...]:
+    """The split's writes in the order of "The split's writes": creates, closes of duplicates, rewrites, closes of
+    removed steps, closes of finished steps, the checklist. Pure and total: documents that are not usable plan none.
+
+    Only a step issue with a standing is written to, and only a not started one is rewritten or closed as a duplicate
+    or as removed; an unreadable issue has no standing and so no write. A create or a rewrite whose text `compose`
+    refuses (an unusable repository) is not planned. The checklist is planned last and only when every step of the
+    plan has an issue, since a missing one has no number to list yet; it is compared with line ends read as line feeds.
+    """
+    parsed = usable_plan(documents)
+    if parsed is None:
+        return ()
+    plan_path = f"{documents.directory}/{PLAN_FILE}"
+    wanted = {step.id: _texts(step, epic.number, repository, plan_path) for step in parsed.steps}
+    removed = sorted((found for step_id, found in by_id.items() if parsed.step(step_id) is None),
+                     key=lambda found: found.number)
+    every = sorted((*by_id.values(), *duplicates), key=lambda found: found.number)
+    writes = [
+        *_creates(parsed, by_id, wanted),
+        *_closes_of_not_started("close-duplicate", duplicates, standings),
+        *_rewrites(parsed, by_id, standings, wanted),
+        *_closes_of_not_started("close-removed", removed, standings),
+        *_closes_of_finished(every, standings),
+    ]
+    if all(step.id in by_id for step in parsed.steps):
+        writes += _checklist_write(epic, parsed, by_id)
+    return tuple(writes)

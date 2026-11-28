@@ -7,10 +7,10 @@ from dataclasses import replace
 from pathlib import Path
 
 from factory import config as factory_config
-from factory import epics, plan
+from factory import compose, epics, plan
 from factory.gitops import GitError, GitOutputTooLarge, MirrorReader
 from factory.tests.gitrepo import Repo
-from factory.snapshot import Comment, EpicDocuments, EpicState, Issue, PullRequest, Snapshot
+from factory.snapshot import Bot, Comment, EpicDocuments, EpicState, Issue, PullRequest, Snapshot, StepLink
 
 CONFIG = factory_config.load()
 MAIN = "a" * 40
@@ -568,6 +568,438 @@ class PhaseViewTest(unittest.TestCase):
 
     def test_an_issue_without_epic_state_has_no_view(self):
         self.assertIsNone(epics.phase_view(stream_epic(None, self.BEFORE)))
+
+
+# The steps of an epic: their issues, their standing, the order and the split's writes -------------------------------
+
+REPOSITORY = "owner/name"
+BOT = Bot("factory[bot]", 4242)
+DIRECTORY = f"{ROOT}/12-search"
+PLAN_PATH = f"{DIRECTORY}/PLAN.md"
+FORM = "### App\n\nalpha\n"
+STEP_LABEL = "factory:step"
+
+
+def plan_of(*steps: tuple[str, str], criterion: str = "It works.", title: str = "Title") -> plan.Plan:
+    """A plan parsed from real plan text: each step is (identifier, `Depends on` value)."""
+    lines = ["# Plan: Search", "", "Epic: #12", "", "## Overview", "", "The overview.", ""]
+    for step_id, depends in steps:
+        lines += [
+            f"## {step_id}: {title} {step_id}", "", f"- **Depends on:** {depends}", "- **Risk:** low",
+            "- **Scope:** apps/alpha", "", "### Acceptance criteria", "", f"- {criterion}", "", "### Verification", "",
+            "- `make check`", "",
+        ]
+    parsed = plan.parse("\n".join(lines), epic=12)
+    if not parsed.ok:
+        raise AssertionError("the fixture plan must be valid")
+    return parsed
+
+
+def documents_of(parsed: plan.Plan | None, *, directory: str = DIRECTORY) -> EpicDocuments:
+    return EpicDocuments(MAIN, directory, parsed, "d" * 64)
+
+
+PLAN3 = plan_of(("S1", "none"), ("S2", "none"), ("S3", "S1"))
+
+
+def step_issue(
+    number: int, step: plan.Step, *, open: bool = True, labels: tuple[str, ...] = (STEP_LABEL,),
+    pull_request: PullRequest | None = None, unreadable: bool = False, title: str | None = None,
+    body: str | None = None, epic: int = 12, link: StepLink | None = None,
+) -> Issue:
+    """A step issue as the snapshot shows it: written by the bot, with the text the split writes for `step`."""
+    path = f"{ROOT}/{epic}-search/PLAN.md"
+    text = body if body is not None else compose.step_body(step, epic=epic, repository=REPOSITORY, plan_path=path)
+    shown = title if title is not None else compose.step_title(step)
+    return Issue(number, shown, text, BOT.login, open, labels, None, (), pull_request, unreadable=unreadable,
+                 kind="step", author_id=BOT.user_id, step=link or StepLink(epic, step.id, step.digest))
+
+
+def issues_of(parsed: plan.Plan, *ids: str, first: int = 21, **options) -> list[Issue]:
+    """One step issue for each identifier, numbered from `first`."""
+    return [step_issue(first + index, parsed.step(step_id), **options) for index, step_id in enumerate(ids)]
+
+
+def checklist_of_issues(parsed: plan.Plan, issues: list[Issue]) -> str:
+    entries = [compose.ChecklistEntry(i.step.step_id, parsed.step(i.step.step_id).title, i.number, not i.open)
+               for i in issues]
+    return compose.checklist(entries)
+
+
+def epic_over(*issues: Issue, body: str = FORM) -> Issue:
+    state = EpicState(pull(1), pull(2), tuple(i.number for i in issues))
+    return replace(epic_issue(state=state), body=body)
+
+
+class StepsOf:
+    """The inputs of `planned_writes` as `decide` builds them, from the issues a test lists."""
+
+    def __init__(self, parsed: plan.Plan, issues: list[Issue], *, body: str = FORM, started: tuple[int, ...] = (),
+                 repository: str = REPOSITORY, documents: EpicDocuments | None = None) -> None:
+        self.parsed = parsed
+        self.epic = epic_over(*issues, body=body)
+        self.by_id, self.duplicates = epics.step_issues(self.epic, {i.number: i for i in issues})
+        every = [*self.by_id.values(), *self.duplicates]
+        self.standings = {i.number: epics.standing(i, i.number in started) for i in every if not i.unreadable}
+        self.documents = documents or documents_of(parsed)
+        self.repository = repository
+
+    def writes(self) -> tuple[epics.Write, ...]:
+        return epics.planned_writes(self.epic, self.documents, self.by_id, self.duplicates, self.standings,
+                                    self.repository)
+
+
+class StepIssuesTest(unittest.TestCase):
+    def of(self, *issues: Issue, epic: Issue | None = None):
+        return epics.step_issues(epic or epic_over(*issues), {i.number: i for i in issues})
+
+    def test_each_identifier_has_its_issue_and_the_higher_numbers_are_duplicates(self):
+        first, second = issues_of(PLAN3, "S1", "S2")
+        again = step_issue(30, PLAN3.step("S1"))
+        by_id, duplicates = self.of(again, second, first)
+        self.assertEqual(by_id, {"S1": first, "S2": second})
+        self.assertEqual(duplicates, (again,))
+
+    def test_duplicates_are_listed_by_number(self):
+        issues = [step_issue(n, PLAN3.step("S1")) for n in (40, 22, 31)]
+        by_id, duplicates = self.of(*issues)
+        self.assertEqual(by_id["S1"].number, 22)
+        self.assertEqual([i.number for i in duplicates], [31, 40])
+
+    def test_a_closed_and_an_unreadable_issue_are_step_issues_too(self):
+        closed = step_issue(21, PLAN3.step("S1"), open=False)
+        unreadable = step_issue(22, PLAN3.step("S2"), unreadable=True)
+        by_id, duplicates = self.of(closed, unreadable)
+        self.assertEqual(by_id, {"S1": closed, "S2": unreadable})
+        self.assertEqual(duplicates, ())
+
+    def test_what_is_not_the_epics_step_issue_is_left_out(self):
+        mine = step_issue(21, PLAN3.step("S1"))
+        other_epic = step_issue(22, PLAN3.step("S2"), epic=99)
+        no_link = replace(step_issue(23, PLAN3.step("S3")), step=None)
+        not_a_step = replace(step_issue(24, PLAN3.step("S3")), kind="fix")
+        unlisted = step_issue(25, PLAN3.step("S3"))
+        epic = epic_over(mine, other_epic, no_link, not_a_step)
+        everything = {i.number: i for i in (mine, other_epic, no_link, not_a_step, unlisted)}
+        self.assertEqual(epics.step_issues(epic, everything), ({"S1": mine}, ()))
+
+    def test_a_number_the_snapshot_does_not_hold_is_skipped(self):
+        mine = step_issue(21, PLAN3.step("S1"))
+        epic = replace(epic_over(mine), epic=EpicState(pull(1), pull(2), (21, 77)))
+        self.assertEqual(epics.step_issues(epic, {21: mine}), ({"S1": mine}, ()))
+
+    def test_an_epic_that_was_not_read_has_no_step_issues(self):
+        mine = step_issue(21, PLAN3.step("S1"))
+        self.assertEqual(epics.step_issues(replace(epic_over(mine), epic=None), {21: mine}), ({}, ()))
+
+
+class StandingTest(unittest.TestCase):
+    STEP = PLAN3.step("S1")
+
+    def test_the_five_standings(self):
+        self.assertEqual(epics.STANDINGS, ("not_started", "in_progress", "taken_over", "finished", "dropped"))
+        open_step = step_issue(21, self.STEP)
+        self.assertEqual(epics.standing(open_step, False), "not_started")
+        self.assertEqual(epics.standing(open_step, True), "in_progress")
+        self.assertEqual(epics.standing(step_issue(21, self.STEP, labels=()), False), "taken_over")
+        self.assertEqual(epics.standing(step_issue(21, self.STEP, labels=()), True), "taken_over")
+        merged = step_issue(21, self.STEP, open=False, pull_request=pull(5))
+        self.assertEqual(epics.standing(merged, True), "finished")
+
+    def test_a_closed_step_without_a_merged_pull_request_is_dropped_whoever_closed_it(self):
+        self.assertEqual(epics.standing(step_issue(21, self.STEP, open=False), False), "dropped")
+        unmerged = step_issue(21, self.STEP, open=False, pull_request=pull(5, merged=False))
+        self.assertEqual(epics.standing(unmerged, True), "dropped")
+        completed = replace(step_issue(21, self.STEP, open=False), state_reason="completed")
+        self.assertEqual(epics.standing(completed, False), "dropped")
+
+
+class OrderTest(unittest.TestCase):
+    PLAN = plan_of(("S1", "none"), ("S2", "S1"), ("S3", "none"))
+
+    def build(self, **states: dict):
+        """Step issues for the plan's steps; `states` maps an identifier to the options of its issue."""
+        issues = {sid: step_issue(21 + n, self.PLAN.step(sid), **states.get(sid, {}))
+                  for n, sid in enumerate(("S1", "S2", "S3")) if sid not in states or states[sid] is not None}
+        standings = {i.number: epics.standing(i, False) for i in issues.values() if not i.unreadable}
+        return issues, standings
+
+    def test_the_next_step_is_the_first_whose_issue_is_open(self):
+        issues, _ = self.build()
+        self.assertEqual(epics.next_step(self.PLAN, issues).id, "S1")
+        issues, _ = self.build(S1={"open": False}, S2={"open": False})
+        self.assertEqual(epics.next_step(self.PLAN, issues).id, "S3")
+
+    def test_a_step_without_an_issue_is_passed_over_and_none_open_gives_none(self):
+        issues, _ = self.build(S1=None)
+        self.assertEqual(epics.next_step(self.PLAN, issues).id, "S2")
+        closed = {"S1": {"open": False}, "S2": {"open": False}, "S3": {"open": False}}
+        self.assertIsNone(epics.next_step(self.PLAN, self.build(**closed)[0]))
+        self.assertIsNone(epics.next_step(self.PLAN, {}))
+
+    def test_a_taken_over_step_is_open_and_next(self):
+        issues, _ = self.build(S1={"labels": ()})
+        self.assertEqual(epics.next_step(self.PLAN, issues).id, "S1")
+
+    def may(self, step_id: str, **states) -> bool:
+        issues, standings = self.build(**states)
+        return epics.may_start(self.PLAN.step(step_id), self.PLAN, issues, standings)
+
+    def test_the_first_step_may_start_and_a_later_one_waits_for_every_step_before_it(self):
+        self.assertTrue(self.may("S1"))
+        self.assertFalse(self.may("S3"))
+        self.assertTrue(self.may("S3", S1={"open": False}, S2={"open": False}))
+        self.assertFalse(self.may("S3", S1={"open": False}))
+
+    def test_a_dropped_step_counts_as_closed_for_the_order_but_not_for_a_dependency(self):
+        dropped = {"open": False}
+        self.assertTrue(self.may("S3", S1=dropped, S2=dropped))
+        self.assertFalse(self.may("S2", S1=dropped))
+        self.assertTrue(self.may("S2", S1={"open": False, "pull_request": pull(5)}))
+
+    def test_a_step_before_it_without_an_issue_or_not_read_holds_it_back(self):
+        self.assertFalse(self.may("S2", S1=None))
+        self.assertFalse(self.may("S2", S1={"open": False, "unreadable": True}))
+
+    def test_a_dependency_must_be_finished_not_only_closed(self):
+        plan_dep = plan_of(("S1", "none"), ("S2", "none"), ("S3", "S1, S2"))
+        issues = {
+            "S1": step_issue(21, plan_dep.step("S1"), open=False, pull_request=pull(5)),
+            "S2": step_issue(22, plan_dep.step("S2"), open=False),
+            "S3": step_issue(23, plan_dep.step("S3")),
+        }
+        standings = {i.number: epics.standing(i, False) for i in issues.values()}
+        self.assertFalse(epics.may_start(plan_dep.step("S3"), plan_dep, issues, standings))
+        issues["S2"] = step_issue(22, plan_dep.step("S2"), open=False, pull_request=pull(6))
+        standings = {i.number: epics.standing(i, False) for i in issues.values()}
+        self.assertTrue(epics.may_start(plan_dep.step("S3"), plan_dep, issues, standings))
+
+    def test_blocked_means_a_dependency_is_dropped(self):
+        dropped = {"S1": {"open": False}}
+        issues, standings = self.build(**dropped)
+        self.assertTrue(epics.blocked(self.PLAN.step("S2"), issues, standings))
+        self.assertFalse(epics.blocked(self.PLAN.step("S1"), issues, standings))
+        self.assertFalse(epics.blocked(self.PLAN.step("S3"), issues, standings))
+
+    def test_an_open_finished_or_missing_dependency_does_not_block(self):
+        for state in ({}, {"open": False, "pull_request": pull(5)}, None):
+            with self.subTest(state=state):
+                issues, standings = self.build(S1=state)
+                self.assertFalse(epics.blocked(self.PLAN.step("S2"), issues, standings))
+
+
+class PlannedWritesTest(unittest.TestCase):
+    def create(self, parsed: plan.Plan, step_id: str) -> epics.Write:
+        step = parsed.step(step_id)
+        body = compose.step_body(step, epic=12, repository=REPOSITORY, plan_path=PLAN_PATH)
+        return epics.Write("create", step_id, 0, compose.step_title(step), body)
+
+    def test_the_kinds_of_a_write(self):
+        self.assertEqual(
+            epics.WRITE_KINDS,
+            ("create", "close-duplicate", "rewrite", "close-removed", "close-finished", "checklist"),
+        )
+
+    def test_a_plan_without_step_issues_gives_a_create_for_each_step_in_plan_order_and_no_checklist(self):
+        self.assertEqual(StepsOf(PLAN3, []).writes(), tuple(self.create(PLAN3, sid) for sid in ("S1", "S2", "S3")))
+
+    def test_a_split_in_sync_plans_nothing(self):
+        issues = issues_of(PLAN3, "S1", "S2", "S3")
+        body = compose.with_checklist(FORM, checklist_of_issues(PLAN3, issues))
+        self.assertEqual(StepsOf(PLAN3, issues, body=body).writes(), ())
+
+    def test_a_missing_issue_is_created_and_the_checklist_waits_for_its_number(self):
+        issues = issues_of(PLAN3, "S1", "S3")
+        self.assertEqual(StepsOf(PLAN3, issues).writes(), (self.create(PLAN3, "S2"),))
+
+    def test_a_not_started_issue_edited_by_a_person_is_rewritten_from_the_plan(self):
+        step = PLAN3.step("S2")
+        issues = issues_of(PLAN3, "S1", "S2", "S3")
+        issues[1] = replace(issues[1], title="My own title")
+        wanted = epics.Write("rewrite", "S2", 22, compose.step_title(step),
+                             compose.step_body(step, epic=12, repository=REPOSITORY, plan_path=PLAN_PATH))
+        self.assertEqual(StepsOf(PLAN3, issues).writes()[:1], (wanted,))
+        issues[1] = replace(issues[1], title=compose.step_title(step), body="edited")
+        self.assertEqual(StepsOf(PLAN3, issues).writes()[:1], (wanted,))
+
+    def test_a_changed_plan_rewrites_the_not_started_issue_with_the_new_text(self):
+        issues = issues_of(PLAN3, "S1", "S2", "S3")
+        changed = plan_of(("S1", "none"), ("S2", "none"), ("S3", "S1"), criterion="A new criterion.")
+        body = compose.with_checklist(FORM, checklist_of_issues(changed, issues))
+        writes = StepsOf(changed, issues, body=body).writes()
+        self.assertEqual([(w.kind, w.step_id, w.issue) for w in writes],
+                         [("rewrite", "S1", 21), ("rewrite", "S2", 22), ("rewrite", "S3", 23)])
+        step = changed.step("S1")
+        self.assertEqual(writes[0].body, compose.step_body(step, epic=12, repository=REPOSITORY, plan_path=PLAN_PATH))
+        self.assertEqual(writes[0].title, compose.step_title(step))
+
+    def test_only_a_not_started_issue_is_rewritten(self):
+        changed = plan_of(("S1", "none"), criterion="A new criterion.")
+        old = plan_of(("S1", "none"))
+        cases = {
+            "started": (step_issue(21, old.step("S1")), (21,)),
+            "taken over": (step_issue(21, old.step("S1"), labels=()), ()),
+            "finished": (step_issue(21, old.step("S1"), open=False, pull_request=pull(5)), ()),
+            "dropped": (step_issue(21, old.step("S1"), open=False), ()),
+            "unreadable": (step_issue(21, old.step("S1"), unreadable=True), ()),
+        }
+        for name, (issue, started) in cases.items():
+            with self.subTest(name=name):
+                writes = StepsOf(changed, [issue], started=started).writes()
+                self.assertEqual([w.kind for w in writes if w.kind != "checklist"], [])
+
+    def test_a_removed_step_not_started_is_closed_and_one_that_has_started_or_ended_is_left(self):
+        kept = plan_of(("S1", "none"))
+        old = plan_of(("S1", "none"), ("S2", "none"))
+        first, second = issues_of(old, "S1", "S2")
+        writes = StepsOf(kept, [first, second]).writes()
+        self.assertEqual([w for w in writes if w.kind != "checklist"], [epics.Write("close-removed", "S2", 22)])
+        cases = {
+            "started": (second, (22,)),
+            "taken over": (replace(second, labels=()), ()),
+            "finished": (replace(second, open=False, pull_request=pull(5)), ()),
+            "dropped": (replace(second, open=False), ()),
+            "unreadable": (replace(second, unreadable=True), ()),
+        }
+        for name, (issue, started) in cases.items():
+            with self.subTest(name=name):
+                writes = StepsOf(kept, [first, issue], started=started).writes()
+                self.assertEqual([w.kind for w in writes if w.kind != "checklist"], [])
+
+    def test_an_open_started_step_whose_pull_request_merged_is_closed_as_finished(self):
+        first, second, third = issues_of(PLAN3, "S1", "S2", "S3")
+        first = replace(first, pull_request=pull(5))
+        writes = StepsOf(PLAN3, [first, second, third], started=(21,)).writes()
+        self.assertEqual(writes[:1], (epics.Write("close-finished", "S1", 21),))
+
+    def test_close_finished_needs_a_started_step_with_its_label_and_an_open_issue(self):
+        first = replace(issues_of(PLAN3, "S1")[0], pull_request=pull(5))
+        for name, issue in (("taken over", replace(first, labels=())), ("closed", replace(first, open=False))):
+            with self.subTest(name=name):
+                writes = StepsOf(PLAN3, [issue], started=(21,)).writes()
+                self.assertNotIn("close-finished", [w.kind for w in writes])
+        unmerged = replace(first, pull_request=pull(5, merged=False))
+        self.assertNotIn("close-finished", [w.kind for w in StepsOf(PLAN3, [unmerged], started=(21,)).writes()])
+
+    def test_a_higher_numbered_duplicate_that_is_not_started_is_closed(self):
+        issues = issues_of(PLAN3, "S1", "S2", "S3")
+        again = step_issue(30, PLAN3.step("S1"))
+        body = compose.with_checklist(FORM, checklist_of_issues(PLAN3, issues))
+        writes = StepsOf(PLAN3, [*issues, again], body=body).writes()
+        self.assertEqual(writes, (epics.Write("close-duplicate", "S1", 30),))
+
+    def test_a_duplicate_that_started_or_is_closed_is_left_alone(self):
+        issues = issues_of(PLAN3, "S1", "S2", "S3")
+        body = compose.with_checklist(FORM, checklist_of_issues(PLAN3, issues))
+        again = step_issue(30, PLAN3.step("S1"))
+        for name, issue, started in (("started", again, (30,)), ("closed", replace(again, open=False), ()),
+                                     ("unreadable", replace(again, unreadable=True), ())):
+            with self.subTest(name=name):
+                self.assertEqual(StepsOf(PLAN3, [*issues, issue], body=body, started=started).writes(), ())
+
+    def test_the_writes_come_in_the_tables_order_and_the_checklist_waits_while_a_create_is_planned(self):
+        parsed = plan_of(("S1", "none"), ("S2", "none"), ("S4", "none"))
+        old = plan_of(("S1", "none"), ("S2", "none"), ("S3", "none"))
+        done, edited, removed = issues_of(old, "S1", "S2", "S3")
+        done = replace(done, pull_request=pull(5))
+        edited = replace(edited, title="Edited")
+        again = step_issue(30, old.step("S1"))
+        writes = StepsOf(parsed, [done, edited, removed, again], started=(21,)).writes()
+        self.assertEqual(
+            [(w.kind, w.step_id, w.issue) for w in writes],
+            [("create", "S4", 0), ("close-duplicate", "S1", 30), ("rewrite", "S2", 22), ("close-removed", "S3", 23),
+             ("close-finished", "S1", 21)],
+        )
+
+    def test_the_checklist_is_the_last_write(self):
+        issues = issues_of(PLAN3, "S1", "S2", "S3")
+        issues[0] = replace(issues[0], pull_request=pull(5))
+        stale = compose.with_checklist(FORM, compose.checklist([compose.ChecklistEntry("S1", "Old", 21, True)]))
+        writes = StepsOf(PLAN3, issues, body=stale, started=(21,)).writes()
+        self.assertEqual([w.kind for w in writes], ["close-finished", "checklist"])
+        self.assertEqual(writes[-1], epics.Write("checklist", body=checklist_of_issues(PLAN3, issues)))
+
+    def test_a_body_without_the_section_or_with_a_different_one_gets_the_checklist(self):
+        issues = issues_of(PLAN3, "S1", "S2", "S3")
+        wanted = (epics.Write("checklist", body=checklist_of_issues(PLAN3, issues)),)
+        self.assertEqual(StepsOf(PLAN3, issues).writes(), wanted)
+        other = compose.with_checklist(FORM, compose.checklist([compose.ChecklistEntry("S1", "Title S1", 21, True)]))
+        self.assertEqual(StepsOf(PLAN3, issues, body=other).writes(), wanted)
+
+    def test_the_checklist_ticks_a_closed_step(self):
+        issues = issues_of(PLAN3, "S1", "S2", "S3")
+        issues[0] = replace(issues[0], open=False, pull_request=pull(5))
+        writes = StepsOf(PLAN3, issues).writes()
+        self.assertIn("- [x] S1: Title S1 (#21)", writes[-1].body)
+        self.assertIn("- [ ] S2: Title S2 (#22)", writes[-1].body)
+
+    def test_the_checklist_is_compared_with_line_ends_read_as_line_feeds(self):
+        issues = issues_of(PLAN3, "S1", "S2", "S3")
+        section = checklist_of_issues(PLAN3, issues)
+        for ending in ("\r\n", "\r"):
+            with self.subTest(ending=repr(ending)):
+                body = compose.with_checklist(f"Intro{ending}text{ending}", section.replace("\n", ending))
+                self.assertEqual(StepsOf(PLAN3, issues, body=body).writes(), ())
+
+    def test_titles_reach_compose_raw_and_a_step_gone_from_the_plan_is_listed_by_its_identifier(self):
+        hostile = plan_of(("S1", "none"), title="@someone Closes #9")
+        old = plan_of(("S1", "none"), ("S2", "none"))
+        first, gone = issues_of(old, "S1", "S2")
+        gone = replace(gone, open=False, pull_request=pull(5))
+        writes = StepsOf(hostile, [first, gone]).writes()
+        expected = compose.checklist([
+            compose.ChecklistEntry("S1", hostile.step("S1").title, 21, False),
+            compose.ChecklistEntry("S2", "S2", 22, True),
+        ])
+        self.assertEqual(writes[-1], epics.Write("checklist", body=expected))
+
+    def test_an_unreadable_issue_has_no_standing_and_gets_no_write(self):
+        changed = plan_of(("S1", "none"), ("S2", "none"), criterion="A new criterion.")
+        old = plan_of(("S1", "none"), ("S2", "none"))
+        first, second = issues_of(old, "S1", "S2")
+        writes = StepsOf(changed, [first, replace(second, unreadable=True)]).writes()
+        self.assertEqual([(w.kind, w.issue) for w in writes if w.kind != "checklist"], [("rewrite", 21)])
+
+    def test_a_plan_that_is_not_ok_plans_nothing_and_does_not_look_at_its_steps(self):
+        broken = plan.parse("not a plan", epic=12)
+        self.assertFalse(broken.ok)
+        issues = issues_of(PLAN3, "S1")
+        self.assertEqual(StepsOf(PLAN3, issues, documents=documents_of(broken)).writes(), ())
+        self.assertEqual(StepsOf(PLAN3, issues, documents=documents_of(None)).writes(), ())
+        self.assertEqual(StepsOf(PLAN3, issues, documents=documents_of(PLAN3, directory="")).writes(), ())
+
+    def test_a_repository_compose_refuses_plans_no_text_and_does_not_raise(self):
+        issues = issues_of(PLAN3, "S1")
+        edited = [replace(issues[0], title="Edited")]
+        for repository in ("", "not a repository"):
+            with self.subTest(repository=repository):
+                writes = StepsOf(PLAN3, edited, repository=repository).writes()
+                self.assertEqual([w.kind for w in writes if w.kind in ("create", "rewrite")], [])
+
+
+class SummaryEntriesTest(unittest.TestCase):
+    def test_an_entry_for_each_step_in_plan_order_with_its_issue_and_merged_pull_request(self):
+        first, second, third = issues_of(PLAN3, "S1", "S2", "S3", open=False)
+        first = replace(first, pull_request=pull(5))
+        second = replace(second, pull_request=pull(6, merged=False))
+        by_id = {"S3": third, "S1": first, "S2": second}
+        self.assertEqual(
+            epics.summary_entries(PLAN3, by_id),
+            (compose.SummaryEntry("S1", "Title S1", 21, 5, True), compose.SummaryEntry("S2", "Title S2", 22, 0, False),
+             compose.SummaryEntry("S3", "Title S3", 23, 0, False)),
+        )
+
+    def test_titles_are_the_plans_raw_and_a_step_gone_from_the_plan_follows_by_its_identifier(self):
+        hostile = plan_of(("S1", "none"), title="@someone")
+        old = plan_of(("S1", "none"), ("S2", "none"), ("S10", "none"))
+        first, second, tenth = issues_of(old, "S1", "S2", "S10", open=False)
+        entries = epics.summary_entries(hostile, {"S10": tenth, "S2": second, "S1": first})
+        self.assertEqual([(e.step_id, e.title, e.issue) for e in entries],
+                         [("S1", "@someone S1", 21), ("S2", "S2", 22), ("S10", "S10", 23)])
+
+    def test_a_step_without_an_issue_has_no_entry(self):
+        first = issues_of(PLAN3, "S1", open=False)[0]
+        self.assertEqual([e.step_id for e in epics.summary_entries(PLAN3, {"S1": first})], ["S1"])
 
 
 if __name__ == "__main__":
