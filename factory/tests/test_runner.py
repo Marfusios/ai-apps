@@ -184,7 +184,8 @@ class RunnerCase(unittest.TestCase):
             "schema": 1, "job_id": job_id, "stage": "fix_issue", "skill": "factory-fix-issue", "app": "demo",
             "branch": BRANCH, "base_sha": self.base, "repository_url": "https://github.com/owner/name.git",
             "model": "opus", "permission_mode": "auto", "timeout_minutes": 90, "max_turns": 300,
-            "git_name": "factory-test[bot]", "git_email": "bot@example.com", "round": 0, "pull_request": 0, **changes,
+            "git_name": "factory-test[bot]", "git_email": "bot@example.com", "round": 0, "pull_request": 0,
+            "epic": 0, "step_id": "", **changes,
         }
 
     def submit(self, minutes: int = 0, **changes) -> str:
@@ -268,6 +269,30 @@ class RefusalTests(RunnerCase):
     def test_an_app_that_is_not_in_the_checkout_is_refused(self):
         record = self.handle(self.submit(app="ghost"))
         self.assertEqual((record["status"], record["reason"]), ("refused", "toolchain"))
+
+    def test_a_design_run_for_an_app_that_does_not_exist_yet_is_not_refused(self):
+        job = self.submit(stage="design", skill="factory-design", branch="factory/design-12", app="ghost", epic=12)
+        record = self.handle(job)
+        self.assertEqual((record["status"], record["reason"]), ("completed", None))
+        self.assertTrue(self.fake.podman_runs)  # the agent's container ran
+
+    def test_every_other_stage_for_a_missing_app_is_still_refused(self):
+        stages = (("plan", "factory-plan", "factory/plan-12"), ("step", "factory-implement", "factory/step-12"),
+                  ("fix", "factory-fix", "factory/fix-12"), ("revise", "factory-revise", "factory/fix-12"),
+                  ("fix_issue", "factory-fix-issue", "factory/fix-12"))
+        for minutes, (stage, skill, branch) in enumerate(stages):
+            with self.subTest(stage=stage):
+                record = self.handle(self.submit(minutes=minutes, stage=stage, skill=skill, branch=branch, app="ghost",
+                                                 pull_request=7 if stage in ("fix", "revise") else 0))
+                self.assertEqual((record["status"], record["reason"]), ("refused", "toolchain"))
+        self.assertEqual(self.fake.podman_runs, [])
+
+    def test_a_design_run_for_an_app_whose_files_are_broken_is_still_refused(self):
+        self.commit_app("schema = 2\n")
+        job = self.submit(stage="design", skill="factory-design", branch="factory/design-12", epic=12)
+        record = self.handle(job)
+        self.assertEqual((record["status"], record["reason"]), ("refused", "toolchain"))
+        self.assertEqual(self.fake.podman_runs, [])
 
     def test_a_failed_clone_is_crashed_clone(self):
         record = self.handle(self.submit(base_sha="f" * 40))

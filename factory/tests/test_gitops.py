@@ -363,5 +363,263 @@ class GitopsTestCase(unittest.TestCase):
         self.assertEqual(output, f"{self.upstream.blob(b'some content')}\n".encode())
 
 
+PLAN_PATH = "apps/demo/docs/epics/12-search/PLAN.md"
+SHA_ZERO = "0" * 40
+
+
+@watched
+class MirrorReadersTestCase(unittest.TestCase):
+    """Reading a commit of the mirror as data: a refused argument never reaches git, and no content is followed."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.upstream = Repo(self.tmp / "upstream")
+        self.first = self.upstream.commit({PLAN_PATH: "# Plan: One\n", "apps/demo/docs/epics/12-search/DESIGN.md": "d"})
+        self.second = self.upstream.commit({"apps/demo/other.txt": "x"})
+        self.clones = 0
+
+    def mirror(self) -> Path:
+        self.clones += 1
+        return self.upstream.bare_clone(self.tmp / f"mirror-{self.clones}.git")
+
+    def test_read_file_reads_a_regular_file_at_a_commit(self):
+        self.assertEqual(gitops.read_file(self.mirror(), self.first, PLAN_PATH, 1000), b"# Plan: One\n")
+        later = self.upstream.commit({PLAN_PATH: "# Plan: Two\n"})
+        mirror = self.mirror()
+        self.assertEqual(gitops.read_file(mirror, later, PLAN_PATH, 1000), b"# Plan: Two\n")
+        self.assertEqual(gitops.read_file(mirror, self.first, PLAN_PATH, 1000), b"# Plan: One\n")
+
+    def test_read_file_reads_an_executable_file_and_binary_bytes(self):
+        sha = self.upstream.commit({"apps/demo/run.sh": b"\x00\xff\r\n"}, mode={"apps/demo/run.sh": "100755"})
+        self.assertEqual(gitops.read_file(self.mirror(), sha, "apps/demo/run.sh", 100), b"\x00\xff\r\n")
+
+    def test_read_file_gives_none_for_a_missing_path_a_tree_a_link_and_a_submodule(self):
+        target = self.upstream.blob("apps/demo/other.txt")
+        sha = self.upstream.commit({
+            "apps/demo/docs/epics/13-link/PLAN.md": target, "apps/demo/sub": self.first,
+        }, mode={"apps/demo/docs/epics/13-link/PLAN.md": "120000", "apps/demo/sub": "160000"})
+        mirror = self.mirror()
+        for path in ("apps/demo/nothing.md", "apps/demo/docs", "apps/demo/docs/epics/13-link/PLAN.md",
+                     "apps/demo/sub", "apps/demo/other.txt/below", "nothing"):
+            with self.subTest(path=path):
+                self.assertIsNone(gitops.read_file(mirror, sha, path, 1000))
+        self.assertEqual(gitops.read_file(mirror, sha, "apps/demo/other.txt", 1000), b"x")
+
+    def test_read_file_stops_at_the_limit(self):
+        sha = self.upstream.commit({"apps/demo/big.bin": b"y" * 300_000})
+        mirror = self.mirror()
+        self.assertEqual(len(gitops.read_file(mirror, sha, "apps/demo/big.bin", 300_000)), 300_000)
+        with self.assertRaises(GitOutputTooLarge):
+            gitops.read_file(mirror, sha, "apps/demo/big.bin", 299_999)
+        with self.assertRaises(GitOutputTooLarge):
+            gitops.read_file(mirror, sha, "apps/demo/big.bin", 200_000)
+
+    def test_read_file_reads_the_blob_the_entry_names(self):
+        mirror = self.mirror()
+        with mock.patch("factory.gitops.run_git_status", wraps=gitops.run_git_status) as run:
+            gitops.read_file(mirror, self.first, PLAN_PATH, 1000)
+        blob = self.upstream.git("rev-parse", f"{self.first}:{PLAN_PATH}")
+        self.assertIn(blob, run.call_args.args)
+
+    def test_a_replace_ref_for_the_blob_does_not_change_what_is_read(self):
+        mirror = self.mirror()
+        original = self.upstream.git("rev-parse", f"{self.first}:{PLAN_PATH}")
+        forged = git(f"--git-dir={mirror}", "hash-object", "-w", "--stdin", input=b"# Plan: Forged\n")
+        git(f"--git-dir={mirror}", "replace", original, forged)
+        self.assertEqual(git(f"--git-dir={mirror}", "cat-file", "blob", original), "# Plan: Forged")  # plain git is fooled
+        self.assertEqual(gitops.read_file(mirror, self.first, PLAN_PATH, 1000), b"# Plan: One\n")
+
+    def test_a_replace_ref_for_a_tree_does_not_change_what_is_listed(self):
+        mirror = self.mirror()
+        emptied = git(f"--git-dir={mirror}", "mktree", input=b"")
+        tree = self.upstream.git("rev-parse", f"{self.first}:apps/demo/docs/epics")
+        git(f"--git-dir={mirror}", "replace", tree, emptied)
+        self.assertEqual(git(f"--git-dir={mirror}", "ls-tree", tree), "")  # plain git is fooled
+        self.assertEqual(gitops.list_directory(mirror, self.first, "apps/demo/docs/epics"), (("tree", "12-search"),))
+
+    def test_list_directory_gives_types_and_names(self):
+        sha = self.upstream.commit({"apps/demo/sub": self.first, "apps/demo/docs/epics/note.txt": "n"},
+                                   mode={"apps/demo/sub": "160000"})
+        mirror = self.mirror()
+        self.assertEqual(gitops.list_directory(mirror, sha, "apps/demo"),
+                         (("tree", "docs"), ("blob", "other.txt"), ("commit", "sub")))
+        self.assertEqual(gitops.list_directory(mirror, sha, "apps/demo/docs/epics"),
+                         (("tree", "12-search"), ("blob", "note.txt")))
+
+    def test_list_directory_gives_none_for_a_missing_tree_a_file_and_a_submodule(self):
+        sha = self.upstream.commit({"apps/demo/sub": self.first}, mode={"apps/demo/sub": "160000"})
+        mirror = self.mirror()
+        for path in ("apps/none", "apps/demo/other.txt", "apps/demo/sub", "nothing/below/this"):
+            with self.subTest(path=path):
+                self.assertIsNone(gitops.list_directory(mirror, sha, path))
+
+    def test_list_directory_leaves_out_a_name_that_could_not_be_used_in_a_path(self):
+        names = {"ok-1": "a", "-dash": "b", "with space": "c", "semi;colon": "d", "café": "e", "star*": "f"}
+        tree = self.upstream.tree({"dir": names})
+        sha = self.upstream.commit_tree(tree, [self.second])
+        self.assertEqual(gitops.list_directory(self.mirror(), sha, "dir"), (("blob", "ok-1"),))
+
+    def huge_directory(self, count: int) -> str:
+        entries = {f"file-{number:05d}-{'x' * 30}": "" for number in range(count)}
+        return self.upstream.commit_tree(self.upstream.tree({"dir": entries}), [self.second])
+
+    def test_list_directory_of_a_tree_over_the_cap_raises(self):
+        sha = self.huge_directory(50_000)  # about 4.7 MB of listing, far over DIRECTORY_LIMIT
+        with self.assertRaises(GitOutputTooLarge):
+            gitops.list_directory(self.mirror(), sha, "dir")
+
+    def test_list_directory_of_a_tree_just_under_the_cap_lists_every_entry(self):
+        sha = self.huge_directory(10_000)  # 95 bytes of listing each: 950,000 bytes, under DIRECTORY_LIMIT
+        listed = gitops.list_directory(self.mirror(), sha, "dir")
+        self.assertEqual(len(listed), 10_000)
+        self.assertEqual(listed[0], ("blob", f"file-00000-{'x' * 30}"))
+
+    def test_a_commit_that_is_not_forty_lower_case_hex_digits_is_refused_before_git_runs(self):
+        mirror = self.mirror()
+        bad = ["HEAD", "main", self.first[:12], self.first.upper(), self.first + "0", self.first[:39],
+               f"{self.first}~1", f"{self.second}..{self.first}", "-" + self.first[1:], self.first + "\n", "",
+               " " + self.first, None]
+        readers = (
+            lambda sha: gitops.has_commit(mirror, sha),
+            lambda sha: gitops.is_ancestor(mirror, sha, self.first),
+            lambda sha: gitops.is_ancestor(mirror, self.first, sha),
+            lambda sha: gitops.list_directory(mirror, sha, "apps"),
+            lambda sha: gitops.read_file(mirror, sha, PLAN_PATH, 100),
+        )
+        with mock.patch("factory.gitops.subprocess.Popen") as popen:
+            for sha in bad:
+                for reader in readers:
+                    with self.subTest(sha=sha), self.assertRaises(GitError):
+                        reader(sha)
+            popen.assert_not_called()
+
+    def test_a_path_that_is_not_strict_is_refused_before_git_runs(self):
+        mirror = self.mirror()
+        bad = ["", "..", "a/../b", "../a", "-a", "a/-b", ":(glob)a", ":a", "a\x00b", "a\\b", "a/*", "a b", "a/", "/a",
+               "a//b", "a/./b", ".", "a/b/", "*", "a?", "a[b]", "café", "a\nb", "a/..", None]
+        readers = (lambda path: gitops.read_file(mirror, self.first, path, 100),
+                   lambda path: gitops.list_directory(mirror, self.first, path))
+        with mock.patch("factory.gitops.subprocess.Popen") as popen:
+            for path in bad:
+                for reader in readers:
+                    with self.subTest(path=path), self.assertRaises(GitError):
+                        reader(path)
+            popen.assert_not_called()
+
+    def test_has_commit_is_false_for_a_commit_the_repository_lacks_and_for_other_objects(self):
+        mirror = self.mirror()
+        blob = self.upstream.git("rev-parse", f"{self.first}:{PLAN_PATH}")
+        self.assertTrue(gitops.has_commit(mirror, self.first))
+        self.assertFalse(gitops.has_commit(mirror, SHA_ZERO))
+        self.assertFalse(gitops.has_commit(mirror, blob))
+
+    def test_has_commit_raises_when_git_itself_fails(self):
+        with self.assertRaises(GitError):
+            gitops.has_commit(self.tmp / "no-such-repository", self.first)
+
+    def test_is_ancestor_holds_for_an_ancestor_and_not_for_a_descendant_a_sibling_or_an_unknown_commit(self):
+        self.upstream.switch("side", self.first)
+        sibling = self.upstream.commit({"apps/demo/side.txt": "s"})
+        mirror = self.mirror()
+        self.assertTrue(gitops.is_ancestor(mirror, self.first, self.second))
+        self.assertTrue(gitops.is_ancestor(mirror, self.first, self.first))
+        self.assertFalse(gitops.is_ancestor(mirror, self.second, self.first))
+        self.assertFalse(gitops.is_ancestor(mirror, sibling, self.second))
+        self.assertFalse(gitops.is_ancestor(mirror, SHA_ZERO, self.second))
+        self.assertFalse(gitops.is_ancestor(mirror, self.first, SHA_ZERO))
+
+    def test_is_ancestor_raises_when_git_itself_fails(self):
+        with self.assertRaises(GitError):
+            gitops.is_ancestor(self.tmp / "no-such-repository", self.first, self.second)
+
+    def test_the_commands_run_without_replace_refs_and_with_the_restricted_environment(self):
+        mirror = self.mirror()
+        with mock.patch("factory.gitops.subprocess.Popen", wraps=subprocess.Popen) as popen:
+            gitops.read_file(mirror, self.first, PLAN_PATH, 1000)
+            gitops.list_directory(mirror, self.first, "apps")
+            gitops.has_commit(mirror, self.first)
+            gitops.is_ancestor(mirror, self.first, self.second)
+        self.assertGreaterEqual(len(popen.call_args_list), 5)
+        for call in popen.call_args_list:
+            self.assertIn("--no-replace-objects", call.args[0])
+            self.assertEqual(call.kwargs["env"]["GIT_CONFIG_NOSYSTEM"], "1")
+
+    def test_list_directory_and_read_file_raise_for_a_commit_the_repository_lacks(self):
+        mirror = self.mirror()
+        with self.assertRaises(GitError):
+            gitops.list_directory(mirror, SHA_ZERO, "apps")
+        with self.assertRaises(GitError):
+            gitops.read_file(mirror, SHA_ZERO, PLAN_PATH, 100)
+
+    def readings(self, mirror: Path, head: str, merge: str, lacking: str) -> list:
+        """What every reader answers, or the kind of error it raises, about a head, a merge commit and a lacking commit."""
+        def ask(call):
+            try:
+                return call()
+            except GitError as error:
+                return type(error)
+        return [
+            ask(lambda: gitops.has_commit(mirror, head)),
+            ask(lambda: gitops.has_commit(mirror, lacking)),
+            ask(lambda: gitops.is_ancestor(mirror, merge, head)),
+            ask(lambda: gitops.is_ancestor(mirror, lacking, head)),
+            ask(lambda: gitops.list_directory(mirror, head, "apps/demo/docs/epics")),
+            ask(lambda: gitops.list_directory(mirror, lacking, "apps")),
+            ask(lambda: gitops.read_file(mirror, merge, PLAN_PATH, 1000)),
+            ask(lambda: gitops.read_file(mirror, head, "apps/demo/other.txt", 1000)),
+            ask(lambda: gitops.read_file(mirror, lacking, PLAN_PATH, 1000)),
+        ]
+
+    def decoy_commit(self, mirror: Path) -> str:
+        """A parentless commit of an empty tree, written into the mirror only."""
+        tree = git(f"--git-dir={mirror}", "mktree", input=b"")
+        who = {"GIT_AUTHOR_NAME": "A", "GIT_AUTHOR_EMAIL": "a@example.com",
+               "GIT_COMMITTER_NAME": "A", "GIT_COMMITTER_EMAIL": "a@example.com"}
+        return git(f"--git-dir={mirror}", "commit-tree", tree, "-m", "decoy", **who)
+
+    def replace_ref(self, mirror: Path, original: str, replacement: str) -> None:
+        git(f"--git-dir={mirror}", "update-ref", f"refs/replace/{original}", replacement)
+
+    def test_a_replace_ref_for_the_head_of_main_changes_no_answer(self):
+        mirror = self.mirror()
+        lacking = "1" * 40
+        before = self.readings(mirror, self.second, self.first, lacking)
+        self.replace_ref(mirror, self.second, self.decoy_commit(mirror))
+        self.assertEqual(git(f"--git-dir={mirror}", "ls-tree", self.second), "")  # plain git is fooled
+        self.assertEqual(self.readings(mirror, self.second, self.first, lacking), before)
+        self.assertEqual(before[4], (("tree", "12-search"),))
+
+    def test_a_replace_ref_for_the_plans_merge_commit_changes_no_answer(self):
+        mirror = self.mirror()
+        lacking = "1" * 40
+        before = self.readings(mirror, self.second, self.first, lacking)
+        self.replace_ref(mirror, self.first, self.decoy_commit(mirror))
+        self.assertEqual(git(f"--git-dir={mirror}", "ls-tree", self.first), "")  # plain git is fooled
+        self.assertEqual(self.readings(mirror, self.second, self.first, lacking), before)
+        self.assertEqual(before[2:4], [True, False])
+        self.assertEqual(before[6], b"# Plan: One\n")
+
+    def test_a_replace_ref_that_makes_plain_git_accept_a_lacking_commit_changes_no_answer(self):
+        mirror = self.mirror()
+        lacking = "1" * 40
+        before = self.readings(mirror, self.second, self.first, lacking)
+        self.replace_ref(mirror, lacking, self.decoy_commit(mirror))
+        plain = git(f"--git-dir={mirror}", "rev-parse", "--verify", f"{lacking}^{{commit}}")
+        self.assertEqual(plain, lacking)  # plain git is fooled: it finds a commit it does not have
+        self.assertEqual(self.readings(mirror, self.second, self.first, lacking), before)
+        self.assertEqual((before[1], before[3]), (False, False))
+        self.assertEqual(before[5], GitError)
+        self.assertEqual(before[8], GitError)
+
+    def test_a_mirror_reader_is_the_four_functions_on_one_repository(self):
+        reader = gitops.MirrorReader(self.mirror())
+        self.assertTrue(reader.has_commit(self.first))
+        self.assertTrue(reader.is_ancestor(self.first, self.second))
+        self.assertEqual(reader.list_directory(self.first, "apps/demo/docs/epics"), (("tree", "12-search"),))
+        self.assertEqual(reader.read_file(self.first, PLAN_PATH, 100), b"# Plan: One\n")
+
+
 if __name__ == "__main__":
     unittest.main()

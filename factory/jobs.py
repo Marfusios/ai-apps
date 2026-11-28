@@ -4,12 +4,16 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from factory import markers
+from factory import markers, plan
 from factory.config import MODEL, PERMISSION_MODES, STAGE_LIMITS, Config, is_trusted
-from factory.snapshot import Bot, Comment, Issue
+from factory.snapshot import STAGE_KINDS, Bot, Comment, Issue, branch_kind
 from factory.spool import COMMIT_SHA, JOB_ID, MAX_ROUND, STAMP, THREAD_ID
 
-SKILLS = {"fix_issue": "factory-fix-issue", "fix": "factory-fix", "revise": "factory-revise"}
+SKILLS = {
+    "fix_issue": "factory-fix-issue", "fix": "factory-fix", "revise": "factory-revise",
+    "design": "factory-design", "plan": "factory-plan", "step": "factory-implement",
+}
+MAX_APP_CHARS = 64
 MAX_CONTEXT_CHARS = 150_000
 MAX_ITEM_CHARS = 20_000
 MAX_TITLE_CHARS = 300
@@ -42,6 +46,7 @@ MAX_IDENTITY_CHARS = 200
 REQUEST_KEYS = (
     "schema", "job_id", "stage", "skill", "app", "branch", "base_sha", "repository_url", "model",
     "permission_mode", "timeout_minutes", "max_turns", "git_name", "git_email", "round", "pull_request",
+    "epic", "step_id",
 )
 
 
@@ -134,6 +139,22 @@ def choose_app(issue: Issue, apps: Sequence[str], config: Config) -> str | None:
     return apps[0] if len(apps) == 1 and _usable(apps[0], apps) else None
 
 
+def choose_epic_app(issue: Issue, apps: Sequence[str], config: Config, *, new_app: bool) -> str | None:
+    """The app an epic is about, or None when the dispatcher has to ask.
+
+    The last `app:` line in a trusted person's comment decides alone, as `choose_app` reads it; only without one
+    is the issue form's App read, and only from a trusted author. An `app:` line in the body counts for nothing:
+    the body is prose, and its form names the app. There is no fallback to the only app. The name must be a valid
+    app name of at most `MAX_APP_CHARS` characters; unless `new_app`, it must also be one of `apps`.
+    """
+    named = _app_of_comments(issue, config)
+    if named is None and is_trusted(issue.author, config):
+        named = _app_of_form(issue.body)
+    if named is None or APP.fullmatch(named) is None or len(named) > MAX_APP_CHARS:
+        return None
+    return named if new_app or named in apps else None
+
+
 def _cut(text: str) -> str:
     if len(text) <= MAX_ITEM_CHARS:
         return text
@@ -224,17 +245,54 @@ def _leave_out_sections(rendered: list[str], room: int) -> list[str]:
     return [*rendered[:kept], line(kept)]
 
 
-def context(issue: Issue, config: Config, bot: Bot, *, sections: Sequence[tuple[str, str]] = ()) -> str:
+def step_lead(
+    step: plan.Step, overview: str, *, epic: int, plan_path: str, design_path: str, commit: str
+) -> list[str]:
+    """The blocks that open a `step` run's context in place of the issue: the step, quoted, and where it comes from.
+
+    The identifier and the epic's number go into headings as they are, so a step whose identifier is not one, or
+    an epic number below 1, is a `ValueError`: the parser gives no such step, and a hand-built one must not pass.
+    """
+    if plan.STEP_ID.fullmatch(step.id) is None or isinstance(epic, bool) or not isinstance(epic, int) or epic < 1:
+        raise ValueError("a step's lead needs a step identifier and its epic's issue number")
+    return [
+        f"# Step {step.id} of epic #{epic}: {_one_line(step.title, MAX_TITLE_CHARS)}",
+        f"Your task is the step quoted under the next heading: step {step.id} of the plan for epic #{epic}, from "
+        "`PLAN.md` on `main` at the commit named there. It is quoted line by line, so that no line of it can pass "
+        "for this file's own structure.",
+        _section(f"Step {step.id} from {plan_path} at {commit}", step.text),
+        _section("Plan overview", _cut(overview)),
+        _section("Documents", f"Design: {design_path}\nPlan: {plan_path}\nBoth as on main at commit {commit}."),
+    ]
+
+
+def design_section(design_path: str, commit: str) -> tuple[str, str]:
+    """The section that tells a run where the epic's merged design is, or that none was found."""
+    if design_path:
+        return ("Merged design", f"The merged design of this epic is {design_path} on main at commit {commit}.")
+    return ("Merged design", f"No merged DESIGN.md for this epic was found on main at commit {commit}.")
+
+
+def context(
+    issue: Issue, config: Config, bot: Bot, *, sections: Sequence[tuple[str, str]] = (),
+    lead: Sequence[str] | None = None,
+) -> str:
     """The Markdown the agent reads: only text from trusted people and the factory itself.
 
     Each `(heading, text)` of `sections` follows the comments as `## <heading>` and the text quoted line by line.
     To stay within `MAX_CONTEXT_CHARS` the sections are cut first, the longest down to an equal share (each keeps
     at least `SECTION_FLOOR` characters), and only then are older comments dropped. With more sections than fit at
     the floor, the later sections are left out and counted.
+
+    The blocks of `lead` open the text in place of the issue's title and body, and are never cut or left out; a
+    lead that leaves no room for the rest within the limit is a `ValueError`.
     """
-    trusted = is_trusted(issue.author, config)
-    body = _cut(issue.body) if trusted else WITHHELD_BODY
-    head = [f"# Issue #{issue.number}: {_title(issue, config)}"] + ([body] if body.strip() else [])
+    if lead is None:
+        trusted = is_trusted(issue.author, config)
+        body = _cut(issue.body) if trusted else WITHHELD_BODY
+        head = [f"# Issue #{issue.number}: {_title(issue, config)}"] + ([body] if body.strip() else [])
+    else:
+        head = list(lead)
     blocks = []
     dropped = 0
     for comment in issue.comments:
@@ -255,7 +313,10 @@ def context(issue: Issue, config: Config, bot: Bot, *, sections: Sequence[tuple[
         fitted = _fit_sections(sections, rendered, room)
         if fitted is not None:
             return build(left_out, fitted)
-    return build(len(blocks), _leave_out_sections(rendered, room + 2 * len(rendered)) if rendered else [])
+    text = build(len(blocks), _leave_out_sections(rendered, room + 2 * len(rendered)) if rendered else [])
+    if lead is not None and len(text) > MAX_CONTEXT_CHARS:
+        raise ValueError("the lead of the context leaves no room within the context's limit")
+    return text
 
 
 def _failed_check_name(name: str) -> str:
@@ -332,16 +393,21 @@ def thread_index(threads: Sequence[Thread], config: Config) -> dict[str, int]:
 
 
 def job_file(
-    *, stage: str, app: str, issue: Issue, branch: str, base_sha: str, config: Config, round: int = 0
+    *, stage: str, app: str, issue: Issue, branch: str, base_sha: str, config: Config, round: int = 0,
+    epic: int | None = None, step_id: str | None = None, title: str | None = None,
 ) -> dict:
-    """The `job.json` the agent contract promises."""
+    """The `job.json` the agent contract promises.
+
+    `title` stands for the issue's title: a step's, from the plan, which the trusted list has no say over.
+    """
+    shown = _title(issue, config) if title is None else _one_line(title, MAX_TITLE_CHARS)
     return {
         "schema": 1,
         "stage": stage,
         "app": app,
-        "issue": {"number": issue.number, "title": _title(issue, config)},
-        "epic": None,
-        "step_id": None,
+        "issue": {"number": issue.number, "title": shown},
+        "epic": epic,
+        "step_id": step_id,
         "branch": branch,
         "base_sha": base_sha,
         "round": round,
@@ -350,11 +416,12 @@ def job_file(
 
 def request_file(
     *, job_id: str, stage: str, app: str, branch: str, base_sha: str, repository: str, config: Config, bot: Bot,
-    round: int = 0, pull_request: int = 0,
+    round: int = 0, pull_request: int = 0, epic: int = 0, step_id: str = "",
 ) -> dict:
     """The `request.json` the runner reads to start the container.
 
-    The dispatcher and the runner are deployed together, so requests without `round` and `pull_request` are refused.
+    The dispatcher and the runner are deployed together, so requests without `round`, `pull_request`, `epic` and
+    `step_id` are refused.
     """
     settings = config.stages[stage]
     return {
@@ -374,6 +441,8 @@ def request_file(
         "git_email": bot.email,
         "round": round,
         "pull_request": pull_request,
+        "epic": epic,
+        "step_id": step_id,
     }
 
 
@@ -400,6 +469,14 @@ def _integer_in(value: object, low: int, high: int) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
 
 
+def _branch_fits(stage: object, branch: object) -> bool:
+    """A work branch, of the kind the stage needs when the stage opens its own pull request."""
+    if not _matches(BRANCH, branch):
+        return False
+    kind = STAGE_KINDS.get(stage) if isinstance(stage, str) else None
+    return kind is None or (branch_kind(branch) or ("", 0))[0] == kind
+
+
 def validate_request(data: object) -> list[str]:
     """Every way `data` differs from what `request_file` builds; empty when it is acceptable."""
     if not isinstance(data, dict):
@@ -413,7 +490,7 @@ def validate_request(data: object) -> list[str]:
         "stage": isinstance(stage, str) and stage in SKILLS,
         "skill": _skill_fits(stage, data.get("skill")),
         "app": _matches(APP, data.get("app")),
-        "branch": _matches(BRANCH, data.get("branch")),
+        "branch": _branch_fits(stage, data.get("branch")),
         "base_sha": _matches(COMMIT_SHA, data.get("base_sha")),
         "repository_url": _matches(REPOSITORY_URL, data.get("repository_url")),
         "model": _matches(MODEL, data.get("model")),
@@ -424,6 +501,8 @@ def validate_request(data: object) -> list[str]:
         "git_email": _identity(data.get("git_email")),
         "round": _integer_in(data.get("round"), 0, MAX_ROUND),
         "pull_request": _integer_in(data.get("pull_request"), 0, MAX_PULL_REQUEST),
+        "epic": _integer_in(data.get("epic"), 0, MAX_PULL_REQUEST),
+        "step_id": data.get("step_id") == "" or _matches(plan.STEP_ID, data.get("step_id")),
     }
     problems += [f"{key} is not acceptable" for key in REQUEST_KEYS if key in data and not checks[key]]
     return problems

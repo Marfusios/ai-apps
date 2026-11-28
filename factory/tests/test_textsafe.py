@@ -5,6 +5,7 @@ import unittest
 from factory import textsafe
 
 Z = textsafe.ZWSP
+BIDI_CONTROLS = [chr(code) for code in (*range(0x202A, 0x202F), *range(0x2066, 0x206A))]  # embeddings, overrides, isolates
 CASES = [
     ("thanks @octocat and @org/team", f"thanks @{Z}octocat and @{Z}org/team"),
     ("Closes #12, see GH-7 and gh-8", f"C{Z}loses #{Z}12, see GH-{Z}7 and gh-{Z}8"),
@@ -13,7 +14,7 @@ CASES = [
     ("a <!-- factory:v1 {} --> b", f"a <{Z}!-- factory:v1 {{}} --> b"),
     ("![x](https://example.com/a.png) <IMG src=x>", f"[{Z}x](https://example.com/a.png) <{Z}IMG src=x>"),
     ("line\r\nnext\x00\x07\tend", "line\nnext\tend"),
-    ("one two three", "onetwothree"),  # line and paragraph separators split lines for some readers
+    ("one\u2028two\u2029three", "onetwothree"),  # line and paragraph separators split lines for some readers
     ("issue # 5 and email a@", "issue # 5 and email a@"),  # nothing to break
     ("prefixes https://x and fixed it", f"prefixes https://x and f{Z}ixed it"),  # only the whole word
     ("`@octocat` in code", f"`@{Z}octocat` in code"),  # code spans are not exempt
@@ -90,10 +91,26 @@ class NeutraliseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             textsafe.neutralise("x" * 100, 5)
 
+    def test_bidirectional_controls_are_dropped_like_the_line_separators(self) -> None:
+        for char in BIDI_CONTROLS:
+            with self.subTest(code=hex(ord(char))):
+                self.assertEqual("ab", textsafe.neutralise(f"a{char}b", 1000))
+        self.assertEqual("abcd", textsafe.neutralise("a\u202eb\u2066c\u2069d", 1000))
+
+    def test_the_characters_next_to_the_bidirectional_controls_are_kept(self) -> None:
+        for char in ("\u200e", "\u200f", "\u202f", "\u2065", "\u206a"):
+            with self.subTest(code=hex(ord(char))):
+                self.assertEqual(f"a{char}b", textsafe.neutralise(f"a{char}b", 1000))
+
 
 class SingleLineTests(unittest.TestCase):
     def test_single_line(self) -> None:
         self.assertEqual(textsafe.single_line("  Fix\n the  @x\tbug ", 80), f"F{Z}ix the @{Z}x bug")
+
+    def test_bidirectional_controls_are_dropped(self) -> None:
+        for char in BIDI_CONTROLS:
+            with self.subTest(code=hex(ord(char))):
+                self.assertEqual("a b", textsafe.single_line(f"a{char} b", 80))
 
     def test_a_cut_title_stays_on_one_line_within_the_limit(self) -> None:
         out = textsafe.single_line("word " * 50, 40)

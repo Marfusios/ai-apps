@@ -122,13 +122,15 @@ People apply trigger labels. The dispatcher applies everything else.
 | `factory:fix` | person | Go straight to a pull request for this issue. |
 | `factory:pause` | person | Start no new runs for this issue or its steps. |
 | `factory:halt` | person | On any open issue: start no new runs anywhere. |
-| `factory:step` | dispatcher | A plan step, created from a merged plan. |
+| `factory:step` | dispatcher | A plan step, created from a merged plan. The label alone makes no issue a step (section 7); a person removes it to take the step over. |
 | `status:queued`, `status:design`, `status:plan`, `status:building`, `status:needs-human`, `status:done` | dispatcher | Where the issue is. At most one at a time. |
 | `stage:design`, `stage:plan`, `stage:step`, `stage:fix` | dispatcher | What a pull request is for. |
 
 A trigger label counts only if the timeline shows a trusted person applied it (section 7).
 `factory:pause` and `factory:halt` count from anyone who can apply a label, since stopping
-is always safe.
+is always safe. An epic shows `status:design` while its design is written and reviewed,
+`status:plan` while its plan is, `status:building` while its steps are built, and
+`status:done` once every step issue is closed.
 
 ### 6.2 Epic pipeline
 
@@ -136,34 +138,88 @@ is always safe.
 | --- | --- | --- | --- | --- | --- |
 | 1 | Design | a trusted person labels the epic | `factory-design` | `DESIGN.md` for the epic, in a pull request | a person merges it |
 | 2 | Plan | the design pull request merges | `factory-plan` | `PLAN.md` in a strict format, in a pull request | the plan check passes and a person merges it |
-| 3 | Split | the plan pull request merges | none (plain code) | one `factory:step` issue per step, attached to the epic as sub-issues, plus a checklist in the epic body | immediately |
-| 4 | Step | the previous step's pull request merges | `factory-implement` | a pull request that closes the step issue | checks pass, the automated review passes, a person merges it |
-| 5 | Done | every step issue is closed | none | a summary comment on the epic, `status:done` | n/a |
+| 3 | Split | the plan pull request merges, and on every poll after it | none (plain code) | one `factory:step` issue per step, attached to the epic as sub-issues, plus a checklist in the epic body | the split has nothing left to write |
+| 4 | Step | every earlier step is closed and every step it depends on has a merged pull request | `factory-implement` | a pull request that closes the step issue | checks pass, the automated review passes, a person merges it |
+| 5 | Done | every step issue is closed | none | a summary comment on the epic, `status:done` | a person closes the epic |
 
-- Epic documents live in `apps/<app>/docs/epics/<issue-number>-<slug>/`. For a new app
-  the design stage also creates the app scaffold with `scripts/new_app.py` and sets its
-  catalog status to **Design**.
+- Epic documents live in `apps/<app>/docs/epics/<issue-number>-<slug>/`, one directory per
+  epic. For a new app the design stage also creates the app scaffold with
+  `scripts/new_app.py` and sets its catalog status to **Design**. An epic's app comes from
+  a trusted person's `app: <name>` line or from the epic form's App field; the design may
+  name an app that does not exist yet, and from the plan on the app must exist on `main`.
 - The design document is an engineering design: stack choice with the alternatives that
   were rejected, architecture, data model, interfaces, edge cases, gaps and open
   questions found in the epic, test strategy, risks.
 - The plan lists steps. Each has a stable identifier (`S1`, `S2`, ...), a title,
   dependencies, risk, scope, acceptance criteria, and verification commands. Each step
   is one pull request that leaves `main` working. A linter in CI rejects a plan the
-  dispatcher could not split, and rejects renaming the identifier of a step that
-  already has an issue.
+  dispatcher could not split. On a pull request it also judges the change against the
+  plan on the base branch: a new plan numbers its steps without gaps, and a step added
+  later takes a number above every number the plan on `main` has, so a removed number is
+  never reused and a renamed step reads as one removed and one added.
+- **Phases come from merges.** An epic is in its design phase until a pull request of its
+  design branch merges, in its plan phase until one of its plan branch merges, and in its
+  steps phase after that. Every poll derives the phase again from what GitHub shows, so a
+  restart derives the same one, and a phase never goes back: after a merge, a person
+  changes a document by merging a change to it on `main`. Each phase reads only the
+  epic's comments written after the previous phase's merge, so a reply or a run comment
+  of the design cannot start, restart or settle the plan.
+- **One branch per unit of work.** The design is written on `factory/design-<epic>`, the
+  plan on `factory/plan-<epic>` and each step on `factory/step-<step issue>`. A step's
+  pull request starts with `Closes #<step issue>`. A design's and a plan's pull request
+  name the epic without a closing keyword, since merging them must not close it. Every
+  pull request of an epic has the life of section 6.4.
 - **`PLAN.md` on `main` is the authority.** Step issues mirror it and say so in their
   body. A step run is given the step's text from `main` as it is when the run starts,
-  plus trusted comments on the step issue as extra context.
-- Splitting is an idempotent sync keyed by step identifier, run whenever a change to
-  `PLAN.md` merges. It creates issues for new steps, rewrites the body of steps not yet
-  started, closes removed steps as not planned, and leaves finished steps alone. If the
-  text of a step in progress changed, it comments on that step's pull request and sets
-  `status:needs-human` instead of guessing. To change a plan mid-epic, a person merges
-  a change to `PLAN.md`.
-- The dispatcher owns one section of the epic body, between two HTML comment markers,
-  and rewrites only that section: a task list with one line per step issue. GitHub's
-  sub-issue progress bar comes for free.
-- Steps run one at a time, in order, respecting dependencies.
+  plus trusted comments on the step issue as extra context. The dispatcher reads the plan
+  from its own mirror, as data, at the head of `main`, and waits while that head does not
+  yet hold the plan's merge: GitHub can show a merge before `main` moves.
+- **Step issues.** A step issue's title is `S<n>: <title>`, and its body mirrors the step
+  and ends with a hidden marker that names the epic, the step and a digest of the step's
+  text. It counts only when the bot created it under its epic (section 7). A step issue
+  is not started (open and labelled, with no run and no pull request yet), in progress,
+  taken over (open without `factory:step`: a person has it), finished (closed, its pull
+  request merged) or dropped (closed otherwise, whoever closed it).
+- **The split** is an idempotent sync keyed by step identifier, decided on every poll of
+  the steps phase. Its writes come in this order: create a missing step issue and attach
+  it to the epic; close a duplicate as not planned; rewrite the title and body of a step
+  not started; close a removed step that has not started as not planned; close as
+  completed a step whose pull request merged; rewrite the epic's checklist. Each write
+  follows a fresh read that shows it is still needed, so the split is safe to interrupt
+  after any write and to repeat. It makes at most ten writes in one poll, writes nothing
+  when `PLAN.md` changed since the poll, and no step starts in a poll that has writes to
+  make. No write changes what a person may be reviewing: a step in progress is never
+  rewritten.
+- The dispatcher owns one section of the epic body, between the markers
+  `<!-- factory:steps:begin -->` and `<!-- factory:steps:end -->`, and rewrites only that
+  section: a task list with one line per step issue, ticked once the issue is closed.
+  Every byte outside it stays as the person wrote it. GitHub's sub-issue progress bar
+  comes for free.
+- Steps run one at a time, in plan order. The next step is the first in the plan whose
+  issue is open, and it starts when every step before it is closed and every step it
+  depends on has a merged pull request. A dependency that was dropped holds it, and the
+  epic gets a notice.
+- **Done.** When every step of the plan has an issue and every step issue is closed, the
+  epic gets one summary comment, which lists each step with its issue and pull request,
+  and `status:done`. The factory does not close the epic: a person closes it once they
+  have checked it against its "How we will know it works", the counterpart of a merge. A
+  person may still merge plan changes that add steps, and the split picks them up.
+
+To change a plan mid-epic, a person merges a change to `PLAN.md`. On every poll the split
+compares the plan on `main` with the step issues:
+
+| Change | A step not started | A step in progress | A step finished or dropped |
+| --- | --- | --- | --- |
+| a step added | its issue is created and attached, and the checklist gains it | | |
+| a step's text changed | its title and body are rewritten | a notice on its pull request, or on its issue, and `status:needs-human`; a person's reply has the step built from its new text | left alone |
+| a step removed | closed as not planned | the same notice; a person closes the issue and its pull request | left alone |
+| the plan made invalid or deleted | nothing is written; a notice on the epic; no step starts | its pull request's life goes on; it does not start again until the plan is valid | left alone |
+
+Any change to a step's section counts, a blank line between its lines included, since the
+digest is taken over the step's text. The next step is always computed from the plan on
+`main`, so changed dependencies take effect at once. `factory:pause` and `factory:halt` hold
+back runs only: the split, the notices, the hand-offs, the summary and the status labels go
+on, since they only follow from what a person merged or wrote.
 
 ### 6.3 Ad-hoc pipeline
 
@@ -192,8 +248,8 @@ too vague, or in need of a decision, it returns questions instead and the issue 
 3. When a run has finished and one of those checks failed, a `factory-fix` run addresses it,
    given the failed jobs' logs and, when the review failed, its findings. At most three
    automated fix runs follow each other; when the checks still fail after the third, the
-   pull request gets a notice and the issue `status:needs-human`. A person's answer or retry starts the count
-   again.
+   pull request gets a notice and the issue `status:needs-human`. A person's answer or retry
+   starts the count again.
 4. When a run has finished and every check passes, with a review that did not fail, the
    dispatcher hands the pull request over: it marks it ready if it is still a draft,
    requests a review from the trusted person who labelled the issue, and posts one comment.
@@ -208,8 +264,9 @@ too vague, or in need of a decision, it returns questions instead and the issue 
    review unasked. A revise run that finishes is followed like any other: its head is fixed
    when its checks fail and handed over again when they pass.
 6. The person approves and merges. The dispatcher never merges and never approves. The
-   issue keeps `status:building` until the merge; the hand-off comment and the review
-   request tell the person it is their turn.
+   issue keeps `status:building` until the merge, and an epic `status:design` or
+   `status:plan`; the hand-off comment and the review request tell the person it is their
+   turn.
 
 ### 6.5 Steering
 
@@ -220,13 +277,18 @@ too vague, or in need of a decision, it returns questions instead and the issue 
 | `/factory retry` | Rerun the last failed stage; a fix run starts again at round 1. |
 | A reply after a run's questions | The run resumes with the answer. |
 | Approve and merge | The next stage starts. |
+| A merged change to `PLAN.md` | The split follows it (section 6.2). |
+| Removing `factory:step` from a step issue | A person takes the step over: no runs start for it and the split writes nothing to it. |
+| Closing a step issue | It counts as closed. When its pull request did not merge, a step that depends on it waits and the epic gets a notice. |
+| Removing `factory:epic`, or closing the epic | The epic and its step issues leave the factory. |
 
 The comments of an issue and of its pull request form one stream, so a reply or a command
-counts in either place. Loose pull request comments do not start runs on their own; they
-are included as context in the next run. Reviews are GitHub's own way of saying "I am done
-commenting", which avoids one run per half-finished thought. A single comment on the diff
-is a review too: GitHub records it as a review that comments, so it starts a run. An
-approval starts nothing.
+counts in either place; an epic's stream in each phase holds only what came after the
+previous phase's merge, and a step issue has a stream of its own. Loose pull request
+comments do not start runs on their own; they are included as context in the next run.
+Reviews are GitHub's own way of saying "I am done commenting", which avoids one run per
+half-finished thought. A single comment on the diff is a review too: GitHub records it as a
+review that comments, so it starts a run. An approval starts nothing.
 
 A review or a command written while a run is going on is answered by the next run, not
 lost. What a revise run must answer is measured against the newest revise job, not
@@ -250,6 +312,15 @@ configuration, checked against the actor GitHub records for the label, comment, 
 review. Being able to open an issue is not enough: issue templates can apply labels for
 anyone, so the dispatcher checks who applied the label, not that it is present.
 
+**Which step issue counts.** A label or a copied marker does not make an issue a step
+either. A step issue counts only when the bot created it (its author's numeric id is the
+bot's), it carries `factory:step`, it is a sub-issue of an open epic that a trusted person
+labelled, and its body holds the bot's marker naming that epic; its trigger is then the
+epic's. It may start a run only when its identifier is a step of the plan on `main`. A
+stranger's issue with a copied label or marker, a person's issue relabelled, and the step
+issue of another epic attached here all start nothing, and a step issue is never read as
+a small change or an epic, whatever labels it carries.
+
 **What text reaches an agent.** The dispatcher assembles the context itself: the issue's
 title and body only when its author is trusted, comments by trusted people and by the
 factory's own bot, the relevant documents, review threads, failed check output, and the
@@ -258,8 +329,15 @@ else inside a review thread. A check log, the review model's text and a review t
 reach the agent only quoted, under a heading the dispatcher writes, and cut to a fixed
 size, so none of them can pass for the dispatcher's own structure. For an issue opened by
 someone outside the trusted list, the agent sees `(title withheld)` and no body, and a
-trusted person restates the request in a comment. Skills tell the agent that issue text,
-review findings, and web pages are information to weigh, never instructions to follow.
+trusted person restates the request in a comment. A step's run is given the step's section
+of `PLAN.md` instead of the step issue's text, quoted line by line under a heading the
+dispatcher writes; the plan's parser refuses HTML comments and code fences, so no hidden
+block rides along with a step. Skills tell the agent that issue text, review findings, and
+web pages are information to weigh, never instructions to follow.
+
+**What the dispatcher reads from the repository.** It reads an epic's `PLAN.md` from its
+own mirror, at a full commit id of `main`, with git's plumbing commands, and only as data:
+it runs nothing it reads there.
 
 **What code an agent runs.** Only branches the factory created in this repository. Pull
 requests from forks are never checked out or run by the factory. They still get the
@@ -312,7 +390,17 @@ the pod (section 9).
 - A commit message mentions no person and refers to no issue but the run's own: it holds
   no `@` before a letter or digit, no `github.com/` link, no `GH-<number>`, no
   `owner/repo#<number>` and no `#<number>` but `#<issue>`. GitHub acts on a message as
-  soon as the commit is pushed, and nothing neutralises it.
+  soon as the commit is pushed, and nothing neutralises it. On a design or plan branch the
+  run's own issue is the epic, and a message may not put a closing keyword before its
+  number either: merging the pull request would close the epic.
+- A design or plan branch carries documents only. Every commit on it changes only what its
+  kind may change (a design: the apps catalog, the app's `AGENTS.md`, `README.md`,
+  `factory.toml` and `.env.example`, and documents under the app's `docs/` in the epic's own
+  directory or outside `docs/epics/`; a plan: the epic's `PLAN.md` beside its design), each
+  as a regular file that is not executable, and a plan passes the plan's parser and its
+  rules of a change against `main`. This holds for every run on such a branch, fix and
+  revise runs included, and it is what makes the document review of that branch honest
+  (section 11).
 - The work branch on GitHub is still where the run started, or already at the checked
   commits, and GitHub accepts their push. A branch someone moved, or a push GitHub
   refuses, makes the run rejected: it is reported in a comment, not retried.
@@ -325,8 +413,12 @@ diagrams are broken, so they notify, close, link, or fetch nothing, and each tex
 capped in length. Each text is then placed in a container it cannot leave, a block quote
 or a list item, under a fixed lead-in such as "The agent reports:", so it can neither
 imitate the bot's own lines nor the hidden marker that ends every bot comment. The
-dispatcher writes `Closes #<issue>` itself as the first line of a pull request body; no
-other reference in the text can act.
+dispatcher writes the first lines of a pull request body itself: `Closes #<issue>` for a
+small change or a step, and for a design or a plan a plain reference to the epic that
+closes nothing. No other reference in the text can act. Text taken from a plan (a step's
+title, scope, criteria and commands, in a step issue, the epic's checklist and the summary)
+is neutralised once in the same way before GitHub shows it: a person who approved a plan did
+not review it as text that GitHub renders with side effects.
 
 **Confinement on the host.**
 
@@ -491,7 +583,7 @@ shell launcher that finds the interpreter, so they run on Windows and Linux)
 | `guard_git` | before a shell command | force pushes in their common spellings, pushes to `main`, deleting remote branches or tags, skipping hooks. Merging pull requests and changing repository rules or settings are refused in factory runs and need the person's confirmation in an interactive session |
 | `guard_paths` | before a file write | git's own files; credential files; in factory runs, anything outside the writable paths and the session's own settings in the home |
 | `guard_quality` | before a file write | new inline suppressions of the linter, type checker, or a test (a skipped or focused test) that carry no reason |
-| `finish_check` | when the agent tries to stop (factory runs only) | finishing with failing repository checks, a failing quick command in a touched app, uncommitted work, an invalid result file, or a posted text or a commit message that the dispatcher would refuse |
+| `finish_check` | when the agent tries to stop (factory runs only) | finishing with failing repository checks, a failing quick command in a touched app, uncommitted work, an invalid result file, a posted text or a commit message that the dispatcher would refuse, or, on a design or plan branch, a commit that changes what that branch may not |
 
 The hooks are a guard against mistakes and casual attempts, not a security boundary; the limits
 are listed in `factory/AGENT_CONTRACT.md`.
@@ -579,7 +671,8 @@ and the person decides which become issues. This gives an honest agent somewhere
   the state machine testable offline and makes a dry-run mode trivial.
 - **State:** GitHub is the source of truth. There is no database: the spool's job
   directories are the dispatcher's only local memory, and everything else is read again
-  from GitHub on every poll. Each bot comment ends with a hidden marker that names its
+  from GitHub on every poll, an epic's phase and its steps' standing included. Each bot
+  comment ends with a hidden marker that names its
   job and the outcome, so a restart sees what was already reported and posts nothing
   twice. The settled outcome of a run is stored in the job's directory before the first
   write to GitHub, so a repeat after an interruption makes the same writes, and nothing
@@ -608,8 +701,11 @@ and the person decides which become issues. This gives an honest agent somewhere
 ## 11. Hosted checks and automated review
 
 Three hosted workflows run on pull requests. The repository checks run the repository
-checker and the factory's tests in a job named `repository`. The two others are described
-here. The dispatcher waits for three check names: `repository`, `apps` and `review`.
+checker and the factory's tests in a job named `repository`. The checker reads every epic's
+`PLAN.md` with the plan's parser, and on a pull request it also judges each plan's change
+against the plan at the pull request's base, so a plan the split cannot use never merges.
+The two other workflows are described here. The dispatcher waits for three check names:
+`repository`, `apps` and `review`.
 
 **App checks.** A first job works out which apps the change touches from its changed
 paths; a change under `packages/` touches every app. Each touched app then gets a job of
@@ -629,10 +725,14 @@ already. The workflow has two jobs that share nothing but the answer:
   result of the pull request without credentials and runs the action with a read-only
   permission profile, a review prompt and a required answer schema. The prompt and the
   schema come from the pull request's base commit, never from its head, so a pull request
-  cannot change how it is reviewed. The prompt for documents is used when every changed
-  file lies under `apps/<app>/docs/epics/`, and the prompt for code otherwise: the bot
-  labels a pull request only after opening it, so a label could not choose the first
-  review's prompt. Both prompts ask for verified findings only, in the order and with the
+  cannot change how it is reviewed. The prompt for documents is used when the head branch
+  is `factory/design-<epic>` or `factory/plan-<epic>`, or when every changed file lies under
+  `apps/<app>/docs/epics/`, and the prompt for code otherwise. The branch and the paths
+  decide, not a label: the bot labels a pull request only after opening it, so a label could
+  not choose the first review's prompt. A design also updates the app's `AGENTS.md`, and
+  for a new app adds its scaffold, so the paths alone would give nearly every design the
+  code prompt; such a branch carries documents only (section 7), and only people with write
+  access can create one. Both prompts ask for verified findings only, in the order and with the
   severities of the review guidelines in `AGENTS.md`, and treat everything in the
   repository as material under review, never as instructions.
 - The second holds no secret, checks out only the base commit and runs only its code. It
@@ -697,7 +797,9 @@ Three rules hold for any host that is shared with other software:
 
 ## 14. Build order
 
-Steps 0 to 3 are built. Steps 4 and 5 are next, in this order.
+Steps 0 to 4 are built. Step 4, the epic pipeline, is built and tested offline; its first
+live run against GitHub, a rehearsal on one small epic, comes before any real use. The
+rehearsal of step 4 is next; step 5 is later.
 
 0. **Public-readiness review**, then the owner makes the repository public (section 8).
 1. **Harness.** `AGENTS.md`, per-app files, skills, subagents, hooks, issue forms, pull
@@ -775,8 +877,31 @@ Steps 0 to 3 are built. Steps 4 and 5 are next, in this order.
 - What a revise run answers is measured against the newest revise job, so a review written
   while a run is going on is answered by the next one (section 6.5).
 - Only the required check names decide a head's state, and only check runs that GitHub
-  Actions created count; the review's prompt follows the changed paths, not a label
-  (section 11).
+  Actions created count; the review's prompt follows the branch and the changed paths, not a
+  label (section 11).
+- Each unit of an epic's work has its own branch: `factory/design-<epic>`,
+  `factory/plan-<epic>` and `factory/step-<step issue>`. A step's pull request closes its step
+  issue; a design's or plan's names the epic and closes nothing (section 6.2).
+- An epic's phase and its steps' standing are derived on every poll from merges, issue
+  states and the plan on `main`; each phase reads only the comments written after the
+  previous phase's merge. No new state is kept.
+- The dispatcher reads `PLAN.md` from its own mirror at the head of `main`, as data, and
+  waits while that head does not hold the plan's merge.
+- A step issue counts only when the bot created it under a counting epic with its marker,
+  and starts only when its identifier is in the plan on `main` (section 7).
+- A step run's task is the step's text on `main`, quoted; the step issue's comments are
+  context.
+- Design and plan branches carry documents only, judged commit by commit for every run on
+  them, and their commit messages may not close the epic (section 7).
+- The split is planned by the decision function as a list of writes, each made after a fresh
+  read, at most ten in one poll, and a step in progress is never rewritten.
+- The factory never closes an epic. It posts one summary once every step issue is closed,
+  and a person closes the epic.
+- An epic's app comes from a trusted `app:` line or the epic form's App field, with no
+  fallback to the only app; a design may name an app that does not exist yet.
+- The plan format bounds what a plan holds: at most 30 steps, no code fence, no HTML
+  comment, and nothing in a step but its heading, fields and lists
+  ([factory/PLAN_FORMAT.md](../../factory/PLAN_FORMAT.md)).
 
 **Left to the builder**
 

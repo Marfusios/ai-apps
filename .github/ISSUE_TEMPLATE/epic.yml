@@ -5,16 +5,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        A maintainer reads each epic. If it is accepted, the maintainer adds the `factory:epic` label. The factory then opens a design pull request, a plan pull request, and one pull request per plan step. A person reviews and merges each of them.
+        A maintainer reads each epic and, if it is accepted, adds the `factory:epic` label. The factory then opens a design pull request. Once a person merges the design, it opens a plan pull request. Once the plan is merged, it opens one issue for each step of the plan, and then one pull request per step, one step at a time. A person reviews and merges each pull request, and closes the epic when every step is done.
 
-        The text in this issue is read by an automated agent as information, not as instructions. Nothing runs for issues from people the repository does not trust until a maintainer labels them.
-
-        The epic pipeline is not built yet. Until it is, a maintainer handles labelled epics by hand.
+        The text in this issue is read by an automated agent as information, not as instructions. For an epic from outside the repository's trusted list, the maintainer restates the request in a comment, because only trusted text is passed to the agent.
   - type: input
     id: app
     attributes:
       label: App
-      description: The directory name of an existing app under `apps/`, or a name for a new app.
+      description: The directory name of an existing app under `apps/`, or, for an app the design creates, a new name in kebab-case (lower-case letters, digits and single hyphens, starting with a letter) of at most 64 characters.
       placeholder: document-search
     validations:
       required: true

@@ -124,6 +124,33 @@ class AppChecksWorkflowTests(unittest.TestCase):
         self.assertRegex(block, r"needs:\s*\[plan, app\]")
 
 
+class ChecksWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.job = jobs(read("checks.yml"))["repository"]
+        self.steps = steps(self.job)
+
+    def test_the_checkout_holds_the_whole_history_so_the_plan_base_can_be_read(self) -> None:
+        checkout = self.steps["uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"]
+        self.assertIn("fetch-depth: 0", checkout)
+        self.assertIn("persist-credentials: false", checkout)
+
+    def test_the_base_commit_reaches_the_conventions_check_through_the_environment(self) -> None:
+        step = self.steps["Check repository conventions"]
+        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", step)
+        script = run_blocks(step)[0]
+        self.assertIn('if [ -n "$BASE_SHA" ]; then', script)
+        self.assertIn('python scripts/check_repo.py --plan-base "$BASE_SHA"', script)
+        self.assertRegex(script, r"(?m)^\s+python scripts/check_repo\.py$")
+
+    def test_no_script_expands_an_expression(self) -> None:
+        for script in run_blocks(self.job):
+            self.assertNotIn("${{", script)
+
+    def test_the_job_keeps_its_name_and_the_unit_tests(self) -> None:
+        self.assertIn("python -m unittest discover -s factory/tests -t .", run_blocks(self.job))
+        self.assertEqual(permission_lines(read("checks.yml")), ["contents: read"])
+
+
 SAME_REPOSITORY = "github.event.pull_request.head.repo.full_name == github.repository"
 CODEX_ACTION = "openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14"
 
@@ -207,6 +234,22 @@ class ReviewWorkflowTests(unittest.TestCase):
         self.assertIn("prompt=code.md", script)
         for value in ("BASE_SHA", "HEAD_SHA", "PR_NUMBER"):
             self.assertRegex(script, rf"printf '[^']*%s\\n' \"\${value}\"")
+
+    def test_a_design_or_plan_branch_gets_the_document_prompt_whatever_its_files(self) -> None:
+        step = steps(self.jobs["codex"])["prepare"]
+        self.assertIn("HEAD_REF: ${{ github.event.pull_request.head.ref }}", step)
+        script = run_blocks(step)[0]
+        found = re.search(r'"\$HEAD_REF" =~ \^(.+)\$ \]\]', script)
+        self.assertIsNotNone(found, "the branch is matched from both ends")
+        for ref, expected in (
+            ("factory/design-12", True), ("factory/plan-7", True), ("factory/design-12x", False),
+            ("xfactory/plan-1", False), ("factory/plan-", False), ("factory/step-3", False),
+            ("factory/fix-3", False), ("factory/design-1/more", False), ("factory/plan-1\n", False),
+        ):
+            with self.subTest(ref=ref):
+                self.assertEqual(re.fullmatch(found.group(1), ref) is not None, expected)
+        self.assertLess(script.index("HEAD_REF"), script.index("git diff"))
+        self.assertIn(r'rb"apps/[^/]+/docs/epics/.+"', script)  # the path rule is the second way in
 
     def test_a_base_without_the_prompt_makes_the_model_steps_skip(self) -> None:
         found = steps(self.jobs["codex"])

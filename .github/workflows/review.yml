@@ -42,11 +42,17 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          # A change that touches only epic documents is a design or a plan; anything else, or nothing, is code.
-          kind=$(git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" | python3 -c 'import re, sys; paths = [p for p in sys.stdin.buffer.read().split(b"\0") if p]; print("document" if paths and all(re.fullmatch(rb"apps/[^/]+/docs/epics/.+", p) for p in paths) else "code")')
+          # A design or a plan branch is a document review whatever else it touches (a design also updates the app's
+          # own files); so is a change that touches only epic documents. Anything else, or nothing, is code.
+          if [[ "$HEAD_REF" =~ ^factory/(design|plan)-[0-9]+$ ]]; then
+            kind=document
+          else
+            kind=$(git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" | python3 -c 'import re, sys; paths = [p for p in sys.stdin.buffer.read().split(b"\0") if p]; print("document" if paths and all(re.fullmatch(rb"apps/[^/]+/docs/epics/.+", p) for p in paths) else "code")')
+          fi
           if [ "$kind" = "document" ]; then
             prompt=document.md
           else

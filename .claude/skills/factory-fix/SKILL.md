@@ -59,9 +59,29 @@ A suppression is right only when the finding is wrong for that line, and then it
 reason on the line (`docs/engineering.md`, "Linted, formatted, typed").
 
 Stay within the pull request's purpose: a finding that asks for more than its step or issue is a
-follow-up, not a change here. On a design or plan pull request the findings are about the
-document: verify each against the epic, the merged design and `factory/PLAN_FORMAT.md`, and change
-the document.
+follow-up, not a change here.
+
+## On a design or plan pull request
+
+A design pull request comes from `factory/design-<epic>` and a plan pull request from
+`factory/plan-<epic>`: `branch` in `job.json` says which, and its `issue` and `epic` are the epic.
+Such a branch carries documents only, and every commit of this run is held to the rules of the
+design or plan run (`factory/AGENT_CONTRACT.md`, "What the stages of an epic must leave"):
+
+- On a design branch, change only `apps/README.md`, the app's `AGENTS.md`, `README.md`,
+  `factory.toml` and `.env.example`, and documents under `apps/<app>/docs/`, never a `PLAN.md`; on
+  a plan branch, only the epic's `PLAN.md`. Each is a regular file that is not executable.
+- A commit message names the epic as `See #<epic>` at most, and never puts a closing keyword
+  before its number: merging would close the epic.
+- The failed checks and the findings are about the document: verify each against the epic, the
+  merged design and `factory/PLAN_FORMAT.md`, and change the document.
+- On a plan branch, `plan_base` in `job.json` is the head of `main`, and the finish check runs
+  `python3 scripts/check_repo.py --plan-base <plan_base>`. Run it the same way: the plan's rules of
+  a change are checked only with `--plan-base`.
+
+On a step's pull request, `context.md` starts with the step quoted under
+`# Step S<n> of epic #<epic>: <title>` instead of the issue, and the step's text is the purpose
+the fix stays within.
 
 ## When the failure is not the code's
 

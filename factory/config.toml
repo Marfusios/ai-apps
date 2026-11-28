@@ -136,3 +136,18 @@ max_turns = 200
 model = "opus"
 timeout_minutes = 60
 max_turns = 200
+
+[stages.design]
+model = "opus"
+timeout_minutes = 60
+max_turns = 200
+
+[stages.plan]
+model = "opus"
+timeout_minutes = 45
+max_turns = 150
+
+[stages.step]
+model = "opus"
+timeout_minutes = 90
+max_turns = 300

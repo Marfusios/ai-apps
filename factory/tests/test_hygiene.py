@@ -1,5 +1,6 @@
 """Tests for the credential, personal path and private address patterns shared with the checker."""
 
+import time
 import unittest
 from pathlib import PurePosixPath
 
@@ -112,6 +113,58 @@ class MessageProblemTests(unittest.TestCase):
 
     def test_without_an_issue_of_its_own_every_reference_is_another_issues(self) -> None:
         self.assertEqual(hygiene.message_problems("Closes #12", None), [hygiene.MESSAGE_LABELS[2]])
+
+
+class ClosesEpicTests(unittest.TestCase):
+    def test_a_closing_keyword_directly_before_the_epic_is_named(self) -> None:
+        for message in ("Closes #12", "fixes: #12", "RESOLVED #12", "closed:#12", "Fix #12", "Resolve  #12",
+                        "Add the design\n\nCloses #12", "closes\n#12", "Fixes #012",
+                        "Closes https://github.com/o/r/issues/12", "Fixes github.com/o/r/pull/12",
+                        "Fixes o/r#12", "Resolves GH-12", "see #3, then closes #12"):
+            with self.subTest(message=message):
+                self.assertTrue(hygiene.closes_epic(message, 12))
+
+    def test_other_messages_do_not_close_the_epic(self) -> None:
+        for message in ("See #12", "Closes #13", "Fixes #123", "Closes #1", "Fix the bug in #12", "Closes the epic #12",
+                        "Add a prefix #12", "Closes # 12", "Count to 12", ""):
+            with self.subTest(message=message):
+                self.assertFalse(hygiene.closes_epic(message, 12))
+
+    def test_the_rule_says_that_a_person_closes_an_epic_and_never_the_factory(self) -> None:
+        words = " ".join((hygiene.closes_epic.__doc__ or "").split())
+        self.assertIn("which only a person closes", words)
+        self.assertNotIn("only the factory", words)
+
+    def test_a_number_that_cannot_be_an_epic_closes_nothing(self) -> None:
+        for epic in (0, -1, True, None, "12"):
+            with self.subTest(epic=epic):
+                self.assertFalse(hygiene.closes_epic("Closes #12", epic))
+
+
+class LongMessageTests(unittest.TestCase):
+    """A commit message is up to 100 kB: the rules that read it must not take longer for a pattern's backtracking."""
+
+    SIZE = 100_000
+    SECONDS = 2  # the bound is a few milliseconds; the rest leaves room for a slow machine
+
+    def test_a_long_message_of_a_repeated_fragment_is_judged_by_both_rules_within_the_bound(self) -> None:
+        for fragment in ("fix-", "fix.", "a", "close/", "fix-a/"):
+            message = fragment * (self.SIZE // len(fragment))
+            for name, rule in (("message_problems", lambda text: hygiene.message_problems(text, 12)),
+                               ("closes_epic", lambda text: hygiene.closes_epic(text, 12))):
+                with self.subTest(fragment=fragment, rule=name):
+                    started = time.perf_counter()
+                    rule(message)
+                    self.assertLess(time.perf_counter() - started, self.SECONDS)
+
+    def test_real_references_are_judged_as_before(self) -> None:
+        for message in ("Resolves owner/name#12", "Closes https://github.com/owner/name/issues/12", "Closes #12",
+                        "Fixes " + "o" * 39 + "/" + "n" * 100 + "#12", "closes o.w-n_er/na.me-1_#12"):
+            with self.subTest(message=message):
+                self.assertTrue(hygiene.closes_epic(message, 12))
+        self.assertIn("a reference to an issue other than its own", hygiene.message_problems("See owner/name#12", 12))
+        self.assertIn("a reference to an issue other than its own", hygiene.message_problems("Resolves owner/name#12", 12))
+        self.assertEqual(hygiene.message_problems("Closes #12", 12), [])
 
 
 class LabelTests(unittest.TestCase):
