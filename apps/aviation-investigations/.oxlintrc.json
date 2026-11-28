@@ -28,6 +28,31 @@
         // timing. A follow-up.
         "react/set-state-in-effect": "off"
       }
+    },
+    {
+      // The case reference is pure text: no React and no browser API, the origin is a parameter
+      // (docs/epics/14-copy-a-case-reference-for-lesson/DESIGN.md, Module boundaries). Node 24
+      // defines a global navigator, so the unit tests alone would not catch a use of one.
+      "files": ["web/src/features/case/reference.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              { "name": "react", "message": "reference.ts is pure text without React (epic 14 DESIGN.md, Module boundaries)." },
+              { "name": "react-dom", "message": "reference.ts is pure text without React (epic 14 DESIGN.md, Module boundaries)." },
+              { "name": "react-router", "message": "reference.ts is pure text without React (epic 14 DESIGN.md, Module boundaries)." },
+              { "name": "@tanstack/react-query", "message": "reference.ts is pure text without React (epic 14 DESIGN.md, Module boundaries)." }
+            ]
+          }
+        ],
+        "no-restricted-globals": [
+          "error",
+          { "name": "window", "message": "reference.ts uses no browser API; take the origin as a parameter (epic 14 DESIGN.md, Module boundaries)." },
+          { "name": "document", "message": "reference.ts uses no browser API (epic 14 DESIGN.md, Module boundaries)." },
+          { "name": "navigator", "message": "reference.ts uses no browser API (epic 14 DESIGN.md, Module boundaries)." }
+        ]
+      }
     }
   ],
   "ignorePatterns": [
