@@ -16,7 +16,7 @@ from factory import bundle_check, compose, decide, gitops, jobs, markers, snapsh
 from factory import config as factory_config
 from factory.github_api import GitHubError, GraphQLRefused
 from factory.gitops import GitError, PushRefused
-from factory.publish import (DOCUMENT_ALREADY_MERGED, MAX_SETTLED_BYTES, PULL_REQUEST_NOT_OPEN, STAGE_LABELS,
+from factory.publish import (DOCUMENT_ALREADY_MERGED, MAX_SETTLED_BYTES, PULL_REQUEST_ALREADY_MERGED, STAGE_LABELS,
                              WORKING, Publisher)
 from factory.result import MAX_RESULT_BYTES, MAX_THREAD_REPLIES
 from factory.snapshot import Bot, Comment, Issue, PullRequest
@@ -178,7 +178,8 @@ class PublishTestCase(unittest.TestCase):
         self.github.answers[key(self.pull_comments, ALL_COMMENTS)] = []
         self.github.answers[key(self.review_comments, ALL_COMMENTS)] = []
         self.pull_path = f"{self.github.repo}/pulls/{PULL}"
-        self.github.answers[key(self.pull_path, {})] = {"number": PULL, "user": {"login": BOT.login, "id": BOT.user_id}}
+        self.github.answers[key(self.pull_path, {})] = {
+            "number": PULL, "user": {"login": BOT.login, "id": BOT.user_id}, "head": {"ref": self.branch}}
         self.github.missing.add(self.branch_ref)  # the work branch is not on GitHub yet
         self.scratch = self.tmp / "scratch"
         self.publisher = Publisher(
@@ -396,6 +397,14 @@ class DoneTest(PublishTestCase):
         self.finish(result=done_result(), bundle=self.bundle_of(GOOD_CHANGE))
         self.assertEqual(self.publish(), "done")
         self.assertEqual(self.spool.read_job_json(self.job, "closed.json")["closed_at"], stamp(CLOSING_TIME))
+
+
+class SmallChangeReadsNoPullRequestTest(PublishTestCase):
+    def test_a_small_change_run_asks_no_pull_request_for_its_state_and_stores_the_verdict_open(self):
+        self.finish(result=done_result(), bundle=self.bundle_of(GOOD_CHANGE))
+        self.assertEqual(self.publish(), "done")
+        self.assertNotIn(self.pull_path, self.github.gets)
+        self.assertEqual(self.settled()["unit_state"], "open")
 
 
 class SettledOnceTest(PublishTestCase):
@@ -1251,7 +1260,7 @@ class FixRunTest(PublishTestCase):
             with self.subTest(name):
                 self.build()
                 self.github.answers[key(self.pull_path, {})] = {
-                    "number": PULL, "user": {"login": login, "id": user_id}}
+                    "number": PULL, "user": {"login": login, "id": user_id}, "head": {"ref": self.branch}}
                 self.finish(result=pull_request_run_result(pull_request={"title": "Mine now", "body": "Round two."}))
                 self.assertEqual(self.publish(), "done")
                 self.assertEqual([call for call in self.github.calls if call[0] == "PATCH"], [])
@@ -1361,6 +1370,18 @@ class ReviseRunTest(PublishTestCase):
     def reply_markers(self) -> list:
         return [markers.parse(call[2]["body"]) for call in self.github.calls
                 if call[0] == "POST" and REPLY_PATH.fullmatch(call[1])]
+
+    def test_replies_are_posted_for_a_pull_request_closed_without_merging_but_not_for_a_merged_one(self):
+        cases = {"closed without merging": (pull_state("closed"), 1), "merged": (pull_state("closed", MERGED_AT), 0)}
+        for name, (pull, posted) in cases.items():
+            with self.subTest(name):
+                self.build()
+                self.github.answers[key(self.pull_path, {})] = pull
+                self.assertEqual(self.run_with([reply("T1", "Renamed it.", True)]), "done")
+                self.assertEqual(len(self.writes("POST", reply_path(501))), posted)
+                self.assertEqual(self.resolved(), ["T1"] if posted else [])
+                self.assertEqual(len(self.writes("POST", self.pull_comments)), 1)
+                self.assertEqual(self.writes("POST", self.labels), [])
 
     def test_one_reply_per_known_thread_and_only_the_resolved_ones_are_resolved(self):
         replies = [reply("T1", "Renamed it.", True), reply("T2", "Left as it is, on purpose."),
@@ -1781,7 +1802,8 @@ def merged_pull_json(number: int, ref: str) -> dict:
 
 def pull_state(state: str, merged_at: str | None = None) -> dict:
     """GitHub's answer for the pull request a fix or revise run works on."""
-    return {"number": PULL, "state": state, "merged_at": merged_at, "user": {"login": BOT.login, "id": BOT.user_id}}
+    return {"number": PULL, "state": state, "merged_at": merged_at, "user": {"login": BOT.login, "id": BOT.user_id},
+            "head": {"ref": BRANCH}}
 
 
 class DocumentRunTestCase(PublishTestCase):
@@ -1854,6 +1876,24 @@ class DesignRunTest(DocumentRunTestCase):
         self.assertEqual(self.comment().count(DOCUMENT_ALREADY_MERGED), 1)
         self.assertEqual(self.settled()["problems"], [DOCUMENT_ALREADY_MERGED])
         self.assertIsNone(self.remote_branch())
+
+    def test_the_verdict_is_decided_once_so_a_repeat_agrees_when_the_listing_changed_meanwhile(self):
+        self.listed_pulls(merged_pull_json(3, self.branch))
+        self.finish(result=done_result(), bundle=self.bundle_of(self.BUNDLE))
+        self.github.fail_once.add(("POST", self.comments))
+        with self.assertRaises(GitHubError):
+            self.publish()
+        self.assertEqual(self.settled()["unit_state"], "merged")
+        self.listed_pulls()  # the pull request is no longer listed
+        self.assertEqual(self.publish(), "done")
+        self.assertEqual(self.writes("POST", self.pulls), [])
+        self.assertIsNone(self.remote_branch())
+        self.assertNoStatusWritten()
+
+    def test_a_run_that_nothing_moved_on_stores_its_verdict_open(self):
+        self.finish(result=done_result(), bundle=self.bundle_of(self.BUNDLE))
+        self.assertEqual(self.publish(), "done")
+        self.assertEqual(self.settled()["unit_state"], "open")
 
     def test_a_pull_request_closed_without_merging_does_not_stop_a_new_one(self):
         closed = {**pull_json(3, ref=self.branch), "state": "closed", "merged_at": None}
@@ -2037,33 +2077,164 @@ class BranchOfTheRequestTest(PublishTestCase):
 
 
 class MovedOnTest(PublishTestCase):
-    """A fix or revise run whose pull request GitHub no longer shows open: published on it, pushing and setting nothing."""
+    """A fix or revise run whose pull request GitHub shows merged is published on it, pushing and setting nothing; one
+    shown closed without a merge is published as ever, and only its status label is left alone."""
 
-    def prepare(self, stage: str, pull: dict) -> None:
+    TEXT = {"title": "New", "body": "Text."}
+
+    def prepare(self, stage: str, pull: object) -> None:
         self.stage = stage
         self.request_extra = {"round": 1, "pull_request": PULL} if stage == "fix" else {"pull_request": PULL}
         self.build()
         self.github.answers[key(self.pull_path, {})] = pull
         self.branch_on_github(self.base)
 
-    def test_a_pull_request_merged_or_closed_meanwhile_gets_the_comment_and_nothing_else(self):
-        states = {"merged": pull_state("closed", MERGED_AT), "closed without a merge": pull_state("closed")}
+    def run_with_text(self) -> None:
+        self.finish(result=pull_request_run_result(pull_request=self.TEXT), bundle=self.bundle_of(GOOD_CHANGE))
+
+    def assertNoStatusWritten(self) -> None:
+        self.assertEqual(self.writes("POST", self.labels), [])
+        self.assertEqual([call for call in self.github.calls if call[0] == "DELETE"], [])
+
+    def test_a_pull_request_merged_meanwhile_gets_the_comment_and_nothing_else(self):
         for stage in ("fix", "revise"):
-            for name, pull in states.items():
-                with self.subTest(stage=stage, pull=name):
-                    self.prepare(stage, pull)
-                    result = pull_request_run_result(pull_request={"title": "New", "body": "Text."})
-                    self.finish(result=result, bundle=self.bundle_of(GOOD_CHANGE))
-                    self.assertEqual(self.publish(), "done")
-                    self.assertIsNone(self.remote_branch())  # nothing was pushed
-                    self.assertEqual([call for call in self.github.calls if call[0] == "PATCH"], [])
-                    [posted] = self.writes("POST", self.pull_comments)
-                    self.assertEqual(self.writes("POST", self.comments), [])
-                    self.assertEqual(markers.parse(posted["body"])["outcome"], "done")
-                    self.assertIn(PULL_REQUEST_NOT_OPEN, posted["body"])
-                    self.assertEqual(self.writes("POST", self.labels), [])
-                    self.assertEqual([call for call in self.github.calls if call[0] == "DELETE"], [])
-                    self.assertEqual(self.spool.state(self.job), "closed")
+            with self.subTest(stage=stage):
+                self.prepare(stage, pull_state("closed", MERGED_AT))
+                self.run_with_text()
+                self.assertEqual(self.publish(), "done")
+                self.assertIsNone(self.remote_branch())  # nothing was pushed
+                self.assertEqual([call for call in self.github.calls if call[0] == "PATCH"], [])
+                [posted] = self.writes("POST", self.pull_comments)
+                self.assertEqual(self.writes("POST", self.comments), [])
+                self.assertEqual(markers.parse(posted["body"])["outcome"], "done")
+                self.assertIn(PULL_REQUEST_ALREADY_MERGED, posted["body"])
+                self.assertIn("already merged", PULL_REQUEST_ALREADY_MERGED)
+                self.assertNoStatusWritten()
+                self.assertEqual(self.settled()["unit_state"], "merged")
+                self.assertEqual(self.spool.state(self.job), "closed")
+
+    def test_a_pull_request_closed_without_merging_is_published_as_ever_but_sets_no_status(self):
+        for stage in ("fix", "revise"):
+            with self.subTest(stage=stage):
+                self.prepare(stage, pull_state("closed"))
+                self.run_with_text()
+                self.assertEqual(self.publish(), "done")
+                self.assertEqual(self.remote_branch(), self.work_head)  # a person may reopen it: the work is kept
+                [patched] = self.writes("PATCH", f"{self.pulls}/{PULL}")
+                self.assertEqual(patched["title"], compose.pull_request_title("New"))
+                [posted] = self.writes("POST", self.pull_comments)
+                self.assertEqual(markers.parse(posted["body"])["outcome"], "done")
+                self.assertNotIn(PULL_REQUEST_ALREADY_MERGED, posted["body"])
+                self.assertEqual(self.writes("POST", self.comments), [])
+                self.assertNoStatusWritten()
+                self.assertEqual(self.settled()["unit_state"], "closed")
+                self.assertEqual(self.spool.state(self.job), "closed")
+
+    def test_a_pull_request_closed_without_merging_gets_a_question_and_no_status_either(self):
+        self.prepare("revise", pull_state("closed"))
+        self.finish(result=needs_input_result())
+        self.assertEqual(self.publish(), "needs_input")
+        self.assertEqual(len(self.writes("POST", self.pull_comments)), 1)
+        self.assertNoStatusWritten()
+
+    def test_a_pull_request_that_is_open_is_pushed_to_and_the_status_is_set(self):
+        self.prepare("fix", pull_state("open"))
+        self.finish(result=pull_request_run_result(), bundle=self.bundle_of(GOOD_CHANGE))
+        self.assertEqual(self.publish(), "done")
+        self.assertEqual(self.remote_branch(), self.work_head)
+        self.assertEqual(self.github.posted(self.labels), {"labels": ["status:building"]})
+        self.assertEqual(self.settled()["unit_state"], "open")
+
+    def test_a_question_on_a_pull_request_merged_meanwhile_sets_no_status_either(self):
+        self.prepare("revise", pull_state("closed", MERGED_AT))
+        self.finish(result=needs_input_result())
+        self.assertEqual(self.publish(), "needs_input")
+        self.assertEqual(len(self.writes("POST", self.pull_comments)), 1)
+        self.assertEqual(self.writes("POST", self.labels), [])
+
+    def test_the_verdict_is_decided_once_so_a_repeat_does_the_same_whatever_a_person_did_meanwhile(self):
+        cases = {
+            "merged, then shown open": (pull_state("closed", MERGED_AT), pull_state("open"), "merged"),
+            "open, then merged": (pull_state("open"), pull_state("closed", MERGED_AT), "open"),
+            "closed, then reopened": (pull_state("closed"), pull_state("open"), "closed"),
+            "open, then closed": (pull_state("open"), pull_state("closed"), "open"),
+        }
+        for name, (first, later, verdict) in cases.items():
+            with self.subTest(name):
+                self.prepare("fix", first)
+                self.run_with_text()
+                self.github.fail_once.add(("POST", self.pull_comments))
+                with self.assertRaises(GitHubError):
+                    self.publish()
+                self.assertEqual(self.settled()["unit_state"], verdict)
+                self.github.answers[key(self.pull_path, {})] = later
+                self.assertEqual(self.publish(), "done")
+                [posted] = self.writes("POST", self.pull_comments)
+                self.assertEqual(self.settled()["unit_state"], verdict)
+                self.assertEqual(PULL_REQUEST_ALREADY_MERGED in posted["body"], verdict == "merged")
+                self.assertEqual(self.remote_branch() is None, verdict == "merged")
+                # the text is replaced again by the repeat, which has the same effect, unless the unit was over
+                self.assertEqual(len(self.writes("PATCH", f"{self.pulls}/{PULL}")), 0 if verdict == "merged" else 2)
+                self.assertEqual(len(self.writes("POST", self.labels)), 1 if verdict == "open" else 0)
+
+    def test_an_answer_for_the_pull_request_that_is_not_an_object_is_an_error_before_anything_is_written(self):
+        for answer in ([], "closed", None, 7):
+            with self.subTest(answer=answer):
+                self.prepare("fix", answer)
+                self.finish(result=pull_request_run_result(), bundle=self.bundle_of(GOOD_CHANGE))
+                with self.assertRaises(GitHubError):
+                    self.publish()
+                self.assertEqual(self.github.calls, [])
+                self.assertIsNone(self.settled())
+                self.assertIsNone(self.remote_branch())
+                self.assertEqual(self.spool.state(self.job), "finished")
+
+    def test_a_pull_request_that_is_not_on_the_requests_branch_is_a_wiring_error_before_anything_is_written(self):
+        answers = {
+            "another branch": {**pull_state("open"), "head": {"ref": "factory/fix-13"}},
+            "a head without a branch": {**pull_state("open"), "head": {}},
+            "no head": {key_: value for key_, value in pull_state("open").items() if key_ != "head"},
+            "a head that is no object": {**pull_state("open"), "head": "factory/fix-12"},
+        }
+        for stage in ("fix", "revise"):
+            for name, answer in answers.items():
+                with self.subTest(stage=stage, answer=name):
+                    self.prepare(stage, answer)
+                    self.finish(result=pull_request_run_result(), bundle=self.bundle_of(GOOD_CHANGE))
+                    with self.assertRaises(SpoolError):
+                        self.publish()
+                    self.assertEqual(self.github.calls, [])
+                    self.assertIsNone(self.settled())
+                    self.assertIsNone(self.remote_branch())
+                    self.assertEqual(self.spool.state(self.job), "finished")
+
+    def test_the_branch_of_a_fix_run_on_any_work_branch_of_the_issue_passes_when_the_pull_request_agrees(self):
+        for branch in ("factory/design-12", "factory/plan-12", "factory/step-12", BRANCH):
+            with self.subTest(branch):
+                self.branch = branch
+                self.prepare("fix", {**pull_state("open"), "head": {"ref": branch}})
+                self.finish(result=pull_request_run_result())
+                self.assertEqual(self.publish(), "done")
+
+    def test_a_record_stored_without_a_verdict_is_decided_again_and_one_with_an_unknown_verdict_is_unusable(self):
+        self.prepare("fix", pull_state("open"))
+        self.finish(result=pull_request_run_result(), bundle=self.bundle_of(GOOD_CHANGE))
+        unreachable = dataclasses.replace(self.publisher, push_url=str(self.tmp / "no-such-remote.git"))
+        with self.assertRaises(GitError):
+            unreachable.publish(self.job, ISSUE, NOW)
+        record = self.settled()
+        self.assertEqual(record["unit_state"], "open")
+        older = {name: value for name, value in record.items() if name != "unit_state"}  # as an earlier build stored it
+        self.spool.job_file(self.job, "settled.json").write_text(json.dumps(older))
+        self.assertEqual(self.publish(), "done")
+        self.assertEqual(self.settled()["unit_state"], "open")
+        self.prepare("fix", pull_state("open"))
+        self.finish(result=pull_request_run_result(), bundle=self.bundle_of(GOOD_CHANGE))
+        with self.assertRaises(GitError):
+            dataclasses.replace(self.publisher, push_url=str(self.tmp / "no-such-remote.git")).publish(
+                self.job, ISSUE, NOW)
+        self.spool.job_file(self.job, "settled.json").write_text(json.dumps({**self.settled(), "unit_state": "gone"}))
+        self.assertEqual(self.publish(), "crashed")
 
     def test_a_pull_request_that_is_open_is_pushed_to_and_the_status_is_set(self):
         self.prepare("fix", pull_state("open"))
@@ -2149,7 +2320,8 @@ class StepChangedNoticeTest(PublishTestCase):
 
     def test_the_fresh_stream_holds_the_digest_anywhere_in_it(self):
         notice = compose.notice("step-changed", digest=self.DIGEST)
-        run = markers.encode({"kind": "run", "job": self.job, "stage": "step", "outcome": "needs_input"})
+        run = compose.run_comment(job_id=self.job, stage="step", outcome="needs_input", duration_seconds=5,
+                                  model="some-model", summary="A question.", questions=["Which?"])
         bot = (BOT.login, BOT.user_id)
         trusted = (9, "Marfusios", 1, "Build the new text.")
         cases = {

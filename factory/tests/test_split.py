@@ -11,7 +11,7 @@ from factory.decide import FinishEpic, SyncSteps
 from factory.epics import Write
 from factory.github_api import GitHubError
 from factory.snapshot import Bot, EpicDocuments, EpicState, Issue
-from factory.split import MAX_SYNC_WRITES, Splitter
+from factory.split import MAX_CHECKLIST_BODY, MAX_SYNC_WRITES, SYNC_REASONS, Splitter, SyncResult
 from factory.tests.fakes import FIRST_NUMBER, FakeGitHub
 
 CONFIG = factory_config.load()
@@ -29,6 +29,7 @@ SUB_ISSUES = f"{ROOT}/issues/{EPIC}/sub_issues"
 EPIC_COMMENTS = f"{ROOT}/issues/{EPIC}/comments"
 PAGE = {"per_page": "100"}
 OPEN_STEPS = {"state": "open", "labels": STEP_LABEL, "per_page": "100"}
+OWN_OPEN = {"state": "open", "creator": BOT.login, "per_page": "100"}  # the bot's open issues, labelled or not
 STARTED_AT = "2026-01-01T00:00:00Z"
 
 
@@ -119,11 +120,12 @@ class World:
 
     def step_issue(self, entry: dict) -> Issue:
         user = entry["user"]
+        body = entry["body"] or ""  # GitHub gives null for no body, which the snapshot reads as an empty one
         return Issue(
-            entry["number"], entry["title"], entry["body"], user["login"], entry["state"] == "open",
+            entry["number"], entry["title"], body, user["login"], entry["state"] == "open",
             tuple(label["name"] for label in entry["labels"]), None, (), None, kind="step", author_id=user["id"],
             database_id=entry["id"], state_reason=entry["state_reason"] or "",
-            step=snapshot.step_link(entry["body"], user["id"], BOT))
+            step=snapshot.step_link(body, user["id"], BOT))
 
     def epic_issue(self) -> Issue:
         issues = [self.step_issue(entry) for entry in self.listing()]
@@ -141,8 +143,12 @@ class World:
         writes = epics.planned_writes(epic, self.documents, by_id, duplicates, standings, REPOSITORY)
         return SyncSteps(EPIC, self.digest, writes) if writes else None
 
-    def sync(self, action: SyncSteps | None = None) -> int:
+    def run(self, action: SyncSteps | None = None) -> SyncResult:
         return self.splitter.sync(self.epic_issue(), action or self.poll())
+
+    def sync(self, action: SyncSteps | None = None) -> int:
+        """The number of writing requests a sync made."""
+        return self.run(action).written
 
     def converge(self, rounds: int = 12) -> int:
         """Poll and sync until the split is in sync, as the dispatcher does; a failed request ends one round only."""
@@ -166,6 +172,15 @@ class World:
 
     def writes(self, method: str, path: str) -> list:
         return [body for called_method, called, body in self.github.calls if (called_method, called) == (method, path)]
+
+    def open_issues_of_steps(self) -> dict[str, list[dict]]:
+        """The open step issues of the bot in the fake's own store, by step: whatever a listing would show of them."""
+        found: dict[str, list[dict]] = {}
+        for issue in self.github.created_issues():
+            link = snapshot.step_link(issue["body"], issue["user"]["id"], BOT)
+            if issue["state"] == "open" and link is not None and link.epic == EPIC:
+                found.setdefault(link.step_id, []).append(issue)
+        return found
 
     def comments_of(self, number: int, *comments: tuple[int, str, int, str]) -> None:
         self.github.answers[key(f"{ROOT}/issues/{number}/comments", PAGE)] = [
@@ -264,6 +279,75 @@ class GuardTest(unittest.TestCase):
         titles = [body["title"] for body in world.writes("POST", ISSUES)]
         self.assertEqual(titles, [compose.step_title(world.documents.plan.step(s)) for s in ("S2", "S3")])
 
+    def test_an_orphan_without_its_label_is_labelled_and_attached_and_not_created_again(self):
+        world = World("S1")
+        orphan = step_entry(world.documents.plan.step("S1"), 31, id=777, labels=())
+        world.github.answers[key(ISSUES, OWN_OPEN)] = [orphan]  # GitHub dropped its label: only this listing has it
+        self.assertEqual(world.sync(self.create_for(world)), 2)
+        self.assertEqual(world.writes("POST", ISSUES), [])
+        self.assertEqual(world.writes("POST", f"{ROOT}/issues/31/labels"), [{"labels": [STEP_LABEL]}])
+        self.assertEqual(world.writes("POST", SUB_ISSUES), [{"sub_issue_id": 777}])
+
+    def test_a_labelled_orphan_the_unlabelled_listing_shows_is_only_attached(self):
+        world = World("S1")
+        orphan = step_entry(world.documents.plan.step("S1"), 31, id=777)
+        world.github.answers[key(ISSUES, OWN_OPEN)] = [orphan]
+        self.assertEqual(world.sync(self.create_for(world)), 1)
+        self.assertEqual(world.writes("POST", SUB_ISSUES), [{"sub_issue_id": 777}])
+        self.assertEqual(world.writes("POST", f"{ROOT}/issues/31/labels"), [])
+
+    def test_the_repair_of_an_orphan_without_its_label_needs_room_for_both_requests(self):
+        world = World(*(f"S{n}" for n in range(1, 5)))
+        world.github.drop_labels = True  # each create costs its issue, its label and its attach
+        orphan = step_entry(world.documents.plan.step("S4"), 31, id=777, labels=())
+        world.github.answers[key(ISSUES, OWN_OPEN)] = [orphan]
+        creates = [Write("create", step.id, 0, compose.step_title(step),
+                         compose.step_body(step, epic=EPIC, repository=REPOSITORY, plan_path=PLAN_PATH))
+                   for step in world.documents.plan.steps]
+        # S1 to S3 take 9 requests; S4's orphan needs a label and an attach, which would make 11: it waits for the
+        # next sync instead of being labelled and left unattached
+        self.assertEqual(world.sync(world.action(*creates)), 9)
+        self.assertEqual(world.writes("POST", f"{ROOT}/issues/31/labels"), [])
+        self.assertNotIn({"sub_issue_id": 777}, world.writes("POST", SUB_ISSUES))
+
+    def test_an_unlabelled_issue_that_is_not_the_bots_step_issue_of_this_step_is_left_alone(self):
+        step = documents_of("S1").plan.step("S1")
+        other = documents_of("S1", "S2").plan.step("S2")
+        cases = {
+            "a stranger's copy of the marker": step_entry(step, 31, id=777, user=("stranger", 9), labels=()),
+            "the bot's name with another id": step_entry(step, 31, id=777, user=(BOT.login, 77), labels=()),
+            "another epic's": step_entry(step, 31, id=777, epic=99, labels=()),
+            "another step's": step_entry(other, 31, id=777, labels=()),
+            "a pull request": {**step_entry(step, 31, id=777, labels=()), "pull_request": {}},
+        }
+        for name, entry in cases.items():
+            with self.subTest(name):
+                world = World("S1", "S2")
+                world.github.answers[key(ISSUES, OWN_OPEN)] = [entry]
+                self.assertEqual(world.sync(self.create_for(world)), 2)
+                self.assertEqual(len(world.writes("POST", ISSUES)), 1)
+                self.assertEqual(world.writes("POST", f"{ROOT}/issues/31/labels"), [])
+                self.assertNotIn({"sub_issue_id": 777}, world.writes("POST", SUB_ISSUES))
+
+    def test_an_open_issue_of_the_step_that_another_parent_holds_stops_the_sync_at_the_attach_and_repeats(self):
+        """A known limit: an issue the factory made for this step that a person attached to another parent can be
+        attached to one parent only, so the attach is refused (422) on every poll and the epic's split stays stopped
+        until a person detaches or closes that issue. The sync still creates no second issue for the step."""
+        world = World("S1")
+        step = world.documents.plan.step("S1")
+        elsewhere = world.github.post(ISSUES, {
+            "title": compose.step_title(step), "labels": [STEP_LABEL],
+            "body": compose.step_body(step, epic=EPIC, repository=REPOSITORY, plan_path=PLAN_PATH)})
+        world.github.post(f"{ROOT}/issues/99/sub_issues", {"sub_issue_id": elsewhere["id"]})
+        world.github.calls.clear()
+        for _ in range(2):
+            with self.assertRaises(GitHubError) as raised:
+                world.sync(self.create_for(world))
+            self.assertEqual(raised.exception.status, 422)
+        self.assertEqual(world.writes("POST", ISSUES), [])
+        self.assertEqual(len(world.open_issues_of_steps()["S1"]), 1)
+        self.assertEqual(world.listing(), [])
+
     def test_an_issue_the_epic_lists_already_is_neither_created_nor_attached_again(self):
         for state in ("open", "closed"):
             with self.subTest(state):
@@ -323,8 +407,12 @@ class InterruptionTest(unittest.TestCase):
         parsed = world.documents.plan
         entries = world.listing()
         self.assertEqual(len(entries), len(parsed.steps))  # attached once each
-        labelled = world.github.get_all(ISSUES, OPEN_STEPS)
-        self.assertEqual(len(labelled), len(parsed.steps))  # and no unattached duplicate
+        # no duplicate and no orphan, counted in the store itself: a listing by label cannot show an unlabelled one
+        stored = world.open_issues_of_steps()
+        self.assertEqual({step_id: len(issues) for step_id, issues in stored.items()},
+                         {step.id: 1 for step in parsed.steps})
+        for issue in (issues[0] for issues in stored.values()):
+            self.assertEqual([label["name"] for label in issue["labels"]], [STEP_LABEL])
         checklist = []
         for step in parsed.steps:
             [entry] = [e for e in entries if snapshot.step_link(e["body"], e["user"]["id"], BOT).step_id == step.id]
@@ -335,18 +423,48 @@ class InterruptionTest(unittest.TestCase):
         self.assertEqual(compose.checklist_of(world.github.issue(EPIC)["body"]), compose.checklist(checklist))
 
     def test_a_sync_interrupted_after_each_of_its_writes_and_repeated_ends_in_the_same_state(self):
-        clean = World("S1", "S2", "S3")
-        clean.converge()
-        total = clean.github.writes_made
-        self.assertEqual(total, 7)  # three creates, three attaches and the checklist
-        for index in range(total):
-            for after_effect in (False, True):
-                with self.subTest(write=index, answer_lost=after_effect):
-                    world = World("S1", "S2", "S3")
-                    world.github.fail_write, world.github.after_effect = index, after_effect
-                    world.converge()
-                    self.assertTrue(world.github.failed)
-                    self.converged(world)
+        # three creates, three attaches and the checklist; and a label added after each create when GitHub drops it
+        for drop_labels, expected in ((False, 7), (True, 10)):
+            clean = World("S1", "S2", "S3")
+            clean.github.drop_labels = drop_labels
+            clean.converge()
+            total = clean.github.writes_made
+            self.assertEqual(total, expected)
+            for index in range(total):
+                for after_effect in (False, True):
+                    with self.subTest(drop_labels=drop_labels, write=index, answer_lost=after_effect):
+                        world = World("S1", "S2", "S3")
+                        world.github.drop_labels = drop_labels
+                        world.github.fail_write, world.github.after_effect = index, after_effect
+                        world.converge()
+                        self.assertTrue(world.github.failed)
+                        self.converged(world)
+
+    def test_an_issue_created_without_its_label_is_found_by_the_next_sync_whatever_stopped_the_first(self):
+        for stopped_at, after_effect in ((1, False), (1, True), (2, False)):  # the label, the label's answer, the attach
+            with self.subTest(stopped_at=stopped_at, answer_lost=after_effect):
+                world = World("S1")
+                world.github.drop_labels = True
+                world.github.fail_write, world.github.after_effect = stopped_at, after_effect
+                with self.assertRaises(GitHubError):
+                    world.sync()
+                world.converge()
+                self.assertEqual(len(world.writes("POST", ISSUES)), 1)
+                self.converged(world)
+
+    def test_a_stranger_s_open_issue_with_a_copied_marker_is_never_labelled_attached_or_counted(self):
+        for drop_labels in (False, True):
+            with self.subTest(drop_labels=drop_labels):
+                world = World("S1")
+                world.github.drop_labels = drop_labels
+                copy = step_entry(world.documents.plan.step("S1"), 31, id=777, user=("stranger", 9), labels=())
+                world.github.answers[key(ISSUES, OWN_OPEN)] = [copy]
+                world.converge()
+                self.assertEqual(world.writes("POST", f"{ROOT}/issues/31/labels"), [])
+                self.assertNotIn({"sub_issue_id": 777}, world.writes("POST", SUB_ISSUES))
+                self.assertEqual({step_id: len(issues) for step_id, issues in world.open_issues_of_steps().items()},
+                                 {"S1": 1})
+                self.converged(world)
 
     def test_the_failure_of_a_request_ends_the_sync_where_it_happened(self):
         world = World("S1", "S2")
@@ -362,7 +480,7 @@ class DigestTest(unittest.TestCase):
         world = World("S1", "S2")
         action = world.poll()
         world.plan_is("S1", "S2", "S3")
-        self.assertEqual(world.sync(action), 0)
+        self.assertEqual(world.run(action), SyncResult(0, "plan-changed"))
         self.assertEqual(world.github.calls, [])
         self.assertEqual(world.sync(world.poll()), 6)  # the next poll decides again, on the new plan
 
@@ -371,7 +489,7 @@ class DigestTest(unittest.TestCase):
         for digest in ("", "abc", "A" * 64, "g" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n"):
             with self.subTest(digest=digest):
                 action = SyncSteps(EPIC, digest, world.poll().writes)
-                self.assertEqual(world.sync(action), 0)
+                self.assertEqual(world.run(action), SyncResult(0, "bad-action"))
         self.assertEqual((world.reads, world.github.calls), (0, []))
 
     def test_documents_that_cannot_be_read_or_used_make_no_write(self):
@@ -383,7 +501,7 @@ class DigestTest(unittest.TestCase):
         for name, documents in cases.items():
             with self.subTest(name):
                 world.documents = documents
-                self.assertEqual(world.splitter.sync(world.epic_issue(), action), 0)
+                self.assertEqual(world.splitter.sync(world.epic_issue(), action), SyncResult(0, "no-documents"))
                 self.assertEqual(world.github.calls, [])
 
     def test_an_action_for_another_issue_is_refused_before_anything_is_read(self):
@@ -397,6 +515,85 @@ class DigestTest(unittest.TestCase):
         world = World("S1")
         with self.assertRaises(ValueError):
             world.sync(world.action(Write("close-everything")))
+
+
+class EpicStateTest(unittest.TestCase):
+    """The epic itself is read afresh: nothing is written for one that is closed or no longer an epic."""
+
+    CHANGES = {
+        "closed": {"state": "closed"},
+        "without the epic label": {"labels": [{"name": "factory:fix"}]},
+        "without any label": {"labels": []},
+    }
+
+    def test_an_epic_closed_or_unlabelled_between_the_decision_and_the_sync_gets_no_write(self):
+        for name, change in self.CHANGES.items():
+            with self.subTest(name):
+                world = World("S1", "S2")
+                action = world.poll()
+                world.epic.update(change)
+                self.assertEqual(world.run(action), SyncResult(0, "not-an-epic"))
+                self.assertEqual(world.github.calls, [])
+                self.assertEqual(world.reads, 0)
+
+    def test_an_epic_that_is_open_and_labelled_is_written_to(self):
+        world = World("S1")
+        self.assertEqual(world.run(), SyncResult(2, "done"))
+
+    def test_an_answer_for_the_epic_that_is_not_an_issue_stops_the_sync_with_an_error(self):
+        world = World("S1")
+        action, epic = world.poll(), world.epic_issue()
+        world.github.answers[key(f"{ISSUES}/{EPIC}")] = ["not an issue"]
+        with self.assertRaises(GitHubError):
+            world.splitter.sync(epic, action)
+        self.assertEqual(world.github.calls, [])
+
+    def test_the_summary_of_an_epic_that_is_closed_or_unlabelled_is_not_posted(self):
+        for name, change in self.CHANGES.items():
+            with self.subTest(name):
+                world = World("S1", "S2")
+                world.comments_of(EPIC)
+                world.epic.update(change)
+                self.assertFalse(world.splitter.finish(world.epic_issue(), FinishEpic(EPIC, FinishTest.ENTRIES)))
+                self.assertEqual(world.github.calls, [])
+
+    def test_the_epic_is_read_once_in_a_sync_and_that_body_serves_the_checklist(self):
+        epic_path = f"{ISSUES}/{EPIC}"
+        world = World("S1", body="Text.\n")
+        steps = world.documents.plan.steps
+        creates = [Write("create", step.id, 0, compose.step_title(step), compose.step_body(
+            step, epic=EPIC, repository=REPOSITORY, plan_path=PLAN_PATH)) for step in steps]
+        section = compose.checklist([compose.ChecklistEntry("S1", "Title S1", FIRST_NUMBER, False)])
+        self.assertEqual(world.sync(world.action(*creates, Write("checklist", body=section))), 3)
+        self.assertEqual(world.github.gets.count(epic_path), 1)
+        self.assertEqual(world.github.issue(EPIC)["body"], "Text.\n\n" + section)
+
+    def test_a_sync_without_a_checklist_reads_the_epic_once_too(self):
+        world = World("S1")
+        world.sync()
+        self.assertEqual(world.github.gets.count(f"{ISSUES}/{EPIC}"), 1)
+
+
+class SyncResultTest(unittest.TestCase):
+    def test_the_record_is_frozen_and_the_reasons_are_the_six_fixed_words(self):
+        result = SyncResult(3, "done")
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            result.written = 4
+        self.assertEqual(SYNC_REASONS, ("done", "limit", "plan-changed", "no-documents", "not-an-epic", "bad-action"))
+
+    def test_a_sync_that_made_all_its_writes_says_done_and_one_that_hit_the_limit_says_limit(self):
+        world = World("S1")
+        self.assertEqual(world.run(), SyncResult(2, "done"))
+        world = World(*(f"S{n}" for n in range(1, 13)))
+        self.assertEqual(world.run(), SyncResult(8, "limit"))
+
+    def test_a_sync_that_ends_exactly_at_the_limit_with_nothing_left_says_done(self):
+        world = World(*(f"S{n}" for n in range(1, 13)))
+        world.converge()
+        world.plan_is("S1", "S2", "S3")
+        action = world.poll()
+        self.assertEqual(len(action.writes), MAX_SYNC_WRITES)
+        self.assertEqual(world.run(action), SyncResult(MAX_SYNC_WRITES, "done"))
 
 
 class FreshReadTest(unittest.TestCase):
@@ -495,6 +692,39 @@ class FreshReadTest(unittest.TestCase):
         world.sync(action)
         self.assertEqual(self.patches(world, first), [])
 
+    def test_a_body_github_returns_with_crlf_line_ends_gets_no_rewrite_on_a_first_sync_or_a_repeat(self):
+        world, first, second = self.two_issues()
+        world.plan_is("S1", "S2", title="Another title")
+        action = world.poll()
+        for number, write in zip((first, second), action.writes):
+            world.github.patch(f"{ROOT}/issues/{number}", {
+                "title": write.title, "body": write.body.replace("\n", "\r\n")})  # stored by the web editor
+        world.github.calls.clear()
+        self.assertEqual(world.sync(action), 1)  # the checklist only
+        self.assertEqual(world.sync(action), 0)
+        self.assertEqual((self.patches(world, first), self.patches(world, second)), ([], []))
+
+    def test_a_lone_carriage_return_is_a_line_end_too_and_a_title_that_is_no_text_is_an_empty_one(self):
+        world, first, second = self.two_issues()
+        world.plan_is("S1", "S2", title="Another title")
+        action = world.poll()
+        world.github.patch(f"{ROOT}/issues/{first}", {
+            "title": action.writes[0].title, "body": action.writes[0].body.replace("\n", "\r")})
+        world.github.patch(f"{ROOT}/issues/{second}", {"title": None, "body": action.writes[1].body})
+        world.github.calls.clear()
+        world.sync(action)
+        self.assertEqual(self.patches(world, first), [])
+        self.assertEqual(self.patches(world, second), [{"title": action.writes[1].title, "body": action.writes[1].body}])
+
+    def test_a_real_difference_gets_one_rewrite_and_the_repeat_none(self):
+        world, first, _ = self.two_issues()
+        world.plan_is("S1", "S2", title="Another title")
+        action = world.poll()
+        world.sync(action)
+        world.sync(action)
+        self.assertEqual(len(self.patches(world, first)), 1)
+        self.assertIsNone(world.poll())
+
     def test_a_step_issue_a_person_took_over_or_closed_or_that_is_not_the_bots_gets_no_write(self):
         cases = {
             "the label removed": {"labels": []},
@@ -576,6 +806,35 @@ class ChecklistTest(unittest.TestCase):
         self.assertEqual(world.sync(world.action(write)), 0)
         self.assertEqual(world.writes("PATCH", f"{ROOT}/issues/{EPIC}"), [])
 
+    def test_a_checklist_that_would_take_the_body_past_githubs_limit_is_not_written(self):
+        world = World("S1")
+        world.sync()
+        [write] = world.poll().writes
+        self.assertEqual(MAX_CHECKLIST_BODY, 65_536)
+        room = MAX_CHECKLIST_BODY - len(write.body) - 1  # the person's text ends in a line feed, which one more joins
+        cases = {"at the limit": (room - 1, SyncResult(1, "done"), 1), "one over": (room, SyncResult(0, "done"), 0)}
+        for name, (padding, expected, patches) in cases.items():
+            with self.subTest(name):
+                world.epic["body"] = "x" * padding + "\n"
+                world.github.calls.clear()
+                self.assertEqual(world.run(world.action(write)), expected)
+                self.assertEqual(len(world.writes("PATCH", f"{ROOT}/issues/{EPIC}")), patches)
+                if patches:
+                    self.assertEqual(len(world.github.issue(EPIC)["body"]), MAX_CHECKLIST_BODY)
+
+    def test_the_creates_of_a_sync_are_not_affected_by_a_checklist_that_does_not_fit(self):
+        world = World("S1", "S2")
+        steps = world.documents.plan.steps
+        creates = [Write("create", step.id, 0, compose.step_title(step), compose.step_body(
+            step, epic=EPIC, repository=REPOSITORY, plan_path=PLAN_PATH)) for step in steps]
+        section = compose.checklist([compose.ChecklistEntry(step.id, step.title, FIRST_NUMBER + index, False)
+                                     for index, step in enumerate(steps)])
+        world.epic["body"] = "x" * MAX_CHECKLIST_BODY
+        self.assertEqual(world.run(world.action(*creates, Write("checklist", body=section))), SyncResult(4, "done"))
+        self.assertEqual(len(world.listing()), 2)
+        self.assertEqual(world.writes("PATCH", f"{ROOT}/issues/{EPIC}"), [])
+        self.assertEqual(world.github.issue(EPIC)["body"], "x" * MAX_CHECKLIST_BODY)
+
     def test_a_section_that_compose_did_not_write_is_refused_before_the_request(self):
         world = World("S1")
         with self.assertRaises(ValueError):
@@ -640,6 +899,18 @@ class FinishTest(unittest.TestCase):
         world.comments_of(EPIC, (5, BOT.login, BOT.user_id, compose.epic_summary(self.ENTRIES)))
         self.assertFalse(world.splitter.finish(world.epic_issue(), FinishEpic(EPIC, self.ENTRIES)))
         self.assertEqual(world.github.calls, [])
+
+    def test_a_summary_that_names_the_same_pairs_in_another_order_is_not_posted_again(self):
+        world = World("S1", "S2")
+        world.comments_of(EPIC, (5, BOT.login, BOT.user_id, compose.epic_summary(tuple(reversed(self.ENTRIES)))))
+        self.assertFalse(world.splitter.finish(world.epic_issue(), FinishEpic(EPIC, self.ENTRIES)))
+        self.assertEqual(world.github.calls, [])
+
+    def test_a_summary_that_names_other_pairs_is_posted_though_it_lists_as_many(self):
+        world = World("S1", "S2")
+        other = (compose.SummaryEntry("S1", "First", 21, 31, True), compose.SummaryEntry("S2", "Second", 99, 0, False))
+        world.comments_of(EPIC, (5, BOT.login, BOT.user_id, compose.epic_summary(other)))
+        self.assertTrue(world.splitter.finish(world.epic_issue(), FinishEpic(EPIC, self.ENTRIES)))
 
     def test_a_summary_compose_refuses_is_refused_before_anything_is_read(self):
         world = World("S1")

@@ -18,6 +18,7 @@ ISSUE_LABELS = re.compile(r"/issues/([0-9]+)/labels")
 SUB_ISSUES = re.compile(r"/issues/[0-9]+/sub_issues")
 FIRST_NUMBER = 1000  # the number FakeGitHub gives the first pull request, comment or issue it creates
 FIRST_ISSUE_ID = 500_000  # the `id` of the first issue it creates: never the number, as on GitHub
+ISSUE_FILTERS = frozenset({"state", "labels", "creator", "per_page"})  # what a listing of issues is filtered by here
 
 
 def message(headers: Mapping[str, str]) -> email.message.Message:
@@ -97,10 +98,12 @@ class FakeGitHub:
 
     Issues work the same way. A post to `<repo>/issues` creates an open issue by `user` with the next number, an `id`
     of its own and the labels it was given (none when `drop_labels` is set, as GitHub does for a creator without
-    the right to label); it joins every later listing of `<repo>/issues` whose `labels` parameter names one of its
-    labels and whose `state` parameter, when there is one, is its state. A post to `<repo>/issues/<n>/sub_issues`
-    attaches the issue with the `sub_issue_id` it is given (one it created, or one found with that `id` in
-    `answers`) to that listing, and answers 422 for an issue that is attached already, as GitHub is believed to. A
+    the right to label); it joins every later listing of `<repo>/issues` that its filters let through: `state` (open
+    when the listing gives none, as on GitHub), `labels` (one of its labels) and `creator`. A listing of issues that
+    `answers` does not script and that has any other parameter fails the test. A post to
+    `<repo>/issues/<n>/sub_issues` attaches the issue with the `sub_issue_id` it is given (one it created, or one
+    found with that `id` in `answers`) to that listing, and answers 422 for an issue that has a parent already, this
+    one or another, as GitHub is believed to (an issue has one parent). `gets` lists the path of every `get`. A
     post to `<repo>/issues/<n>/labels` labels an issue it created. A patch of `<repo>/issues/<n>` changes the fields
     of an issue it created or of a dict in `answers` with that number, in place; `issue(number)` returns the current
     fields of either.
@@ -125,6 +128,7 @@ class FakeGitHub:
         self.graphql_calls: list[tuple[str, Mapping[str, object]]] = []
         self.downloads: dict[str, str] = {}
         self.drop_labels = False
+        self.gets: list[str] = []  # the path of every `get`, in order
         self._created: dict[str, list[dict]] = {}
         self._numbers = itertools.count(FIRST_NUMBER)
         self._issues: dict[int, dict] = {}
@@ -137,12 +141,15 @@ class FakeGitHub:
 
     def get(self, path: str, params: Mapping[str, str] | None = None) -> object:
         self._check("GET", path)
+        self.gets.append(path)
         key = (path, tuple(sorted((params or {}).items())))
         if key in self.raises:
             raise self.raises[key]
         single = self._issue_of(path)
         if single is not None and key not in self.answers:
             return copy.deepcopy(single)
+        if key not in self.answers and path == f"{self.repo}/issues" and set(params or {}) - ISSUE_FILTERS:
+            raise AssertionError(f"unexpected GET {key}: the fake models only {sorted(ISSUE_FILTERS)} of an issue listing")
         created = [dict(item) for item in self._created.get(path, [])]
         created += self._listed_issues(path, params or {})
         if key not in self.answers and not created and not self._is_issue_listing(path):
@@ -194,6 +201,10 @@ class FakeGitHub:
         if found is None:
             raise AssertionError(f"no issue #{number}")
         return copy.deepcopy(found)
+
+    def created_issues(self) -> list[dict]:
+        """Every issue this fake created, as they are now, whatever any listing shows of them."""
+        return copy.deepcopy(list(self._issues.values()))
 
     def posted(self, path: str) -> Mapping:
         """The body of the last post to `path`; fails the test when there was none."""
@@ -262,10 +273,9 @@ class FakeGitHub:
         found = self._find_issue(lambda item: item.get("id") == issue_id)
         if found is None:
             raise GitHubError(404, f"POST {path} names no issue")
-        attached = self._attached.setdefault(path, [])
-        if issue_id in attached:
-            raise GitHubError(422, f"POST {path}: the issue is attached already")
-        attached.append(issue_id)
+        if any(issue_id in ids for ids in self._attached.values()):  # an issue has one parent, this one or another
+            raise GitHubError(422, f"POST {path}: the issue has a parent already")
+        self._attached.setdefault(path, []).append(issue_id)
         return copy.deepcopy(found)
 
     def _find_issue(self, wanted: Callable[[dict], bool]) -> dict | None:
@@ -288,19 +298,24 @@ class FakeGitHub:
         return self._issues.get(int(found[1])) if found else None
 
     def _is_issue_listing(self, path: str) -> bool:
-        return (path == f"{self.repo}/issues" and bool(self._issues)) or path in self._attached
+        """Whether the path lists issues, which the fake can always answer (with none) for the filters it models."""
+        return path == f"{self.repo}/issues" or path in self._attached
 
     def _listed_issues(self, path: str, params: Mapping[str, str]) -> list[dict]:
+        """The issues the fake created that a listing of `path` shows, filtered as GitHub filters: `state` (open by
+        default), `labels` (an issue with one of them) and `creator`."""
         if path in self._attached:
             found = (self._find_issue(lambda item, wanted=issue_id: item.get("id") == wanted)
                      for issue_id in self._attached[path])
             return [copy.deepcopy(item) for item in found if item is not None]
-        if path != f"{self.repo}/issues" or "labels" not in params:
+        if path != f"{self.repo}/issues":
             return []
-        wanted = set(params["labels"].split(","))
-        state = params.get("state", "all")
+        wanted = set(params["labels"].split(",")) if "labels" in params else None
+        state = params.get("state", "open")
         return [copy.deepcopy(issue) for issue in self._issues.values()
-                if wanted & {label["name"] for label in issue["labels"]} and state in ("all", issue["state"])]
+                if (wanted is None or wanted & {label["name"] for label in issue["labels"]})
+                and state in ("all", issue["state"])
+                and params.get("creator", issue["user"]["login"]) == issue["user"]["login"]]
 
     def _create(self, path: str, item: dict) -> dict:
         self._created.setdefault(path, []).append(item)

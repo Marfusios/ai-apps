@@ -41,7 +41,11 @@ BASE_BRANCH = "main"
 STAGE_LABELS = {"fix": "stage:fix", "design": "stage:design", "plan": "stage:plan", "step": "stage:step"}
 # what a unit of each kind shows while its work goes on: the status a done run leaves
 WORKING = {"fix": BUILDING, "step": BUILDING, "design": DESIGN_STATUS, "plan": PLAN_STATUS}
-BRANCH_PULLS = {"state": "all", "per_page": "100"}  # every pull request of a design or plan branch
+DOCUMENT_BRANCH_PULLS = {"state": "all", "per_page": "100"}  # every pull request of a design or plan branch
+# What a run found its unit in when it was published: its pull request open or the document not merged, merged, or
+# (a fix or revise run only) closed without a merge. Decided once and stored with the settled outcome.
+UNIT_OPEN, UNIT_MERGED, UNIT_CLOSED = "open", "merged", "closed"
+UNIT_STATES = (UNIT_OPEN, UNIT_MERGED, UNIT_CLOSED)
 NOT_FOUND = 404
 # A reset time reported more than six hours ahead is not believed: a process in the container can forge the event
 # that reports it, and this bounds how long one forgery holds the factory back.
@@ -53,7 +57,7 @@ BRANCH_MOVED = "the work branch changed on GitHub while the run was going"
 # The sentences a run comment carries when the unit's pull request or phase was over before the run was published
 # and its commits were therefore not pushed.
 DOCUMENT_ALREADY_MERGED = "the document was already merged, so the run's commits were not published"
-PULL_REQUEST_NOT_OPEN = "the pull request is no longer open, so the run's commits were not published"
+PULL_REQUEST_ALREADY_MERGED = "the pull request was already merged, so the run's commits were not published"
 # What GitHub answers to a review request it cannot take (the person is the author, or no collaborator), and to a
 # reply whose comment or thread is gone: neither stops the publish.
 REVIEW_REQUEST_REFUSED = (422,)
@@ -100,6 +104,7 @@ _RECORD_SHAPES: Mapping[str, Callable[[object], bool]] = {
     "follow_ups": lambda value: isinstance(value, list) and all(_is_pair(item, ("title", "reason")) for item in value),
     "pull_request": lambda value: value is None or _is_pair(value, ("title", "body")),
     "replies": lambda value: isinstance(value, list) and len(value) <= MAX_THREAD_REPLIES and all(map(_is_reply, value)),
+    "unit_state": lambda value: value is None or value in UNIT_STATES,
 }
 
 
@@ -111,7 +116,8 @@ class _Settled:
     them when it builds what is posted. `head_sha` and `commits` describe checked commits that are to be pushed.
     `replies` are the answers of a done `revise` run to review threads the dispatcher knows, each with the id of
     the thread's first comment and whether to resolve the thread; they are the only part of the result's replies
-    that is ever posted.
+    that is ever posted. `unit_state` is what the run's unit was found in (see `UNIT_STATES`), None until the first call
+    that reads GitHub for it has done so: it is decided once, so that a repeat does what the first call did.
     """
 
     outcome: str
@@ -128,6 +134,7 @@ class _Settled:
     follow_ups: tuple[Mapping[str, str], ...] = ()
     pull_request: Mapping[str, str] | None = None
     replies: tuple[Mapping[str, object], ...] = ()
+    unit_state: str | None = None
 
     def record(self) -> dict:
         return dataclasses.asdict(self)
@@ -138,6 +145,7 @@ class _Settled:
 
         A done run of a stage that opens the pull request must hold its text; a fix or revise run need not.
         """
+        record = {"unit_state": None, **record}  # a record an earlier build stored has no verdict yet: decided again
         if set(record) != set(_RECORD_SHAPES) or not all(fits(record[name]) for name, fits in _RECORD_SHAPES.items()):
             return None
         if record["outcome"] == "done" and record["pull_request"] is None and stage not in PULL_REQUEST_STAGES:
@@ -146,8 +154,11 @@ class _Settled:
                       "follow_ups": tuple(record["follow_ups"]), "replies": tuple(record["replies"])})
 
     def failed_internally(self) -> "_Settled":
-        """The same run as an internal error: nothing is pushed, and neither its texts nor its model are shown."""
-        return _Settled("crashed", self.duration_seconds, "", reason="internal")
+        """The same run as an internal error: nothing is pushed, and neither its texts nor its model are shown.
+
+        What its unit was found in stays, so that the repeat reads it as the first call did.
+        """
+        return _Settled("crashed", self.duration_seconds, "", reason="internal", unit_state=self.unit_state)
 
     def rejected(self, problem: str) -> "_Settled":
         """The same run refused for one problem found on GitHub: its commits are not pushed, its texts still shown."""
@@ -209,15 +220,6 @@ def _status_after(kind: str, outcome: str) -> str:
 
 
 @dataclass(frozen=True)
-class _MovedOn:
-    """Whether the unit a run worked for was over when the run was published: the fixed sentence that says so, or
-    empty, and for a fix or revise run the pull request as GitHub showed it."""
-
-    why: str = ""
-    pull: object = None
-
-
-@dataclass(frozen=True)
 class Publisher:
     """Shows on GitHub what finished runs came to, as the factory's bot.
 
@@ -251,10 +253,16 @@ class Publisher:
         be done without a commit. The issue's status label is set on the issue in every case: the working status of
         the branch's kind after a done run, so a fix run on a design pull request keeps `status:design`.
 
-        A run whose unit moved on before it was published pushes nothing and sets no status label: a `design` or
-        `plan` run whose branch already has a merged pull request opens no second one, and a `fix` or `revise` run
-        whose pull request GitHub no longer shows open (merged or closed) leaves it alone. Its commits are dropped,
-        and its comment says so in a fixed sentence; the epic's next poll sets its status.
+        What the run's unit was found in is read from GitHub once and stored with the outcome (`unit_state`), so a
+        repeat does what the first call did whatever a person did meanwhile. A run whose unit was merged before it was
+        published pushes nothing and sets no status label: a `design` or `plan` run whose branch already has a merged
+        pull request opens no second one, and a `fix` or `revise` run whose pull request GitHub shows merged leaves it
+        alone, with no text replaced and no reply posted. Its commits are dropped, and its comment says so in a fixed
+        sentence; the epic's next poll sets its status. A `fix` or `revise` run whose pull request GitHub shows closed
+        without a merge is published as ever, since a person may reopen it, and only its status label is left alone.
+        A `fix` or `revise` run reads its pull request first, before anything is stored or written: an answer that
+        is no object is a GitHubError, and a pull request whose head branch is not the request's is the SpoolError
+        of a wiring bug.
 
         Commits are pushed only while the work branch on GitHub is still where the run started, or already at the
         checked head. When it is elsewhere, or GitHub refuses the push, the run is stored again as rejected, and that
@@ -267,12 +275,13 @@ class Publisher:
             raise ValueError("now must be a timezone-aware datetime")
         request = self._request(job_id, issue.number)
         branch = request["branch"]
+        pull = self._request_pull(request) if request["stage"] in PULL_REQUEST_STAGES else None
         settled, pull_request_text = self._settled(job_id, request, issue, branch, now)
-        moved_on = self._moved_on(request, branch)
-        settled = self._without_commits(job_id, settled, moved_on.why)
+        settled = self._with_unit_state(job_id, branch, settled, pull)
         if settled.head_sha is not None:
             settled = self._push(job_id, request, branch, settled)
-        self._show(job_id, request, issue, settled, pull_request_text if settled.outcome == "done" else None, moved_on)
+        self._show(job_id, request, issue, settled, pull_request_text if settled.outcome == "done" else None, pull,
+                   settled.unit_state)
         self._close(job_id, settled)
         return settled.outcome
 
@@ -289,7 +298,7 @@ class Publisher:
         _, loaded = self._stored(job_id, request["stage"])
         settled = self._store(job_id, loaded.failed_internally() if loaded is not None
                               else _Settled("crashed", 0, "", reason="internal"))
-        self._show(job_id, request, issue, settled, None, _MovedOn())
+        self._show(job_id, request, issue, settled, None, None, UNIT_OPEN)  # it does not ask what the unit came to
         self._close(job_id, settled)
         return settled.outcome
 
@@ -657,68 +666,90 @@ class Publisher:
         self.spool.close(job_id, settled.outcome, self.clock())
         self._clean_up(job_id)
 
-    def _moved_on(self, request: Mapping, branch: str) -> _MovedOn:
-        """Whether the run's unit is over, read from GitHub now: a fix or revise run's pull request is not open any
-        more, or a design or plan run's branch already has a merged pull request."""
-        if request["stage"] in PULL_REQUEST_STAGES:
-            pull = self._fresh_pull(request["pull_request"])
-            return _MovedOn(PULL_REQUEST_NOT_OPEN if isinstance(pull, dict) and _is_closed(pull) else "", pull)
+    def _request_pull(self, request: Mapping) -> dict:
+        """The pull request a fix or revise run works on, as GitHub shows it now.
+
+        An answer that is no object is an error (never publish on a guess). A pull request whose head is not the
+        request's work branch is not the one the dispatcher meant: the wiring bug of a request for another branch.
+        """
+        pull = self._fresh_pull(request["pull_request"])
+        if not isinstance(pull, dict):
+            raise GitHubError(0, "GET /pulls did not answer with a pull request")
+        head = pull.get("head")
+        if not isinstance(head, dict) or head.get("ref") != request["branch"]:
+            raise SpoolError("request.json names a pull request that is not on its work branch")
+        return pull
+
+    def _unit_state(self, branch: str, pull: Mapping | None) -> str:
+        """What the run's unit is in now: a fix or revise run's pull request merged, closed without a merge or
+        neither, or for a design or plan run whether its branch already has a merged pull request."""
+        if pull is not None:
+            if _is_merged(pull):
+                return UNIT_MERGED
+            return UNIT_CLOSED if _is_closed(pull) else UNIT_OPEN
         if _kind(branch) in epics.SCOPED_KINDS and self._has_merged_pull(branch):
-            return _MovedOn(DOCUMENT_ALREADY_MERGED)
-        return _MovedOn()
+            return UNIT_MERGED
+        return UNIT_OPEN
+
+    def _with_unit_state(self, job_id: str, branch: str, settled: _Settled,
+                         pull: Mapping | None) -> _Settled:
+        """The outcome with its unit's state, decided now when no call has decided it, and stored.
+
+        A unit that was merged drops the commits to push and says why in the fixed sentence of its kind, but only for
+        a run that has commits: nothing changes for one that has none.
+        """
+        if settled.unit_state is not None:
+            return settled
+        state = self._unit_state(branch, pull)
+        settled = dataclasses.replace(settled, unit_state=state)
+        if state == UNIT_MERGED and settled.head_sha is not None:
+            why = PULL_REQUEST_ALREADY_MERGED if pull is not None else DOCUMENT_ALREADY_MERGED
+            settled = dataclasses.replace(settled, head_sha=None, commits=0, problems=(*settled.problems, why))
+        return self._store(job_id, settled)
 
     def _has_merged_pull(self, branch: str) -> bool:
         owner = self._repository.split("/")[0]
-        listed = self.github.get(f"{self.github.repo}/pulls", {"head": f"{owner}:{branch}", **BRANCH_PULLS})
+        listed = self.github.get(f"{self.github.repo}/pulls", {"head": f"{owner}:{branch}", **DOCUMENT_BRANCH_PULLS})
         if not isinstance(listed, list):
             raise GitHubError(0, "GET /pulls did not answer with a list")  # never open a second one on a guess
         return any(_is_for_branch(pull, branch) and _is_merged(pull) for pull in listed)
 
-    def _without_commits(self, job_id: str, settled: _Settled, why: str) -> _Settled:
-        """The outcome without its commits, and saying why, when the run's unit was over; stored, so a repeat agrees.
-
-        Nothing changes for a run without commits to push, nor when an earlier call dropped them already.
-        """
-        if not why or settled.head_sha is None:
-            return settled
-        return self._store(job_id, dataclasses.replace(settled, head_sha=None, commits=0,
-                                                       problems=(*settled.problems, why)))
-
     def _show(self, job_id: str, request: Mapping, issue: Issue, settled: _Settled,
-              pull_request_text: Mapping[str, str] | None, moved_on: _MovedOn) -> None:
+              pull_request_text: Mapping[str, str] | None, pull: Mapping | None, unit_state: str | None) -> None:
         """The writes after the push, each safe to repeat; the comment comes last of those on GitHub's pull request.
 
         A fix or revise run's writes go to the pull request the request names, and its replies to review threads
         come before its comment, which is what ends the job: an interruption before it repeats every earlier write.
-        A run whose unit was over opens and changes no pull request, replies to nothing and sets no status: it only
-        comments, where the comment belongs.
+        A run whose unit was merged opens and changes no pull request, replies to nothing and sets no status: it only
+        comments, where the comment belongs. One whose pull request was closed without a merge does all it would,
+        but sets no status either: a person who reopens the pull request must not lose the run's work.
         """
         branch = request["branch"]
         if request["stage"] in PULL_REQUEST_STAGES:
             number = request["pull_request"]
-            if not moved_on.why:
-                self._show_on_pull_request(job_id, request, issue, settled, pull_request_text, moved_on.pull)
+            if unit_state != UNIT_MERGED:
+                self._show_on_pull_request(job_id, request, issue, settled, pull_request_text, pull)
             url = ""  # the comment is on that pull request already
         else:
             number = issue.number
-            opens = pull_request_text is not None and not moved_on.why
+            opens = pull_request_text is not None and unit_state != UNIT_MERGED
             url = self._pull_request(branch, pull_request_text) if opens else ""
         self._post_run_comment(issue, number, job_id, self._run_comment(job_id, request, branch, settled, url),
                                settled.outcome)
-        if not moved_on.why:
+        if unit_state == UNIT_OPEN:
             wanted = _status_after(_kind(branch), settled.outcome)
             others = [label for label in issue.labels if label.startswith(STATUS_PREFIX) and label != wanted]
             self.set_status(issue.number, wanted, others)
 
     def _show_on_pull_request(self, job_id: str, request: Mapping, issue: Issue, settled: _Settled,
-                              text: Mapping[str, str] | None, pull: object) -> None:
+                              text: Mapping[str, str] | None, pull: Mapping | None) -> None:
         number = request["pull_request"]
         if text is not None:
             self._replace_text(number, text, pull)
         if request["stage"] == "revise" and settled.outcome == "done":
             self._post_replies(issue, job_id, number, settled.replies)
 
-    def _replace_text(self, number: int, text: Mapping[str, str], pull: object) -> None:
+    def _replace_text(self, number: int, text: Mapping[str, str], pull: Mapping | None) -> None:
         """Give the pull request the run's text, but only when the bot opened it, as GitHub showed it before the push.
 
         One that another account opened keeps its text, as in `_pull_request`.

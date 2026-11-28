@@ -380,7 +380,8 @@ def _texts(step: plan.Step, epic: int, repository: str, plan_path: str) -> tuple
         return None
 
 
-def _line_feeds(text: str) -> str:
+def line_feeds(text: str) -> str:
+    """The text with CRLF and lone CR read as LF: the one way the split compares text GitHub may store otherwise."""
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
@@ -391,7 +392,7 @@ def step_text_differs(issue: Issue, title: str, body: str) -> bool:
     The decision plans a rewrite with it and the splitter's fresh read skips one with it: one comparison, so a
     rewrite that is planned is a rewrite that is made.
     """
-    return issue.title != title or _line_feeds(issue.body) != _line_feeds(body)
+    return issue.title != title or line_feeds(issue.body) != line_feeds(body)
 
 
 def _step_id_of(found: Issue) -> str:
@@ -443,7 +444,7 @@ def _checklist_write(epic: Issue, parsed: plan.Plan, by_id: Mapping[str, Issue])
     ]
     section = compose.checklist(entries)
     current = compose.checklist_of(epic.body)
-    return [] if current is not None and _line_feeds(current) == section else [Write("checklist", body=section)]
+    return [] if current is not None and line_feeds(current) == section else [Write("checklist", body=section)]
 
 
 def planned_writes(
