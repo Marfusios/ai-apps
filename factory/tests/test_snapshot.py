@@ -750,7 +750,7 @@ class SmallRecordsTest(unittest.TestCase):
                 self.assertEqual(snapshot.branch_for(12, kind), f"factory/{kind}-12")
 
     def test_the_branch_of_an_unknown_kind_or_an_issue_below_one_is_refused(self) -> None:
-        for number, kind in ((12, "epic"), (12, ""), (12, "fix-1"), (0, "fix"), (-3, "step")):
+        for number, kind in ((12, "epic"), (12, ""), (12, "fix-1"), (0, "fix"), (-3, "step"), (True, "fix")):
             with self.subTest(number=number, kind=kind):
                 with self.assertRaises(ValueError):
                     snapshot.branch_for(number, kind)

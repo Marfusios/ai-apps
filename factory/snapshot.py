@@ -129,7 +129,8 @@ class Snapshot:
 
 def branch_for(issue_number: int, kind: str = "fix") -> str:
     """The work branch of one kind of unit of an issue's work; a kind or a number that cannot name one is refused."""
-    if kind not in WORK_KINDS or not isinstance(issue_number, int) or issue_number < 1:
+    is_number = isinstance(issue_number, int) and not isinstance(issue_number, bool)
+    if kind not in WORK_KINDS or not is_number or issue_number < 1:
         raise ValueError("a work branch needs a known kind and an issue number of at least 1")
     return f"factory/{kind}-{issue_number}"
 

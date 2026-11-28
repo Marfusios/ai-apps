@@ -142,15 +142,14 @@ def choose_app(issue: Issue, apps: Sequence[str], config: Config) -> str | None:
 def choose_epic_app(issue: Issue, apps: Sequence[str], config: Config, *, new_app: bool) -> str | None:
     """The app an epic is about, or None when the dispatcher has to ask.
 
-    The last `app:` line of a trusted person (the body's, then the comments', as `choose_app` reads them) decides
-    alone; only without one is the issue form's App read, and only from a trusted author. There is no fallback to
-    the only app. The name must be a valid app name of at most `MAX_APP_CHARS` characters; unless `new_app`, it
-    must also be one of `apps`.
+    The last `app:` line in a trusted person's comment decides alone, as `choose_app` reads it; only without one
+    is the issue form's App read, and only from a trusted author. An `app:` line in the body counts for nothing:
+    the body is prose, and its form names the app. There is no fallback to the only app. The name must be a valid
+    app name of at most `MAX_APP_CHARS` characters; unless `new_app`, it must also be one of `apps`.
     """
-    trusted = is_trusted(issue.author, config)
     named = _app_of_comments(issue, config)
-    if named is None and trusted:
-        named = _last_app_line(issue.body) or _app_of_form(issue.body)
+    if named is None and is_trusted(issue.author, config):
+        named = _app_of_form(issue.body)
     if named is None or APP.fullmatch(named) is None or len(named) > MAX_APP_CHARS:
         return None
     return named if new_app or named in apps else None
@@ -249,7 +248,13 @@ def _leave_out_sections(rendered: list[str], room: int) -> list[str]:
 def step_lead(
     step: plan.Step, overview: str, *, epic: int, plan_path: str, design_path: str, commit: str
 ) -> list[str]:
-    """The blocks that open a `step` run's context in place of the issue: the step, quoted, and where it comes from."""
+    """The blocks that open a `step` run's context in place of the issue: the step, quoted, and where it comes from.
+
+    The identifier and the epic's number go into headings as they are, so a step whose identifier is not one, or
+    an epic number below 1, is a `ValueError`: the parser gives no such step, and a hand-built one must not pass.
+    """
+    if plan.STEP_ID.fullmatch(step.id) is None or isinstance(epic, bool) or not isinstance(epic, int) or epic < 1:
+        raise ValueError("a step's lead needs a step identifier and its epic's issue number")
     return [
         f"# Step {step.id} of epic #{epic}: {_one_line(step.title, MAX_TITLE_CHARS)}",
         f"Your task is the step quoted under the next heading: step {step.id} of the plan for epic #{epic}, from "
@@ -310,7 +315,7 @@ def context(
             return build(left_out, fitted)
     text = build(len(blocks), _leave_out_sections(rendered, room + 2 * len(rendered)) if rendered else [])
     if lead is not None and len(text) > MAX_CONTEXT_CHARS:
-        raise ValueError("the lead of the context is longer than the context may be")
+        raise ValueError("the lead of the context leaves no room within the context's limit")
     return text
 
 

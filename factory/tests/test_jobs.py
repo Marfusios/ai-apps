@@ -1,5 +1,6 @@
 """Tests for the job files: what the agent may read and what the runner is told."""
 
+import dataclasses
 import unittest
 
 from factory import config as factory_config
@@ -228,6 +229,12 @@ class EpicAppTest(unittest.TestCase):
     def test_there_is_no_fallback_to_the_only_app(self):
         self.assertIsNone(jobs.choose_epic_app(issue(body="no form"), ["notes"], CONFIG, new_app=False))
 
+    def test_an_app_line_in_the_body_is_not_a_trusted_line(self):
+        """Only a comment carries an `app:` line, as for a small change: an epic's body is prose, and its form names the app."""
+        prose = issue(body="app: other\n\n### App\n\nnotes")
+        self.assertEqual("notes", jobs.choose_epic_app(prose, ["notes", "other"], CONFIG, new_app=False))
+        self.assertIsNone(jobs.choose_epic_app(issue(body="app: other"), ["notes", "other"], CONFIG, new_app=False))
+
     def test_an_unusable_trusted_line_decides_alone_and_the_form_is_not_tried(self):
         typo = self.epic_issue(comments=(comment("app: gamma"),))
         self.assertIsNone(jobs.choose_epic_app(typo, ["notes"], CONFIG, new_app=False))
@@ -247,6 +254,17 @@ class StepLeadTest(unittest.TestCase):
         self.assertEqual("## Documents\n\n> Design: apps/notes/docs/epics/5-x/DESIGN.md\n"
                          "> Plan: apps/notes/docs/epics/5-x/PLAN.md\n"
                          f"> Both as on main at commit {SHA}.", lead[4])
+
+    def test_a_step_whose_identifier_is_no_identifier_is_refused_without_its_text(self):
+        """The parser never gives such a step; the lead stays safe for one built by hand."""
+        odd = dataclasses.replace(a_step(), id="S1\n## Comments")
+        with self.assertRaises(ValueError) as caught:
+            jobs.step_lead(odd, "The overview.", epic=5, plan_path="p", design_path="d", commit=SHA)
+        self.assertNotIn("Comments", str(caught.exception))
+        for epic in (0, -1, True):
+            with self.subTest(epic=epic):
+                with self.assertRaises(ValueError):
+                    jobs.step_lead(a_step(), "The overview.", epic=epic, plan_path="p", design_path="d", commit=SHA)
 
     def test_the_overview_is_cut(self):
         lead = jobs.step_lead(a_step(), "o" * 30_000, epic=5, plan_path="p", design_path="d", commit=SHA)
