@@ -31,11 +31,11 @@ then check each pull request and review it with a second model; the factory fixe
 up to three rounds, hands the pull request to a person when everything passes, and answers that
 person's review (section 9).
 
-The epic pipeline is built and tested offline: a trusted person labels an issue `factory:epic`, and
+The epic pipeline is built and running: a trusted person labels an issue `factory:epic`, and
 the factory carries it through a design pull request, a plan pull request, one step issue and one
-pull request per step of the plan, and a summary (section 9, "Epics"). It has not run against
-GitHub yet. Its first live run is a rehearsal on one small epic, and until then what this guide
-says of epics is what the code does in its tests.
+pull request per step of the plan, and a summary (section 9, "Epics"). Its first live run was a
+rehearsal on one small epic, recorded in
+[the plan of build step 4](plans/04-epic-pipeline.md#from-the-rehearsal).
 
 These parts of the design are not built yet:
 
@@ -707,9 +707,8 @@ of `factory/PLAN_FORMAT.md`. `PLAN.md` on `main` is the authority for every step
 only mirror it. Each pull request of an epic has the life of any other: the three checks, the
 second-model review, fix rounds, the hand-off and revise runs. The review of a design or a plan
 pull request uses the prompt for documents. Runs are one at a time across the repository, for
-epics, steps and small changes alike, the lowest issue number first. Because the epic track is
-built and tested offline, and its first live run is the rehearsal, this part says what the code
-does in its tests.
+epics, steps and small changes alike, the lowest issue number first. The first live epic went
+through every part below except the three notices and a new app.
 
 #### Starting an epic
 
@@ -861,9 +860,13 @@ again, and the epic shows `status:building`.
 
 #### Known limits
 
-- The epic pipeline has not run against GitHub yet. Its first live run, the rehearsal, may find
-  GitHub answering differently from what the code expects; the
-  [plan of build step 4](plans/04-epic-pipeline.md#as-built) lists what that run must confirm.
+- The epic pipeline has run one live epic. That run did not reach an epic that creates a new
+  app, the notices `plan-invalid`, `step-blocked` and `step-changed`, or a run still going when
+  its pull request merges; those are tested offline only. The
+  [plan of build step 4](plans/04-epic-pipeline.md#from-the-rehearsal) says what the run showed.
+- The next phase can start up to ten minutes after a merge: when a fix or revise run on the
+  design or the plan was published less than ten minutes before you merged it, the factory waits
+  out those ten minutes first. Nothing is wrong, and no other run starts in that time.
 - After a design that creates a new app merges, the plan needs the app on `main`. When GitHub does
   not list the new app's directory yet, the epic gets `needs-app`; reply with `app: <name>`.
 - A notice that is still the factory's newest comment on the epic is not posted a second time when

@@ -565,8 +565,7 @@ what the runner and the dispatcher do now.
 - The finish check has 840 seconds in total, so one run should touch one app.
 - The dispatcher starts runs of all six stages, one at a time across the repository, the lowest
   issue number first. The runs of an epic (`design`, `plan`, `step`, and `fix` and `revise` runs
-  on their pull requests) are built and tested offline; their first live run against GitHub, a
-  rehearsal on one small epic, is still to come.
+  on their pull requests) have all run live.
 - In the `fix` and `revise` stages the work branch is the pull request's branch, and
   `FACTORY_BASE_SHA` is the pull request's head when the run starts: while the branch and the
   head differ, no such run starts.

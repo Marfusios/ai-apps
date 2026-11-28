@@ -818,11 +818,14 @@ Known limits, each a candidate for later work:
 - An epic whose sub-issue listing is longer than one page of 100 is unreadable.
 - After a design that scaffolds a new app merges, the plan phase needs the app on `main`; when
   GitHub lists the merge before the app's directory, the epic asks with `needs-app` and needs a
-  reply. A run on a pull request that merged while it ran holds every start until ten minutes
-  after it is published, since its comment is on a pull request the epic no longer reads.
+  reply.
+- A fix or revise run on a design or plan pull request holds every start until ten minutes after
+  it is published when the pull request merges within those ten minutes, or merged while the run
+  was going: its comment is on a pull request the epic no longer reads, so its job counts as
+  settling for the whole window. The next phase starts when the window ends.
 
-The first live run must confirm what the table "The GitHub API this plan uses" marks as not
-documented:
+The first live run was asked to confirm what the table "The GitHub API this plan uses" marks as
+not documented, and [From the rehearsal](#from-the-rehearsal) says what it showed:
 
 - that each entry of `GET /issues/<epic>/sub_issues` is a full issue object with `id`, `number`,
   `user`, `labels`, `state`, `state_reason` and `body`, and how many sub-issues GitHub allows a
@@ -842,4 +845,97 @@ request by number is only a fallback.
 
 ### From the rehearsal
 
-The rehearsal's findings are added here after it runs.
+The first live epic ran on 2026-11-28 on AirCase:
+[#14, "Copy a case reference for lesson material"](https://github.com/Marfusios/ai-apps/issues/14),
+filed as "After the tasks" words it. From the label to `status:done` it took 2 hours 35 minutes,
+with one person reading and merging each pull request. The agent's runs took 65 minutes of that,
+not counting the two fix runs below.
+
+| What | Run | Result |
+| --- | --- | --- |
+| Design | 8 min | [#15](https://github.com/Marfusios/ai-apps/pull/15): `DESIGN.md` and the app's `AGENTS.md` |
+| `/factory revise` on the design | 4 min | one commit, `DESIGN.md` only |
+| Plan | 3 min | [#18](https://github.com/Marfusios/ai-apps/pull/18): `PLAN.md`, three steps |
+| A review on the plan, one thread | 4 min | one commit to `PLAN.md`, a reply in the thread, the thread resolved |
+| Split | two polls | step issues #19, #20 and #21 attached to the epic, then the checklist |
+| S1 | 16 min | [#22](https://github.com/Marfusios/ai-apps/pull/22) |
+| S2 | 15 min | [#24](https://github.com/Marfusios/ai-apps/pull/24) |
+| S3 | 15 min | [#25](https://github.com/Marfusios/ai-apps/pull/25) |
+| Summary | the poll after the last merge | the summary comment and `status:done`; the epic stays open |
+
+What the run showed to work as planned:
+
+- **The phases.** Each phase started from the merge before it, with its status label, its branch
+  (`factory/design-14`, `factory/plan-14`, `factory/step-<step issue>`), its `stage:` label and its
+  lead line. The review workflow chose the document prompt for the design and the plan by the
+  branch name.
+- **Every pull request's own life.** The epic's five pull requests and the small change #17 went
+  through the checks and the hand-off. The second-model review could not run on any of them, because the OpenAI organisation of the
+  repository's key does not allow Codex; the `review` check passed as "could not run", and every
+  hand-off said that no second model had read the change.
+- **Revise runs on documents.** `/factory revise` on the design and a review thread on the plan
+  each gave one commit within the branch's scope. The plan's thread got a reply naming the commit
+  and was resolved.
+- **The split.** One sync created the three step issues, about three seconds each, and attached
+  each one. The next poll wrote the checklist under the person's text. Each step's line was ticked
+  in the poll after its merge.
+- **A plan change on `main`.** After S1 had merged and before S2 started, a person merged
+  [#23](https://github.com/Marfusios/ai-apps/pull/23), one more criterion for S3. The linter
+  judged it as a change in the `repository` check. Seven seconds after the merge a sync rewrote
+  step issue #21 with the new text and digest and left #19 and #20 alone. S3's run later built
+  that criterion, tests included.
+- **Steps in order.** Each step started only after the step before it had merged, in the poll
+  after the last sync that the merge called for (the checklist's tick, and once the rewrite of
+  #21). No start was held as `NotReady`, and the dispatcher logged no warning and no error in the
+  whole run: 61 lines, ten of them starts.
+- **The end.** The merge of a step's pull request closed its issue through `Closes #<n>`, the
+  next poll set `status:done` on it, and after the last one the factory posted the summary and
+  set `status:done` on the epic.
+
+What GitHub answered, for the list above:
+
+- An entry of the sub-issue listing is a full issue object, with `id`, `number`, `user`, `labels`,
+  `state`, `state_reason` and `body`.
+- The step issues carry `factory:step` from their creation: the label event follows the creation
+  by two seconds, as it does on an issue a person creates with a label in the same request.
+- Not exercised: an attach that answers 422, a parent with more sub-issues than GitHub allows, a
+  merge whose `merged_at` shows before `main` moves, an epic that creates a new app, and a run
+  still going when its pull request merges.
+
+What the run found:
+
+- **A flaky test of the app stops a document.** The app's check runs on a design pull request
+  too, and one web test of AirCase failed about one run in three. The fix run on the design
+  branch found the cause in nine minutes. It may commit documents only, so it ended `failed` with
+  the cause and a follow-up. A person filed the cause as
+  [#16](https://github.com/Marfusios/ai-apps/issues/16) with `factory:fix`, and thirteen minutes
+  later the factory had [#17](https://github.com/Marfusios/ai-apps/pull/17), a fix in the test.
+  No check failed after it merged.
+- **A retry with nothing to fix.** The person ran the failed check again, it passed, and
+  `/factory retry` then started a fix run that was given no failed check. It ran the app's check
+  itself, met the same flaky test in its own container and failed again. The retry of a fix run
+  now reads the head's checks first: a failed one starts the run, passed ones hand the pull
+  request over, and unfinished ones are waited for
+  ([plan 3's table](03-checks-and-review.md#how-a-pull-request-moves)). This change came with
+  this section.
+- **The settle wait also follows a run that ended just before the merge.** The design was merged
+  69 seconds after its last fix run was published, and the plan started nine minutes later. The
+  plan was merged four minutes after its revise run, and the split followed six minutes later. A
+  fix or revise run comments on its pull request, the epic no longer reads a merged pull request,
+  and so the job counts as settling for the whole ten minutes. The known limit above is reworded
+  for it. A job of an earlier phase could be left out of that wait; it is a follow-up, because the
+  wait also covers a usage limit that such a run may have ended with.
+- **One slot, in practice.** The small change #16 started while the epic waited for a person, the
+  epic's retry showed `status:queued` behind it, and it started in the poll after that run was
+  published.
+- **A command must be the comment's first characters.** One `/factory revise` was posted from a
+  shell that rewrote the leading slash into a path. The factory ignored it, as it must, and
+  handed the pull request over. Post commands from the web page or from a file.
+- **The log.** A sync of one write was logged as "1 writes"; it now says "1 write".
+
+Follow-ups the run leaves, besides the three the agent reported on its pull requests:
+
+- Leave a job of an earlier phase out of the settle wait, with another guard for a usage limit.
+- Decide whether a pull request that changes only an app's documents needs the app's whole check:
+  it costs three minutes on each design and plan, and it ties a document to the app's tests.
+- Give the review a key of an organisation that allows Codex, or another second model.
