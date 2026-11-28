@@ -15,9 +15,9 @@ checked out at the pull request's head, `$FACTORY_BASE_SHA`. `<app>` below is `a
 `round` in `job.json` says which automated fix round this is, from 1 to `max_fix_rounds` in
 `factory/config.toml` (3). The factory starts a fix run after each finished run whose checks
 failed, and when they still fail after the last round it stops and asks a person; a person's
-answer or `/factory retry` starts again at round 1. A round above 1 means the last fix run did not
-make the checks pass: read the factory's earlier run comments in `context.md` first, and do not
-try the same fix again.
+answer or `/factory retry` starts again at round 1 (a retry only while a check still fails). A
+round above 1 means the last fix run did not make the checks pass: read the factory's earlier
+run comments in `context.md` first, and do not try the same fix again.
 
 `$FACTORY_JOB_DIR/context.md` holds the issue, the comments, and after them these sections, each
 under a heading the dispatcher writes:
@@ -101,13 +101,15 @@ return depends on what is left to do:
   shows the cause, what you ran and what you saw. A `done` here would leave the head unchanged and
   only start the next round on the same failure.
 - Nothing is failing: `context.md` lists no failed check and no review finding, or the checks pass
-  when you run them and nothing in the context points at a defect. A person may have rerun a flaky
-  check and commented `/factory retry`, or the run may resume after a question or the usage
-  limit. Return `done` with no commit, and say in the summary that every check passes and what you
-  ran to see it.
+  when you run them and nothing in the context points at a defect. The checks may have passed
+  since the run was asked for: a person reran a flaky check before answering your question, or
+  while the usage limit was open. Return `done` with no commit, and say in the summary that every
+  check passes and what you ran to see it.
 
 After a `failed` run, a person reruns the check if it was a temporary fault, then comments
-`/factory retry`. A review or `/factory revise` also starts a run, and a rerun alone starts none.
+`/factory retry`. The factory then reads the head's checks: once they have passed it hands the
+pull request over without a run, and while one still fails it starts a fix run at round 1. A
+review or `/factory revise` also starts a run, and a rerun alone starts none.
 
 ## Verify and write the result
 

@@ -114,7 +114,8 @@ class SyncSteps:
     writes: tuple[epics.Write, ...]
 
     def describe(self) -> str:
-        return f"issue #{self.issue}: sync the step issues with the plan ({len(self.writes)} writes)"
+        count = len(self.writes)
+        return f"issue #{self.issue}: sync the step issues with the plan ({count} write{'' if count == 1 else 's'})"
 
 
 @dataclass(frozen=True)
@@ -594,13 +595,6 @@ def _answer_to_a_question(situation: _Situation) -> _Start | None:
     return None
 
 
-def _retry_after_a_failure(situation: _Situation) -> _Start | None:
-    stage = _stage_to_restart(situation.marker)
-    if stage is not None and situation.marker.outcome in RETRYABLE and any(map(is_retry, _trusted_comments(situation))):
-        return _start_again(stage, situation.unit)
-    return None
-
-
 def _review_asks_for_changes(situation: _Situation) -> _Start | None:
     """A trusted person's review that no revise run has been started for."""
     since = _newest_revise_job(situation.issue, situation.bot)
@@ -657,7 +651,8 @@ def _handed_over(situation: _Situation) -> bool:
 
 
 def _hand_off(situation: _Situation) -> list[Action] | None:
-    """A finished run whose head passes its checks is handed over once, draft or not.
+    """A head that passes its checks is handed over once, draft or not: after a finished run, and after a retry of
+    a fix run that finds nothing to fix.
 
     After a revise round the person is asked to look again, and a hand-off interrupted before its comment is done
     again. A run that ended without moving a head already handed over changes nothing for the person. A failing
@@ -668,13 +663,49 @@ def _hand_off(situation: _Situation) -> list[Action] | None:
     return None
 
 
-# The order of the table. A person's asks come before a usage limit's resumption and before the checks.
+def _retried_stage(situation: _Situation) -> str | None:
+    """The stage a trusted `/factory retry` after a failure asks to start again, None without such a retry."""
+    stage = _stage_to_restart(situation.marker)
+    retried = situation.marker.outcome in RETRYABLE and any(map(is_retry, _trusted_comments(situation)))
+    return stage if retried else None
+
+
+def _head_has_a_failed_check(situation: _Situation) -> bool:
+    """What a fix run needs: it is given the failed checks of the head, and has nothing to do without one."""
+    return _checks(situation) == "failed"
+
+
+def _retry_after_a_failure(situation: _Situation) -> _Start | None:
+    """A trusted `/factory retry` starts the failed stage again: a revise run always, a fix run for a failed check."""
+    stage = _retried_stage(situation)
+    if stage is None or (stage == "fix" and not _head_has_a_failed_check(situation)):
+        return None
+    return _start_again(stage, situation.unit)
+
+
+def _retry_with_nothing_to_fix(situation: _Situation) -> list[Action] | None:
+    """A retry of a fix run whose head has no failed check starts no run and shows the working status.
+
+    The usual case: a person ran a flaky check again. Once the checks have passed, the pull request is handed over
+    as after a finished run, and the hand-off's marker ends the retry. Until then the issue waits: while the checks
+    are running, while one of them stays unfinished (a cancelled check reads as pending), beside a failing verdict,
+    and for a head that was handed over before. The retry stays in force while it waits, so a check that fails
+    later, also on a head a person pushed meanwhile, starts the fix run the retry asked for.
+    """
+    if _retried_stage(situation) != "fix" or _head_has_a_failed_check(situation):
+        return None
+    return [*_status(situation.issue, situation.unit.working), *(_hand_off(situation) or [])]
+
+
+# The order of the table. A person's asks come before a usage limit's resumption and before the checks, and a retry
+# that finds nothing to fix comes after every ask that starts a run.
 ASKED_ROWS: tuple[PullRequestRow, ...] = (
     _answer_to_a_question, _retry_after_a_failure, _review_asks_for_changes, _revise_command,
-    _resume_after_a_usage_limit, _waiting_for_a_person,
+    _resume_after_a_usage_limit, _retry_with_nothing_to_fix, _waiting_for_a_person,
 )
 # The rows about the checks apply only when the marker is a run that ended `done`: after any other marker (a question,
-# a failure, the hand-off) the checks start no run and hand nothing over.
+# a failure, the hand-off) the checks start no run and hand nothing over. The one exception is above: a person's retry
+# of a fix run reads the checks too.
 CHECK_ROWS: tuple[PullRequestRow, ...] = (_fix_failed_checks, _give_up_on_failed_checks, _hand_off)
 
 

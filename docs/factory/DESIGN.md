@@ -274,7 +274,7 @@ too vague, or in need of a decision, it returns questions instead and the issue 
 | --- | --- |
 | A submitted review that requests changes or leaves comments | One revise run covering every review not answered yet. |
 | `/factory revise <instruction>` as the first line of a pull request comment | One revise run. The instruction is the rest of that line and every line below it. |
-| `/factory retry` | Rerun the last failed stage; a fix run starts again at round 1. |
+| `/factory retry` | Rerun the last failed stage; a fix run starts again at round 1. A fix run starts only while a check of the head fails. After a failed fix run or the used-up fix rounds, when the checks have passed since, no run starts and the pull request is handed over; while they are running, the factory waits for them. |
 | A reply after a run's questions | The run resumes with the answer. |
 | Approve and merge | The next stage starts. |
 | A merged change to `PLAN.md` | The split follows it (section 6.2). |
@@ -797,9 +797,9 @@ Three rules hold for any host that is shared with other software:
 
 ## 14. Build order
 
-Steps 0 to 4 are built. Step 4, the epic pipeline, is built and tested offline; its first
-live run against GitHub, a rehearsal on one small epic, comes before any real use. The
-rehearsal of step 4 is next; step 5 is later.
+Steps 0 to 4 are built and running. Step 4, the epic pipeline, had its first live run on
+2026-11-28, a rehearsal on one small epic; what it showed is in
+[the plan of step 4](plans/04-epic-pipeline.md#from-the-rehearsal). Step 5 is later.
 
 0. **Public-readiness review**, then the owner makes the repository public (section 8).
 1. **Harness.** `AGENTS.md`, per-app files, skills, subagents, hooks, issue forms, pull

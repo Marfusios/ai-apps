@@ -369,9 +369,8 @@ class ContractTests(unittest.TestCase):
                 self.assertIn(f"`{skill}`", row)
         runner = " ".join(text.partition("\n## For the runner and the dispatcher\n")[2].split())
         self.assertIn("The dispatcher starts runs of all six stages", runner)
-        self.assertIn("first live run", runner)
-        self.assertIn("built and tested offline", runner)
-        self.assertIn("a rehearsal on one small epic", runner)
+        self.assertIn("have all run live", runner)
+        self.assertNotIn("tested offline", runner)
 
     def test_the_contract_names_every_key_of_the_job_file(self) -> None:
         text = CONTRACT.read_text(encoding="utf-8")

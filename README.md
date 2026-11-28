@@ -13,8 +13,8 @@ keyword search and an AI evidence search.
 | --- | --- | --- |
 | Agent harness | The instructions, skills, subagents and hooks every agent session loads, with the issue forms, labels and GitHub rulesets | Built |
 | Small-change track | A trusted person labels an issue `factory:fix`; the factory answers with a draft pull request or with questions | Built and running |
-| Checks and review | Per-app checks in CI, a second-model review of every pull request, automatic fix rounds, the hand-off from draft to ready, revise runs from a person's review | Built |
-| Epic track | A design pull request, a plan pull request, then one step issue and one pull request per plan step, and a summary | Built and tested offline; its first live run, a rehearsal, is next |
+| Checks and review | Per-app checks in CI, a second-model review of every pull request, automatic fix rounds, the hand-off from draft to ready, revise runs from a person's review | Built and running. The second-model review itself says "could not run" on this repository until its OpenAI key is one that allows Codex |
+| Epic track | A design pull request, a plan pull request, then one step issue and one pull request per plan step, and a summary | Built and running |
 | Service containers, sandbox deployment | Temporary databases for an app's tests; a deployment where a person can try a change | Not built: later |
 
 ## How it fits together
@@ -75,15 +75,18 @@ offline, and `--dry-run` prints what one poll would do.
 
 ## See it work
 
-Two issues the factory handled on AirCase, with everything it did on the record:
+Four issues the factory handled on AirCase, with everything it did on the record:
 
 | Issue | What happened | Result |
 | --- | --- | --- |
 | [#5](https://github.com/Marfusios/ai-apps/issues/5): a document named a developer's terminal session | One run of 21 minutes. The bot opened a draft pull request with one commit and reported two problems it noticed on the way. | [Pull request #6](https://github.com/Marfusios/ai-apps/pull/6), merged |
 | [#7](https://github.com/Marfusios/ai-apps/issues/7): add a linter to AirCase | The first run stopped after six minutes with a question: the linter the issue asked for cannot parse the app's TypeScript version. A person answered on the issue, and the second run delivered the change in 25 minutes, with about 140 findings fixed or annotated and six follow-ups. | [Pull request #8](https://github.com/Marfusios/ai-apps/pull/8), merged |
+| [#16](https://github.com/Marfusios/ai-apps/issues/16): a web test failed about one run in three | The factory found this one itself. A fix run on a design pull request traced a failed check to a test that leaks a request into the next test, and said so, because a design branch may hold documents only. A person filed the cause as an issue, and one run of 13 minutes fixed the test. | [Pull request #17](https://github.com/Marfusios/ai-apps/pull/17), merged |
+| [#14](https://github.com/Marfusios/ai-apps/issues/14): an epic, copy a case reference for lesson material | The first epic. A design in 8 minutes and a plan in 3, each its own pull request and each revised once on a person's word: a `/factory revise` comment on the design, a review thread on the plan. The merged plan became three step issues, built one at a time in about 15 minutes each. A person changed the plan in between, and the step not yet started followed it. From the label to the summary: 2 hours 35 minutes. | Pull requests [#15](https://github.com/Marfusios/ai-apps/pull/15) (design), [#18](https://github.com/Marfusios/ai-apps/pull/18) (plan), [#22](https://github.com/Marfusios/ai-apps/pull/22), [#24](https://github.com/Marfusios/ai-apps/pull/24) and [#25](https://github.com/Marfusios/ai-apps/pull/25) (steps), all merged |
 
 Each issue shows the run comments the bot posted: the stage, the outcome, the duration, the model,
-the agent's summary and its questions or follow-ups.
+the agent's summary and its questions or follow-ups. What the first epic showed and what it
+changed in the factory is in [the plan of the epic track](docs/factory/plans/04-epic-pipeline.md#from-the-rehearsal).
 
 ## How work flows
 
@@ -101,7 +104,7 @@ counts only when a trusted person applied it, meaning a GitHub login listed in
 | Pull requests | One | One for the design, one for the plan, one per step |
 | A person | Applies the label, answers questions, reviews and merges | Applies the label, answers questions, reviews and merges the design, the plan and each step, and closes the epic |
 | Stage skills | `factory-fix-issue` makes the change; `factory-fix` fixes failed checks and review findings on its pull request; `factory-revise` answers a person's review | `factory-design`, `factory-plan`, `factory-implement`; `factory-fix` and `factory-revise` on each of their pull requests |
-| Status | Built and running | Built and tested offline; its first live run is next |
+| Status | Built and running | Built and running |
 
 ### Small change (`factory:fix`): built
 
@@ -222,7 +225,7 @@ All steering happens on GitHub:
 | --- | --- |
 | A trusted person applies `factory:fix` | Starts a small-change run |
 | A trusted person replies after the agent's questions | The next run starts, with the reply in its context |
-| A trusted person comments `/factory retry` | Runs again after a failure, a timeout, a refused job, a rejected result, used-up fix rounds, or a pull request closed without merging |
+| A trusted person comments `/factory retry` | Runs again after a failure, a timeout, a refused job, a rejected result, used-up fix rounds, or a pull request closed without merging. A fix run starts only while a check still fails: once the checks have passed, the pull request is handed over instead |
 | A trusted person writes a line `app: <name>` | Picks the app the run works on |
 | A trusted person submits a review that requests changes or leaves comments | One revise run that answers every thread of the review |
 | A trusted person comments `/factory revise <instruction>` | One revise run that carries out the instruction |
@@ -232,12 +235,11 @@ All steering happens on GitHub:
 | A person merges a change to an epic's `PLAN.md` | The step issues follow it: new steps get issues, steps not started are rewritten or closed, and a step in progress gets a notice |
 | A person removes `factory:step` from a step issue, or closes it | The person takes the step over, or drops it |
 
-### Epic (`factory:epic`): built, first live run next
+### Epic (`factory:epic`): built
 
 Large work is split before code is written. An epic becomes a design, then a plan, then one pull
 request per plan step, and a person merges each one before the next stage starts. The epic track
-is built and tested offline; it has not run against GitHub yet, and its first live run is a
-rehearsal on one small AirCase epic.
+is built and running: its first live run was a small AirCase epic, [#14](https://github.com/Marfusios/ai-apps/issues/14).
 
 ```mermaid
 flowchart TD

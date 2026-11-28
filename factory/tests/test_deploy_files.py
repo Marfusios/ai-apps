@@ -261,9 +261,11 @@ class HostGuideTests(unittest.TestCase):
         self.assertTrue(secrets and variables)
         self.assert_says(self.section(5), *(f"`{name}`" for name in (*secrets, *variables)))
 
-    def test_what_is_built_says_the_epic_pipeline_is_built_and_has_not_run_live_yet(self):
+    def test_what_is_built_says_the_epic_pipeline_is_built_and_has_run_live(self):
         part = self.text.partition("## What is built and what is not\n")[2].partition("\n## ")[0]
-        self.assert_says(part, "`factory:epic`", "built and tested offline", "first live run")
+        self.assert_says(part, "`factory:epic`", "built and running", "first live run was",
+                         "plans/04-epic-pipeline.md#from-the-rehearsal")
+        self.assertNotIn("has not run against GitHub", part)
         self.assertNotIn("starts nothing", part)
 
     def test_the_operating_section_names_every_label_of_the_configuration(self):
@@ -332,12 +334,13 @@ class HostGuideTests(unittest.TestCase):
         limits = flowing(self.epics().partition("#### Known limits\n")[2])
         for words in ("more than a thousand comments", "holds every start in the factory",
                       "keeps the factory's one start slot", "can still change its epic's `PLAN.md`",
-                      "is not posted a second time"):
+                      "is not posted a second time", "has run one live epic", "tested offline only",
+                      "up to ten minutes after a merge"):
             with self.subTest(words=words):
                 self.assertIn(words, limits)
         head = flowing(self.epics().partition("\n#### ")[0])
-        self.assertIn("the epic track is built and tested offline", head)
-        self.assertIn("its first live run is the rehearsal", head)
+        self.assertIn("The first live epic went through every part below", head)
+        self.assertNotIn("tested offline", head)
 
 
 class DesignTests(unittest.TestCase):
@@ -392,13 +395,14 @@ class DesignTests(unittest.TestCase):
             with self.subTest(label=label.name):
                 self.assertIn(f"`{label.name}`", labels)
 
-    def test_the_build_order_marks_step_4_built_and_waiting_for_its_first_live_run(self):
+    def test_the_build_order_marks_step_4_built_and_run_live_once(self):
         order = flowing(self.section("14."))
-        self.assertIn("Steps 0 to 4 are built", order)
-        self.assertIn("first live run", order)
-        self.assertIn("The rehearsal of step 4 is next; step 5 is later.", order)
-        self.assertNotIn("Step 5 is next", order)
-        self.assertNotIn("Steps 4 and 5 are next", order)
+        self.assertIn("Steps 0 to 4 are built and running", order)
+        self.assertIn("had its first live run", order)
+        self.assertIn("plans/04-epic-pipeline.md#from-the-rehearsal", order)
+        self.assertIn("Step 5 is later.", order)
+        self.assertNotIn("is next", order)
+        self.assertNotIn("are next", order)
 
     def test_closing_a_step_issue_makes_a_dependent_wait_only_when_its_pull_request_did_not_merge(self):
         (row,) = [line for line in self.text.splitlines() if line.startswith("| Closing a step issue |")]
@@ -441,9 +445,10 @@ class ReadmeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.text = read(README)
 
-    def test_the_status_table_shows_the_epic_track_built_and_waiting_for_its_first_live_run(self):
+    def test_the_status_table_shows_the_epic_track_built_and_running(self):
         (row,) = [line for line in self.text.splitlines() if line.startswith("| Epic track |")]
-        self.assertIn("first live run", row)
+        self.assertIn("| Built and running |", row)
+        self.assertNotIn("first live run", row)
         self.assertNotIn("Not built", row)
 
     def test_the_epic_section_describes_the_flow_as_built(self):
