@@ -1,6 +1,7 @@
 """Tests for the dispatcher program: a real spool and git repositories, an in-memory GitHub and a fixed clock."""
 
 import contextlib
+import dataclasses
 import io
 import json
 import logging
@@ -13,13 +14,15 @@ from pathlib import Path
 from unittest import mock
 
 from factory import dispatcher as dispatcher_module
-from factory import gitops, jobs
+from factory import compose, gitops, jobs, plan
 from factory import config as factory_config
-from factory.decide import CloseJob, HandOff, PostNotice, PublishRun, SetStatus, StartJob
+from factory.decide import CloseJob, FinishEpic, HandOff, PostNotice, PublishRun, SetStatus, StartJob, SyncSteps
 from factory.dispatcher import Dispatcher, Settings, SettingsError, job_views, settings_from_env
 from factory.github_api import GitHubError, RateLimited
+from factory.gitops import GitError
 from factory.publish import Publisher
-from factory.snapshot import Bot, Check, Comment, Issue, PullRequest, Review, Snapshot
+from factory.snapshot import Bot, Check, Comment, EpicState, Issue, PullRequest, Review, Snapshot, step_link
+from factory.split import Splitter, SyncResult
 from factory.spool import Spool, SpoolError, new_job_id
 from factory.tests.fakes import FakeGitHub
 from factory.tests.gitrepo import Repo
@@ -157,6 +160,32 @@ class JobViewsTest(unittest.TestCase):
     def test_a_request_for_another_issue_than_its_job_is_unreadable(self):
         job = new_job_id("fix_issue", 12, NOW)
         record = jobs.request_file(job_id=job, stage="fix_issue", app="demo", branch="factory/fix-13",
+                                   base_sha="a" * 40, repository=REPOSITORY, config=CONFIG, bot=BOT)
+        self.spool.submit(job, {"request.json": json.dumps(record).encode()})
+        self.assertEqual(job_views(self.spool, NOW), [])
+        self.assertEqual(self.spool.read_job_json(job, "closed.json")["reason"], "unreadable request")
+
+    def test_a_request_on_any_work_branch_of_the_jobs_issue_is_read_back_to_it(self):
+        for stage, kind in (("design", "design"), ("plan", "plan"), ("step", "step"), ("fix", "step"), ("revise", "plan")):
+            with self.subTest(stage=stage, kind=kind):
+                job = new_job_id(stage, 22, NOW)
+                record = jobs.request_file(job_id=job, stage=stage, app="demo", branch=f"factory/{kind}-22",
+                                           base_sha="a" * 40, repository=REPOSITORY, config=CONFIG, bot=BOT)
+                self.spool.submit(job, {"request.json": json.dumps(record).encode()})
+                self.assertEqual([(v.job_id, v.issue) for v in job_views(self.spool, NOW) if v.job_id == job],
+                                 [(job, 22)])
+
+    def test_a_request_on_a_work_branch_of_another_issue_is_unreadable(self):
+        job = new_job_id("step", 22, NOW)
+        record = jobs.request_file(job_id=job, stage="step", app="demo", branch="factory/step-23",
+                                   base_sha="a" * 40, repository=REPOSITORY, config=CONFIG, bot=BOT)
+        self.spool.submit(job, {"request.json": json.dumps(record).encode()})
+        self.assertEqual(job_views(self.spool, NOW), [])
+        self.assertEqual(self.spool.read_job_json(job, "closed.json")["reason"], "unreadable request")
+
+    def test_a_job_id_naming_issue_zero_is_unreadable_and_does_not_stop_the_listing(self):
+        job = new_job_id("fix_issue", 0, NOW)
+        record = jobs.request_file(job_id=job, stage="fix_issue", app="demo", branch="factory/fix-1",
                                    base_sha="a" * 40, repository=REPOSITORY, config=CONFIG, bot=BOT)
         self.spool.submit(job, {"request.json": json.dumps(record).encode()})
         self.assertEqual(job_views(self.spool, NOW), [])
@@ -1031,6 +1060,688 @@ class PublishTest(DispatcherTestCase):
             self.dispatcher.tick()
         self.assertEqual(len(self.calls_to("POST", f"{other}/issues/13/comments")), 1)
         self.assertEqual(self.spool.state(job), "finished")
+
+
+# An epic's runs ----------------------------------------------------------------------------------------------------
+
+EPIC = 12
+EPIC_DIRECTORY = f"apps/demo/docs/epics/{EPIC}-search"
+PULLS = f"https://github.com/{REPOSITORY}/pull/"
+DESIGN_MERGED_AT = "2026-01-01T10:30:00Z"
+PLAN_MERGED_AT = "2026-01-01T10:45:00Z"
+STEP_LABEL = "factory:step"
+EPIC_FORM = "### App\n\ndemo\n"
+NO_MAIN_LINE = "the head of main is unknown, so the epics that need their documents wait"
+LACKS_MAIN_LINE = "the mirror lacks the head of main, so the epics that need their documents wait"
+FETCH_LINE = "the mirror could not be fetched, so the epics that need their documents wait"
+
+
+def plan_text(*step_ids: str, criterion: str = "It works.") -> str:
+    """A valid plan: each step depends on the one before it."""
+    lines = ["# Plan: Search", "", f"Epic: #{EPIC}", "", "## Overview", "", "The overview.", ""]
+    for index, step_id in enumerate(step_ids or ("S1", "S2")):
+        depends = "none" if index == 0 else f"S{index}"
+        lines += [f"## {step_id}: Build {step_id}", "", f"- **Depends on:** {depends}", "- **Risk:** low",
+                  "- **Scope:** apps/demo", "", "### Acceptance criteria", "", f"- {criterion}", "", "### Verification",
+                  "", "- `make check`", ""]
+    return "\n".join(lines)
+
+
+def merged_pull(number: int, sha: str, at: str = DESIGN_MERGED_AT, branch: str = "") -> PullRequest:
+    return PullRequest(number, False, True, f"{PULLS}{number}", merged_at=at, merge_commit_sha=sha, branch=branch)
+
+
+def open_pull(branch: str, head: str, number: int = 7) -> PullRequest:
+    return PullRequest(number, True, False, f"{PULLS}{number}", head_sha=head, node_id="PR_node", branch=branch)
+
+
+def run_marker(stage: str = "step", issue: int = 22, outcome: str = "failed", id: int = 90) -> Comment:
+    body = compose.run_comment(job_id=f"20260101T000000Z-{stage}-{issue}-0a1b2c3d", stage=stage, outcome=outcome,
+                               duration_seconds=60, model="opus")
+    return Comment(id, BOT.login, BOT.user_id, "2026-01-01T11:00:00Z", body)
+
+
+class EpicTestCase(DispatcherTestCase):
+    """An epic whose design and plan are merged on `main` of the upstream, and the snapshot a poll would hand in."""
+
+    def setUp(self):
+        super().setUp()
+        self.design_merge = self.upstream.commit({f"{EPIC_DIRECTORY}/DESIGN.md": "# Design\n"})
+        self.plan_merge = self.upstream.commit({f"{EPIC_DIRECTORY}/PLAN.md": plan_text()})
+        self.set_main(self.plan_merge)
+
+    def set_main(self, sha: str) -> None:
+        self.main = sha
+        self.github.answers[key(f"{self.github.repo}/git/ref/heads/main", {})] = {"object": {"sha": sha}}
+
+    def commit_on_main(self, files: dict) -> str:
+        sha = self.upstream.commit(files)
+        self.set_main(sha)
+        return sha
+
+    def branch(self, name: str, files: dict, start: str | None = None) -> str:
+        """A work branch in the upstream with one commit on top of `start` (main), `main` itself left where it was."""
+        self.upstream.switch(name, start or self.main)
+        head = self.upstream.commit(files)
+        self.upstream.switch("main", self.main)
+        return head
+
+    def epic(self, *, design: PullRequest | None = None, plan_pull: PullRequest | None = None,
+             pull: PullRequest | None = None, steps: tuple[int, ...] = (), comments: tuple[Comment, ...] = (),
+             number: int = EPIC, body: str = EPIC_FORM, trigger: str | None = TRUSTED) -> Issue:
+        return Issue(number, "Search", body, TRUSTED, True, ("factory:epic",), trigger, comments, pull, kind="epic",
+                     epic=EpicState(design, plan_pull, steps))
+
+    def steps_epic(self, **fields) -> Issue:
+        shown = {"design": merged_pull(5, self.design_merge, branch="factory/design-12"),
+                 "plan_pull": merged_pull(6, self.plan_merge, PLAN_MERGED_AT, "factory/plan-12"), "steps": (21, 22)}
+        return self.epic(**{**shown, **fields})
+
+    def step_issue(self, number: int, step_id: str, text: str | None = None, *, open: bool = True,
+                   pull: PullRequest | None = None, comments: tuple[Comment, ...] = ()) -> Issue:
+        parsed = plan.parse(text or plan_text(), epic=EPIC)
+        step = parsed.step(step_id)
+        body = compose.step_body(step, epic=EPIC, repository=REPOSITORY, plan_path=f"{EPIC_DIRECTORY}/PLAN.md")
+        return Issue(number, compose.step_title(step), body, BOT.login, open, (STEP_LABEL,),
+                     TRUSTED if open else None, comments, pull, kind="step", author_id=BOT.user_id,
+                     step=step_link(body, BOT.user_id, BOT))
+
+    def snap(self, *issues: Issue, main: str | None = None, apps: tuple[str, ...] = ("demo",)) -> Snapshot:
+        return Snapshot(tuple(issues), False, apps, self.main if main is None else main, REPOSITORY)
+
+    def tick(self, current: Snapshot, *actions, dry_run: bool = False) -> list:
+        """One tick over the snapshot; with actions given they stand for the decision, else `decide` runs for real."""
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(dispatcher_module.snapshot, "fetch", return_value=current))
+            if actions:
+                stack.enter_context(mock.patch.object(dispatcher_module, "decide", return_value=list(actions)))
+            return self.dispatcher.tick(dry_run=dry_run)
+
+    def started(self, current: Snapshot, action) -> str:
+        before = set(self.spool.job_ids())
+        self.tick(current, action)
+        (job,) = set(self.spool.job_ids()) - before
+        return job
+
+    def job_record(self, job: str) -> dict:
+        return json.loads(self.spool.job_file(job, "job.json").read_text())
+
+    def context_of(self, job: str) -> str:
+        return self.spool.job_file(job, "context.md").read_text(encoding="utf-8")
+
+    def assert_fails_without_a_job(self, current: Snapshot, action, error: str) -> None:
+        with self.assertLogs("factory.dispatcher", "ERROR") as logged:
+            self.tick(current, action)
+        self.assertEqual(self.spool.job_ids(), [])
+        self.assertEqual(logged.output, [f"ERROR:factory.dispatcher:{action.describe()} failed: {error}"])
+
+
+class DesignAndPlanRunsTest(EpicTestCase):
+    def test_a_fresh_epic_leads_to_a_design_job_on_its_branch_from_main(self):
+        actions = self.tick(self.snap(self.epic()))
+        self.assertIn(StartJob(EPIC, "demo", "design"), actions)
+        job = self.only_job()
+        request = self.spool.request(job)
+        self.assertEqual((request["stage"], request["skill"], request["branch"], request["base_sha"]),
+                         ("design", "factory-design", "factory/design-12", self.main))
+        self.assertEqual((request["epic"], request["step_id"], request["pull_request"]), (EPIC, "", 0))
+        record = self.job_record(job)
+        self.assertEqual((record["epic"], record["step_id"], record["branch"], record["plan_base"]),
+                         (EPIC, "", "factory/design-12", ""))
+        self.assertIn("# Issue #12: Search\n\n### App\n\ndemo", self.context_of(job))
+        self.assertIn("status:design", self.github.posted(f"{self.github.repo}/issues/12/labels")["labels"])
+
+    def test_a_design_run_for_an_app_that_does_not_exist_yet_starts_from_main(self):
+        epic = self.epic(body="### App\n\nbrand-new\n")
+        self.assertIn(StartJob(EPIC, "brand-new", "design"), self.tick(self.snap(epic)))
+        self.assertEqual(self.spool.request(self.only_job())["app"], "brand-new")
+
+    def test_a_design_run_starts_from_the_snapshots_main_even_when_the_mirror_has_moved_on(self):
+        self.commit_on_main({"later.txt": "after the poll\n"})
+        job = self.started(self.snap(self.epic(), main=self.plan_merge), StartJob(EPIC, "demo", "design"))
+        self.assertEqual(self.spool.request(job)["base_sha"], self.plan_merge)
+        self.assertEqual(self.git.mirror_requests, [(f"https://github.com/{REPOSITORY}.git", TOKEN)])
+
+    def test_a_design_run_goes_on_from_the_head_of_its_branch_when_it_exists(self):
+        kept = self.branch("factory/design-12", {f"{EPIC_DIRECTORY}/notes.md": "kept\n"})
+        job = self.started(self.snap(self.epic()), StartJob(EPIC, "demo", "design"))
+        self.assertEqual(self.spool.request(job)["base_sha"], kept)
+        self.assertEqual(self.job_record(job)["base_sha"], kept)
+
+    def test_a_start_whose_main_the_mirror_does_not_hold_starts_nothing(self):
+        for main in ("c" * 40, ""):
+            with self.subTest(main=main):
+                self.assert_fails_without_a_job(self.snap(self.epic(), main=main),
+                                                StartJob(EPIC, "demo", "design"), "NotReady")
+
+    def test_a_merged_design_leads_to_a_plan_job_whose_context_names_the_design(self):
+        epic = self.epic(design=merged_pull(5, self.design_merge, branch="factory/design-12"))
+        actions = self.tick(self.snap(epic))
+        self.assertIn(StartJob(EPIC, "demo", "plan"), actions)
+        job = self.only_job()
+        request = self.spool.request(job)
+        self.assertEqual((request["stage"], request["branch"], request["base_sha"], request["epic"],
+                          request["step_id"]), ("plan", "factory/plan-12", self.main, EPIC, ""))
+        self.assertEqual(self.job_record(job)["plan_base"], self.main)
+        self.assertIn(f"## Merged design\n\n> The merged design of this epic is {EPIC_DIRECTORY}/DESIGN.md on main "
+                      f"at commit {self.main}.", self.context_of(job))
+
+    def test_a_plan_run_is_told_when_the_base_holds_no_design_directory(self):
+        epic = self.epic(design=merged_pull(5, ""))
+        job = self.started(self.snap(epic, main=self.base), StartJob(EPIC, "demo", "plan"))
+        self.assertIn(f"> No merged DESIGN.md for this epic was found on main at commit {self.base}.",
+                      self.context_of(job))
+
+    def test_a_plan_run_goes_on_from_its_branch_and_still_judges_the_plan_against_main(self):
+        kept = self.branch("factory/plan-12", {f"{EPIC_DIRECTORY}/PLAN.md": plan_text("S1")})
+        epic = self.epic(design=merged_pull(5, self.design_merge))
+        job = self.started(self.snap(epic), StartJob(EPIC, "demo", "plan"))
+        self.assertEqual(self.spool.request(job)["base_sha"], kept)
+        self.assertEqual(self.job_record(job)["plan_base"], self.main)
+
+    def test_a_plan_run_does_not_start_before_the_designs_merge_is_in_its_base(self):
+        self.upstream.switch("side", self.base)
+        side = self.upstream.commit({"side.txt": "elsewhere\n"})
+        self.upstream.switch("main", self.main)
+        epic = self.epic(design=merged_pull(5, side))
+        self.assert_fails_without_a_job(self.snap(epic), StartJob(EPIC, "demo", "plan"), "NotReady")
+
+    def test_a_plan_run_needs_the_head_of_main_for_its_rules_of_change(self):
+        kept = self.branch("factory/plan-12", {f"{EPIC_DIRECTORY}/PLAN.md": plan_text("S1")})
+        self.assertNotEqual(kept, self.main)
+        epic = self.epic(design=merged_pull(5, self.design_merge))
+        self.assert_fails_without_a_job(self.snap(epic, main="c" * 40), StartJob(EPIC, "demo", "plan"), "NotReady")
+
+
+class StepRunsTest(EpicTestCase):
+    def setUp(self):
+        super().setUp()
+        self.first_merge = self.commit_on_main({"apps/demo/first.txt": "step one\n"})
+        self.first = self.step_issue(21, "S1", open=False, pull=merged_pull(31, self.first_merge, "2026-01-01T11:00:00Z"))
+        self.second = self.step_issue(22, "S2")
+        self.start = StartJob(22, "demo", "step")
+
+    def current(self, *step_issues: Issue, **fields) -> Snapshot:
+        return self.snap(self.steps_epic(**fields), *(step_issues or (self.first, self.second)))
+
+    def test_a_split_plan_leads_to_a_step_job_on_the_steps_branch_from_main(self):
+        epic = self.steps_epic(body=compose.with_checklist(EPIC_FORM, compose.checklist([
+            compose.ChecklistEntry("S1", "Build S1", 21, True), compose.ChecklistEntry("S2", "Build S2", 22, False)])))
+        actions = self.tick(self.snap(epic, self.first, self.second))
+        self.assertIn(self.start, actions)
+        request = self.spool.request(self.only_job())
+        self.assertEqual((request["stage"], request["skill"], request["branch"], request["base_sha"]),
+                         ("step", "factory-implement", "factory/step-22", self.main))
+        self.assertEqual((request["epic"], request["step_id"], request["pull_request"]), (EPIC, "S2", 0))
+
+    def test_a_step_job_holds_the_steps_text_the_overview_and_the_paths_and_names_the_step_in_job_json(self):
+        job = self.started(self.current(), self.start)
+        context = self.context_of(job)
+        self.assertTrue(context.startswith("# Step S2 of epic #12: Build S2\n\n"), context[:80])
+        self.assertIn(f"## Step S2 from {EPIC_DIRECTORY}/PLAN.md at {self.main}\n\n> ## S2: Build S2", context)
+        self.assertIn("> - **Depends on:** S1", context)
+        self.assertIn("> - It works.", context)
+        self.assertIn("## Plan overview\n\n> The overview.", context)
+        self.assertIn(f"> Design: {EPIC_DIRECTORY}/DESIGN.md\n> Plan: {EPIC_DIRECTORY}/PLAN.md", context)
+        record = self.job_record(job)
+        self.assertEqual((record["epic"], record["step_id"], record["issue"], record["plan_base"], record["branch"]),
+                         (EPIC, "S2", {"number": 22, "title": "S2: Build S2"}, "", "factory/step-22"))
+
+    def test_a_step_starts_from_the_snapshots_main_and_reads_the_plan_at_that_commit(self):
+        self.commit_on_main({f"{EPIC_DIRECTORY}/PLAN.md": plan_text(criterion="Rewritten after the poll.")})
+        job = self.started(self.snap(self.steps_epic(), self.first, self.second, main=self.first_merge), self.start)
+        self.assertEqual(self.spool.request(job)["base_sha"], self.first_merge)
+        self.assertIn("> - It works.", self.context_of(job))
+        self.assertNotIn("Rewritten", self.context_of(job))
+
+    def test_a_step_whose_text_changed_on_main_after_the_poll_starts_nothing(self):
+        stale = self.step_issue(22, "S2", plan_text(criterion="What the issue was written from."))
+        self.assert_fails_without_a_job(self.current(self.first, stale), self.start, "PlanChanged")
+
+    def test_a_restart_after_step_changed_builds_the_text_as_main_has_it_now(self):
+        stale = self.step_issue(22, "S2", plan_text(criterion="What the issue was written from."),
+                                comments=(run_marker(),))
+        job = self.started(self.current(self.first, stale), self.start)
+        context = self.context_of(job)
+        self.assertIn("> - It works.", context)
+        self.assertNotIn("written from", context)
+
+    def test_a_step_that_is_not_in_the_plan_on_main_starts_nothing_even_as_a_restart(self):
+        self.commit_on_main({f"{EPIC_DIRECTORY}/PLAN.md": plan_text("S1")})
+        for comments in ((), (run_marker(),)):
+            with self.subTest(restart=bool(comments)):
+                gone = self.step_issue(22, "S2", comments=comments)
+                self.assert_fails_without_a_job(self.current(self.first, gone), self.start, "PlanChanged")
+
+    def test_a_step_does_not_start_on_a_plan_that_is_not_usable(self):
+        self.commit_on_main({f"{EPIC_DIRECTORY}/PLAN.md": "# not a plan\n"})
+        self.assert_fails_without_a_job(self.current(), self.start, "PlanChanged")
+
+    def test_a_step_whose_dependency_merged_outside_the_base_starts_nothing(self):
+        self.upstream.switch("side", self.base)
+        side = self.upstream.commit({"side.txt": "elsewhere\n"})
+        self.upstream.switch("main", self.main)
+        apart = self.step_issue(21, "S1", open=False, pull=merged_pull(31, side, "2026-01-01T11:00:00Z"))
+        self.assert_fails_without_a_job(self.current(apart, self.second), self.start, "NotReady")
+
+    def test_a_dependency_whose_merge_commit_is_unknown_starts_nothing(self):
+        for pull in (merged_pull(31, ""), None, open_pull("factory/step-21", self.first_merge, 31)):
+            with self.subTest(pull=pull):
+                unknown = self.step_issue(21, "S1", open=False, pull=pull)
+                self.assert_fails_without_a_job(self.current(unknown, self.second), self.start, "NotReady")
+
+    def test_a_dependency_that_merged_after_the_snapshots_main_is_not_in_the_base_yet(self):
+        later = self.commit_on_main({"apps/demo/later.txt": "step one, merged after the poll\n"})
+        late = self.step_issue(21, "S1", open=False, pull=merged_pull(31, later, "2026-01-01T11:00:00Z"))
+        self.assert_fails_without_a_job(self.snap(self.steps_epic(), late, self.second, main=self.first_merge),
+                                        self.start, "NotReady")
+
+    def test_a_step_without_dependencies_needs_no_other_step(self):
+        job = self.started(self.snap(self.steps_epic(steps=(21,)), self.step_issue(21, "S1")), StartJob(21, "demo", "step"))
+        self.assertEqual(self.job_record(job)["step_id"], "S1")
+
+    def test_a_step_whose_branch_exists_goes_on_from_its_head_with_the_text_from_main(self):
+        kept = self.branch("factory/step-22", {"apps/demo/work.txt": "begun\n"})
+        job = self.started(self.current(), self.start)
+        self.assertEqual(self.spool.request(job)["base_sha"], kept)
+        self.assertIn(f"at {self.main}\n\n> ## S2: Build S2", self.context_of(job))
+
+    def test_a_step_whose_plan_is_not_visible_in_main_starts_nothing(self):
+        self.assert_fails_without_a_job(
+            self.snap(self.steps_epic(plan_pull=merged_pull(6, "", PLAN_MERGED_AT)), self.first, self.second),
+            self.start, "NotReady")
+
+    def test_a_step_issue_without_its_epic_in_the_snapshot_starts_nothing(self):
+        self.assert_fails_without_a_job(self.snap(self.first, self.second), self.start, "NotReady")
+
+    def pull_request_run(self, **pull_fields) -> tuple[Issue, str]:
+        """The step issue with an open pull request on its branch, and the head of the branch."""
+        kept = self.branch("factory/step-22", {"apps/demo/work.txt": "begun\n"})
+        pull = dataclasses.replace(open_pull("factory/step-22", kept, 41), **pull_fields)
+        return self.step_issue(22, "S2", pull=pull), kept
+
+    def test_a_fix_run_on_a_steps_pull_request_has_the_steps_lead_before_its_sections(self):
+        self.github.downloads[f"{self.github.repo}/actions/jobs/31/logs"] = "the build exploded\n"
+        issue, kept = self.pull_request_run(checks=(Check("unit", "failed", 31),))
+        job = self.started(self.snap(self.steps_epic(), self.first, issue), StartJob(22, "demo", "fix", 1))
+        request = self.spool.request(job)
+        self.assertEqual((request["stage"], request["branch"], request["base_sha"], request["pull_request"],
+                          request["epic"], request["step_id"], request["round"]),
+                         ("fix", "factory/step-22", kept, 41, EPIC, "S2", 1))
+        context = self.context_of(job)
+        self.assertTrue(context.startswith("# Step S2 of epic #12: Build S2\n\n"))
+        self.assertLess(context.index("## Step S2 from"), context.index("## Failed check: unit"))
+        self.assertIn("> the build exploded", context)
+        record = self.job_record(job)
+        self.assertEqual((record["epic"], record["step_id"], record["issue"]["title"]), (EPIC, "S2", "S2: Build S2"))
+
+    def test_a_revise_run_on_a_steps_pull_request_has_the_lead_and_the_instruction(self):
+        command = Comment(5, TRUSTED, 1, "2026-11-27T10:00:00Z", "/factory revise Use shorter names.")
+        issue, _ = self.pull_request_run()
+        issue = dataclasses.replace(issue, comments=(command,))
+        job = self.started(self.snap(self.steps_epic(), self.first, issue), StartJob(22, "demo", "revise"))
+        context = self.context_of(job)
+        self.assertTrue(context.startswith("# Step S2 of epic #12: Build S2\n\n"))
+        self.assertIn("## Instruction\n\n> Use shorter names.", context)
+        self.assertEqual(self.spool.request(job)["step_id"], "S2")
+
+    def test_a_pull_request_run_for_a_step_the_plan_no_longer_holds_gets_the_one_line_in_the_leads_place(self):
+        self.commit_on_main({f"{EPIC_DIRECTORY}/PLAN.md": plan_text("S1")})
+        issue, _ = self.pull_request_run()
+        job = self.started(self.snap(self.steps_epic(), self.first, issue), StartJob(22, "demo", "fix", 1))
+        context = self.context_of(job)
+        self.assertTrue(context.startswith("The plan on main no longer holds this step.\n\n## Comments"), context[:90])
+        self.assertNotIn("# Issue #", context)
+        self.assertEqual(self.job_record(job)["step_id"], "S2")
+
+    def test_a_pull_request_run_on_a_plan_that_is_not_visible_starts_nothing(self):
+        issue, _ = self.pull_request_run()
+        epic = self.steps_epic(plan_pull=merged_pull(6, "", PLAN_MERGED_AT))
+        self.assert_fails_without_a_job(self.snap(epic, self.first, issue), StartJob(22, "demo", "fix", 1), "NotReady")
+
+    def test_a_valueerror_from_building_the_steps_lead_is_a_failed_action_and_the_next_action_goes_on(self):
+        with mock.patch.object(jobs, "step_lead", side_effect=ValueError("a plan's words")), \
+                self.assertLogs("factory.dispatcher", "ERROR") as logged:
+            self.tick(self.current(), self.start, SetStatus(3, "status:queued", ()))
+        self.assertEqual(logged.output, [f"ERROR:factory.dispatcher:{self.start.describe()} failed: ValueError"])
+        self.assertEqual(self.spool.job_ids(), [])
+        self.assertEqual(self.calls_to("POST", f"{self.github.repo}/issues/3/labels"), [{"labels": ["status:queued"]}])
+
+
+class JobFilesTest(EpicTestCase):
+    """`job.json` and `request.json` name the epic and the step of every kind of run; `plan_base` only on a plan branch."""
+
+    def setUp(self):
+        super().setUp()
+        self.first_merge = self.commit_on_main({"apps/demo/first.txt": "step one\n"})
+        self.first = self.step_issue(21, "S1", open=False, pull=merged_pull(31, self.first_merge, "2026-01-01T11:00:00Z"))
+
+    def cases(self):
+        design_pr = open_pull("factory/design-12", self.branch("factory/design-12", {"d.md": "x\n"}))
+        plan_pr = open_pull("factory/plan-12", self.branch("factory/plan-12", {"p.md": "x\n"}))
+        step_pr = open_pull("factory/step-22", self.branch("factory/step-22", {"s.md": "x\n"}), 41)
+        merged_design = merged_pull(5, self.design_merge)
+        small = Issue(30, "Fix the greeting", "It says helo.", TRUSTED, True, ("factory:fix",), TRUSTED, (), None)
+        small_pr = Issue(30, "Fix the greeting", "It says helo.", TRUSTED, True, ("factory:fix",), TRUSTED, (),
+                         open_pull("factory/fix-30", self.branch("factory/fix-30", {"f.md": "x\n"})))
+        step = self.step_issue(22, "S2")
+        return (
+            ("fix_issue", self.snap(small), StartJob(30, "demo"), (0, "", "")),
+            ("design", self.snap(self.epic()), StartJob(EPIC, "demo", "design"), (EPIC, "", "")),
+            ("plan", self.snap(self.epic(design=merged_design)), StartJob(EPIC, "demo", "plan"), (EPIC, "", self.main)),
+            ("step", self.snap(self.steps_epic(), self.first, step), StartJob(22, "demo", "step"), (EPIC, "S2", "")),
+            ("fix of a small change", self.snap(small_pr), StartJob(30, "demo", "fix", 1), (0, "", "")),
+            ("fix on a design", self.snap(self.epic(pull=design_pr)), StartJob(EPIC, "demo", "fix", 1), (EPIC, "", "")),
+            ("revise on a design", self.snap(self.epic(pull=design_pr)), StartJob(EPIC, "demo", "revise"),
+             (EPIC, "", "")),
+            ("fix on a plan", self.snap(self.epic(design=merged_design, pull=plan_pr)),
+             StartJob(EPIC, "demo", "fix", 1), (EPIC, "", self.main)),
+            ("revise on a plan", self.snap(self.epic(design=merged_design, pull=plan_pr)),
+             StartJob(EPIC, "demo", "revise"), (EPIC, "", self.main)),
+            ("fix on a step", self.snap(self.steps_epic(), self.first, self.step_issue(22, "S2", pull=step_pr)),
+             StartJob(22, "demo", "fix", 1), (EPIC, "S2", "")),
+            ("revise on a step", self.snap(self.steps_epic(), self.first, self.step_issue(22, "S2", pull=step_pr)),
+             StartJob(22, "demo", "revise"), (EPIC, "S2", "")),
+        )
+
+    def test_every_kind_of_run_names_its_epic_and_step_and_only_a_plan_branch_names_the_plan_base(self):
+        for name, current, action, (epic, step_id, plan_base) in self.cases():
+            with self.subTest(name):
+                job = self.started(current, action)
+                request, record = self.spool.request(job), self.job_record(job)
+                self.assertEqual((request["epic"], request["step_id"]), (epic, step_id))
+                self.assertEqual((record["epic"], record["step_id"], record["plan_base"]), (epic, step_id, plan_base))
+                (view,) = [v for v in job_views(self.spool, self.now) if v.job_id == job]
+                self.assertEqual(view.epic, epic)
+
+    def test_a_plan_branch_without_a_head_of_main_the_mirror_holds_starts_nothing(self):
+        plan_pr = open_pull("factory/plan-12", self.branch("factory/plan-12", {"p.md": "x\n"}))
+        epic = self.epic(design=merged_pull(5, self.design_merge), pull=plan_pr)
+        for main in ("", "c" * 40):
+            with self.subTest(main=main):
+                self.assert_fails_without_a_job(self.snap(epic, main=main), StartJob(EPIC, "demo", "fix", 1), "NotReady")
+
+    def test_a_pull_request_of_an_epic_on_a_branch_that_is_not_its_own_starts_nothing(self):
+        other = open_pull("factory/design-13", self.branch("factory/design-13", {"d.md": "x\n"}))
+        self.assert_fails_without_a_job(self.snap(self.epic(pull=other)), StartJob(EPIC, "demo", "fix", 1), "ValueError")
+
+
+class DocumentsInTheTickTest(EpicTestCase):
+    """The tick reads an epic's documents from the mirror, fetching it only when it lacks `main`'s head."""
+
+    def decided(self, snap: Snapshot):
+        """Run a tick whose decision is empty and return the snapshot `decide` was given."""
+        with mock.patch.object(dispatcher_module.snapshot, "fetch", return_value=snap), \
+                mock.patch.object(dispatcher_module, "decide", return_value=[]) as decide:
+            self.dispatcher.tick()
+        return decide.call_args.args[0]
+
+    def test_the_mirror_is_fetched_once_when_it_lacks_the_head_of_main_and_the_documents_are_read(self):
+        epic = self.steps_epic()
+        seen = self.decided(self.snap(epic))
+        self.assertEqual(len(self.git.mirror_requests), 1)
+        documents = seen.issues[0].epic.documents
+        self.assertEqual((documents.commit, documents.directory), (self.main, EPIC_DIRECTORY))
+        self.assertTrue(documents.plan.ok)
+        self.decided(self.snap(epic))
+        self.assertEqual(len(self.git.mirror_requests), 1)
+
+    def test_the_mirror_is_not_fetched_for_a_poll_with_no_epic_that_needs_documents(self):
+        self.decided(self.snap(self.epic()))
+        self.decided(self.snap(self.epic(design=merged_pull(5, self.design_merge))))
+        self.assertEqual(self.git.mirror_requests, [])
+
+    def test_an_empty_head_of_main_reads_nothing_from_the_mirror_and_is_logged_once(self):
+        elsewhere = self.steps_epic(number=13)
+        with mock.patch.object(gitops, "has_commit", side_effect=AssertionError("the mirror was read")), \
+                mock.patch.object(gitops, "list_directory", side_effect=AssertionError("the mirror was read")), \
+                self.assertLogs("factory.dispatcher", "WARNING") as logged:
+            seen = self.decided(self.snap(self.steps_epic(), elsewhere, main=""))
+        self.assertEqual(logged.output, [f"WARNING:factory.dispatcher:{NO_MAIN_LINE}"])
+        self.assertEqual(self.git.mirror_requests, [])
+        self.assertEqual([i.epic.documents for i in seen.issues], [None, None])
+
+    def test_a_mirror_that_lacks_main_after_the_fetch_leaves_the_documents_unread_and_says_so(self):
+        with self.assertLogs("factory.dispatcher", "WARNING") as logged:
+            seen = self.decided(self.snap(self.steps_epic(), main="c" * 40))
+        self.assertEqual(logged.output, [f"WARNING:factory.dispatcher:{LACKS_MAIN_LINE}"])
+        self.assertEqual(len(self.git.mirror_requests), 1)
+        self.assertIsNone(seen.issues[0].epic.documents)
+
+    def test_a_failed_fetch_is_logged_and_the_poll_goes_on(self):
+        with mock.patch.object(self.git, "ensure_mirror", side_effect=GitError("fetch", 128)), \
+                self.assertLogs("factory.dispatcher", "ERROR") as logged:
+            self.tick(self.snap(self.steps_epic()), SetStatus(3, "status:queued", ()))
+        self.assertEqual(logged.output, [f"ERROR:factory.dispatcher:{FETCH_LINE}"])
+        self.assertEqual(self.calls_to("POST", f"{self.github.repo}/issues/3/labels"), [{"labels": ["status:queued"]}])
+
+    def test_each_epic_whose_read_failed_in_git_is_named_in_one_fixed_line(self):
+        elsewhere = self.steps_epic(number=13)
+        with mock.patch.object(gitops, "is_ancestor", side_effect=GitError("merge-base", 2)), \
+                self.assertLogs("factory.dispatcher", "ERROR") as logged:
+            seen = self.decided(self.snap(elsewhere, self.steps_epic()))
+        reason = "its documents could not be read from the mirror this poll, so it waits"
+        self.assertEqual(logged.output, [f"ERROR:factory.dispatcher:issue #12: {reason}",
+                                         f"ERROR:factory.dispatcher:issue #13: {reason}"])
+        self.assertEqual([i.epic.documents for i in seen.issues], [None, None])
+
+    def test_a_dry_run_fetches_nothing_writes_nothing_and_leaves_the_documents_of_a_missing_main_unread(self):
+        before = self.tree()
+        with mock.patch.object(dispatcher_module.snapshot, "fetch", return_value=self.snap(self.steps_epic())), \
+                mock.patch.object(dispatcher_module, "decide", return_value=[]) as decide, \
+                self.assertLogs("factory.dispatcher", "WARNING") as logged:
+            self.dispatcher.tick(dry_run=True)
+        self.assertIsNone(decide.call_args.args[0].issues[0].epic.documents)
+        self.assertEqual(logged.output, [f"WARNING:factory.dispatcher:{LACKS_MAIN_LINE}"])
+        self.assertEqual(self.git.mirror_requests, [])
+        self.assertEqual(self.tree(), before)
+
+    def test_a_dry_run_reads_what_the_mirror_has_and_still_fetches_nothing(self):
+        gitops.ensure_mirror(self.settings.mirror, str(self.upstream.path), TOKEN)
+        before = self.tree()
+        with mock.patch.object(dispatcher_module.snapshot, "fetch", return_value=self.snap(self.steps_epic())), \
+                mock.patch.object(dispatcher_module, "decide", return_value=[]) as decide:
+            self.dispatcher.tick(dry_run=True)
+        self.assertEqual(decide.call_args.args[0].issues[0].epic.documents.directory, EPIC_DIRECTORY)
+        self.assertEqual(self.git.mirror_requests, [])
+        self.assertEqual(self.tree(), before)
+
+    def test_a_dry_run_with_an_empty_head_of_main_logs_its_line_and_reads_nothing(self):
+        with mock.patch.object(dispatcher_module.snapshot, "fetch", return_value=self.snap(self.steps_epic(), main="")), \
+                mock.patch.object(dispatcher_module, "decide", return_value=[]), \
+                mock.patch.object(gitops, "has_commit", side_effect=AssertionError("the mirror was read")), \
+                self.assertLogs("factory.dispatcher", "WARNING") as logged:
+            self.dispatcher.tick(dry_run=True)
+        self.assertEqual(logged.output, [f"WARNING:factory.dispatcher:{NO_MAIN_LINE}"])
+
+    def test_an_epic_whose_phase_cannot_be_cut_is_named_in_one_fixed_line(self):
+        odd = self.epic(design=merged_pull(5, self.design_merge, at=""))
+        with self.assertLogs("factory.dispatcher", "WARNING") as logged:
+            self.decided(self.snap(odd))
+        self.assertEqual(logged.output, ["WARNING:factory.dispatcher:issue #12: the time its previous phase merged "
+                                         "could not be read, so it is left to its jobs"])
+
+    def test_an_epic_nobody_trusts_or_whose_phase_is_fine_is_not_named_for_its_phase(self):
+        fine = self.epic(design=merged_pull(5, self.design_merge))
+        stranger = self.epic(design=merged_pull(5, self.design_merge, at=""), number=13, trigger="stranger")
+        with self.assertNoLogs("factory.dispatcher", "WARNING"):
+            self.decided(self.snap(fine, stranger))
+
+
+class SplitTest(EpicTestCase):
+    """`SyncSteps` and `FinishEpic` reach the splitter, which the dispatcher builds with the documents it reads."""
+
+    DIGEST = "d" * 64
+
+    def sync(self, *, result: SyncResult | None = None, **options):
+        action = SyncSteps(EPIC, self.DIGEST, ())
+        with mock.patch.object(Splitter, "sync", autospec=True, return_value=result or SyncResult(0, "done"),
+                               **options) as sync:
+            actions = self.tick(self.snap(self.steps_epic()), action, SetStatus(3, "status:queued", ()))
+        return sync, action, actions
+
+    def test_the_sync_reaches_the_splitter_with_the_epic_and_the_action(self):
+        sync, action, _ = self.sync()
+        (call,) = sync.call_args_list
+        self.assertEqual((call.args[1].number, call.args[2]), (EPIC, action))
+
+    def test_a_sync_that_made_all_its_writes_adds_no_line(self):
+        with self.assertNoLogs("factory.dispatcher", "WARNING"):
+            self.sync()
+
+    def test_each_reason_a_sync_wrote_nothing_has_its_own_fixed_line(self):
+        lines = {
+            "plan-changed": "issue #12: the plan changed since the poll; the split waits for the next one",
+            "limit": "issue #12: the split made as many writes as one poll may; the rest waits for the next poll",
+            "no-documents": "issue #12: the epic's documents could not be read for the split; it waits for the next poll",
+            "not-an-epic": "issue #12: the issue is no open epic any more; nothing was split",
+            "bad-action": "issue #12: the split was given a plan digest it could not use; nothing was written",
+        }
+        for reason, line in lines.items():
+            with self.subTest(reason=reason), self.assertLogs("factory.dispatcher", "INFO") as logged:
+                self.sync(result=SyncResult(0, reason))
+            self.assertIn(line, [record.getMessage() for record in logged.records])
+        self.assertEqual(set(lines), {"plan-changed", "limit", "no-documents", "not-an-epic", "bad-action"})
+
+    def test_a_valueerror_or_a_failed_request_from_the_sync_is_a_failed_action_and_the_next_goes_on(self):
+        for error in (ValueError("a plan's words"), GitHubError(502, "down"), GitError("fetch", 1)):
+            with self.subTest(error=type(error).__name__), self.assertLogs("factory.dispatcher", "ERROR") as logged:
+                self.sync(side_effect=error)
+            self.assertEqual(logged.output, [f"ERROR:factory.dispatcher:{SyncSteps(EPIC, self.DIGEST, ()).describe()} "
+                                             f"failed: {type(error).__name__}"])
+            self.assertEqual(self.calls_to("POST", f"{self.github.repo}/issues/3/labels")[-1],
+                             {"labels": ["status:queued"]})
+
+    def test_the_summary_reaches_the_splitter(self):
+        action = FinishEpic(EPIC, ())
+        with mock.patch.object(Splitter, "finish", autospec=True, return_value=True) as finish:
+            self.tick(self.snap(self.steps_epic()), action)
+        (call,) = finish.call_args_list
+        self.assertEqual((call.args[1].number, call.args[2]), (EPIC, action))
+
+    def test_a_valueerror_from_the_summary_is_a_failed_action_and_the_next_goes_on(self):
+        action = FinishEpic(EPIC, ())
+        with mock.patch.object(Splitter, "finish", autospec=True, side_effect=ValueError("a title")), \
+                self.assertLogs("factory.dispatcher", "ERROR") as logged:
+            self.tick(self.snap(self.steps_epic()), action, SetStatus(3, "status:queued", ()))
+        self.assertEqual(logged.output, [f"ERROR:factory.dispatcher:{action.describe()} failed: ValueError"])
+        self.assertEqual(self.calls_to("POST", f"{self.github.repo}/issues/3/labels"), [{"labels": ["status:queued"]}])
+
+    def test_a_notice_with_a_digest_passes_it_to_the_publisher(self):
+        step = self.step_issue(22, "S2")
+        with mock.patch.object(Publisher, "post_notice") as post:
+            self.tick(self.snap(self.steps_epic(), step), PostNotice(22, "step-changed", self.DIGEST))
+        post.assert_called_once_with(step, "step-changed", self.DIGEST)
+
+    def test_a_notice_without_a_digest_passes_an_empty_one(self):
+        with mock.patch.object(Publisher, "post_notice") as post:
+            epic = self.epic()
+            self.tick(self.snap(epic), PostNotice(EPIC, "needs-app"))
+        post.assert_called_once_with(epic, "needs-app", "")
+
+    def test_a_valueerror_from_a_notice_is_a_failed_action_and_the_next_goes_on(self):
+        action = PostNotice(EPIC, "no-such-notice")
+        with self.assertLogs("factory.dispatcher", "ERROR") as logged:
+            self.tick(self.snap(self.steps_epic()), action, SetStatus(3, "status:queued", ()))
+        self.assertEqual(logged.output, [f"ERROR:factory.dispatcher:{action.describe()} failed: ValueError"])
+        self.assertEqual(self.calls_to("POST", f"{self.github.repo}/issues/3/labels"), [{"labels": ["status:queued"]}])
+
+    def test_a_valueerror_from_building_a_jobs_files_is_a_failed_action_and_the_next_goes_on(self):
+        action = StartJob(EPIC, "demo", "design")
+        for name in ("context", "request_file", "job_file"):
+            with self.subTest(name=name), mock.patch.object(jobs, name, side_effect=ValueError("a title")), \
+                    self.assertLogs("factory.dispatcher", "ERROR") as logged:
+                self.tick(self.snap(self.epic()), action, SetStatus(3, "status:queued", ()))
+            self.assertEqual(logged.output, [f"ERROR:factory.dispatcher:{action.describe()} failed: ValueError"])
+            self.assertEqual(self.spool.job_ids(), [])
+            self.assertEqual(self.calls_to("POST", f"{self.github.repo}/issues/3/labels")[-1],
+                             {"labels": ["status:queued"]})
+
+    def test_nothing_of_a_plan_a_step_or_a_title_is_logged_on_the_way(self):
+        secret = "a sentence only the plan holds"
+        self.commit_on_main({f"{EPIC_DIRECTORY}/PLAN.md": plan_text(criterion=secret)})
+        stale = self.step_issue(22, "S2", plan_text(criterion="the issue's own words"))
+        first = self.step_issue(21, "S1", open=False, pull=merged_pull(31, self.main))
+        with self.assertLogs("factory.dispatcher", "INFO") as logged:
+            self.tick(self.snap(self.steps_epic(), first, stale), StartJob(22, "demo", "step"))
+        text = "\n".join(logged.output)
+        for word in (secret, "the issue's own words", "Build S2", "overview", "Search"):
+            self.assertNotIn(word, text)
+
+
+class SplitterDocumentsTest(EpicTestCase):
+    """The `documents` function the splitter is given: `main`'s head as GitHub shows it now, or None."""
+
+    def documents_read(self, epic: Issue | None = None) -> object:
+        """What the splitter's `documents` function returns for the epic, called from inside a sync."""
+        seen = []
+
+        def sync(splitter, issue, action):
+            seen.append(splitter.documents(issue))
+            return SyncResult(0, "done")
+
+        with mock.patch.object(Splitter, "sync", autospec=True, side_effect=sync):
+            self.tick(self.snap(epic or self.steps_epic()), SyncSteps(EPIC, "d" * 64, ()))
+        (found,) = seen
+        return found
+
+    def setUp(self):
+        super().setUp()
+        gitops.ensure_mirror(self.settings.mirror, str(self.upstream.path), TOKEN)  # the tick itself fetches nothing
+
+    def point_main_at(self, answer: object) -> None:
+        self.github.answers[key(f"{self.github.repo}/git/ref/heads/main", {})] = answer
+
+    def test_it_reads_the_documents_at_the_head_github_shows_now_fetching_a_mirror_that_lacks_it(self):
+        newer = self.upstream.commit({f"{EPIC_DIRECTORY}/PLAN.md": plan_text("S1", "S2", "S3")})
+        self.point_main_at({"object": {"sha": newer}})
+        found = self.documents_read()
+        self.assertEqual((found.commit, [s.id for s in found.plan.steps]), (newer, ["S1", "S2", "S3"]))
+        self.assertEqual(len(self.git.mirror_requests), 1)
+
+    def test_it_does_not_fetch_a_mirror_that_holds_the_head(self):
+        found = self.documents_read()
+        self.assertEqual((found.commit, found.directory), (self.main, EPIC_DIRECTORY))
+        self.assertEqual(self.git.mirror_requests, [])
+
+    def test_it_is_none_for_an_empty_or_odd_head(self):
+        for answer in ({"object": {"sha": ""}}, {"object": {"sha": "main"}}, {"object": {"sha": self.main.upper()}},
+                       {"object": {}}, {"object": []}, [], "text"):
+            with self.subTest(answer=answer):
+                self.point_main_at(answer)
+                self.assertIsNone(self.documents_read())
+                self.assertEqual(self.git.mirror_requests, [])
+
+    def test_it_is_none_when_the_commit_is_still_missing_after_the_fetch(self):
+        self.point_main_at({"object": {"sha": "d" * 40}})
+        self.assertIsNone(self.documents_read())
+        self.assertEqual(len(self.git.mirror_requests), 1)
+
+    def test_it_is_none_when_the_fetch_fails(self):
+        newer = self.upstream.commit({"later.txt": "after the poll\n"})
+        self.point_main_at({"object": {"sha": newer}})
+        with mock.patch.object(self.git, "ensure_mirror", side_effect=GitError("fetch", 128)):
+            self.assertIsNone(self.documents_read())
+
+    def test_it_is_none_when_reading_the_documents_fails_in_git(self):
+        with mock.patch.object(gitops, "list_directory", side_effect=GitError("ls-tree", 128)), \
+                self.assertLogs("factory.dispatcher", "ERROR"):  # the tick's own read of the documents fails too
+            self.assertIsNone(self.documents_read())
+
+    def test_it_is_none_for_an_epic_with_no_app_in_the_snapshot(self):
+        self.assertIsNone(self.documents_read(self.steps_epic(body="No form here.\n")))
+
+    def test_a_request_for_the_head_that_fails_is_a_failed_action_and_not_a_missing_plan(self):
+        self.github.fail.add(f"{self.github.repo}/git/ref/heads/main")
+
+        def sync(splitter, issue, action):
+            splitter.documents(issue)
+            return SyncResult(0, "done")
+
+        with mock.patch.object(Splitter, "sync", autospec=True, side_effect=sync), \
+                self.assertLogs("factory.dispatcher", "ERROR") as logged:
+            self.tick(self.snap(self.steps_epic()), SyncSteps(EPIC, "d" * 64, ()))
+        self.assertTrue(logged.output[-1].endswith("failed: GitHubError"), logged.output)
 
 
 class LoopTest(DispatcherTestCase):

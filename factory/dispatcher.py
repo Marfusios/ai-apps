@@ -20,11 +20,11 @@ try:
 except ImportError:  # not on Windows: there the lock is skipped
     fcntl = None
 
-from factory import compose, gitops, jobs, snapshot, threads
-from factory.config import Config, ConfigError
+from factory import compose, epics, gitops, jobs, snapshot, threads, units
+from factory.config import Config, ConfigError, is_trusted
 from factory.config import load as load_config
 from factory.decide import (
-    Action, CloseJob, HandOff, JobView, PostNotice, PublishRun, SetStatus, StartJob, decide,
+    Action, CloseJob, FinishEpic, HandOff, JobView, PostNotice, PublishRun, SetStatus, StartJob, SyncSteps, decide,
     reviews_to_answer, revise_instruction,
 )
 from factory.github_api import GitHub, GitHubError, RateLimited, post_as_app
@@ -32,8 +32,10 @@ from factory.github_auth import AuthError, InstallationToken
 from factory.gitops import GitError
 from factory.publish import Publisher
 from factory.result import PULL_REQUEST_STAGES
-from factory.snapshot import Bot, Check, Issue, PullRequest, branch_for
+from factory.snapshot import Bot, Check, EpicDocuments, Issue, PullRequest, Snapshot, work_branches
+from factory.split import Splitter
 from factory.spool import COMMIT_SHA, JOB_ID, TIME_FORMAT, Spool, SpoolError, new_job_id
+from factory.units import NotReady, PlanChanged, Unit
 
 log = logging.getLogger("factory.dispatcher")
 
@@ -61,8 +63,27 @@ class NoPullRequest(Exception):
     """A fix or revise run was decided for an issue that has no open pull request with a head commit to work on."""
 
 
-# What can go wrong in one poll that the next poll may not meet again.
-RECOVERABLE = (GitHubError, GitError, SpoolError, AuthError, NoPullRequest, OSError)
+# What can go wrong in one poll that the next poll may not meet again. A step's `PlanChanged` and a `NotReady` base
+# are decided again by the next poll; a `ValueError` (a text or a record the factory's own checks refuse) is a failed
+# action too, but of an action only: the loop of `tick` catches it beside these, `run` does not.
+RECOVERABLE = (GitHubError, GitError, SpoolError, AuthError, NoPullRequest, PlanChanged, NotReady, OSError)
+
+NO_MAIN_LINE = "the head of main is unknown, so the epics that need their documents wait"
+LACKS_MAIN_LINE = "the mirror lacks the head of main, so the epics that need their documents wait"
+FETCH_LINE = "the mirror could not be fetched, so the epics that need their documents wait"
+UNREAD_DOCUMENTS_LINE = "issue #%d: its documents could not be read from the mirror this poll, so it waits"
+PHASE_LINE = "issue #%d: the time its previous phase merged could not be read, so it is left to its jobs"
+# Why a sync wrote nothing, or stopped: the level and the words the dispatcher logs for each of `split.SYNC_REASONS`
+# but `done`.
+SYNC_LINES = {
+    "plan-changed": (logging.INFO, "issue #%d: the plan changed since the poll; the split waits for the next one"),
+    "limit": (logging.INFO, "issue #%d: the split made as many writes as one poll may; the rest waits for the next poll"),
+    "no-documents": (logging.WARNING,
+                     "issue #%d: the epic's documents could not be read for the split; it waits for the next poll"),
+    "not-an-epic": (logging.WARNING, "issue #%d: the issue is no open epic any more; nothing was split"),
+    "bad-action": (logging.WARNING,
+                   "issue #%d: the split was given a plan digest it could not use; nothing was written"),
+}
 
 class SettingsError(ValueError):
     """The environment lacks a setting or holds a malformed one; the message names variables, never their values."""
@@ -130,12 +151,12 @@ def settings_from_env(env: Mapping[str, str]) -> Settings:
 
 
 def _issue_of(job_id: str, request: object) -> int | None:
-    """The issue a job is for, named by its id; None unless the request's branch is that issue's work branch."""
+    """The issue a job is for, named by its id; None unless the request's branch is a work branch of that issue."""
     if JOB_ID.fullmatch(job_id) is None:
         return None
     number = int(job_id.split("-")[2])
     branch = request.get("branch") if isinstance(request, dict) else None
-    return number if branch == branch_for(number) else None
+    return number if number >= 1 and branch in work_branches(number) else None
 
 
 def _closed_recently(spool: Spool, job_id: str, now: datetime) -> bool:
@@ -194,7 +215,11 @@ def _retry_delay(failures: int) -> timedelta:
 
 
 class Git(Protocol):
-    """The part of `factory.gitops` the dispatcher uses, so that a test can stand in for the network."""
+    """The part of `factory.gitops` the dispatcher uses, so that a test can stand in for the network.
+
+    What it reads of the mirror's files and history it reads with `gitops.MirrorReader`, which runs only plumbing on
+    the mirror's own objects and never touches the network.
+    """
 
     def ensure_mirror(self, mirror: Path, url: str, token: str) -> None: ...
 
@@ -203,6 +228,36 @@ class Git(Protocol):
     def resolve(self, repo: Path, ref: str) -> str | None: ...
 
     def run_git(self, repo: Path | None, *args: str) -> bytes: ...
+
+
+@dataclass(frozen=True)
+class _Poll:
+    """What an applied action needs of the poll it was decided in."""
+
+    issues: Mapping[int, Issue]
+    main_sha: str
+    apps: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Run:
+    """A run being started: its issue and action, the unit it works on, the commit it starts from and its pull request."""
+
+    issue: Issue
+    action: StartJob
+    unit: Unit
+    base: str
+    pull: PullRequest | None
+    poll: _Poll
+
+
+@dataclass(frozen=True)
+class _Job:
+    """The text and files a run is given besides `request.json`, and the title `job.json` shows (None: the issue's)."""
+
+    context: str
+    files: Mapping[str, bytes]
+    title: str | None = None
 
 
 class Dispatcher:
@@ -239,33 +294,85 @@ class Dispatcher:
         """Fetch, decide and apply; return the actions decided. With `dry_run` nothing is written anywhere."""
         now = self._clock()
         current = snapshot.fetch(self._github, self._config, self._settings.bot)
-        for issue in current.issues:
-            if issue.unreadable:
-                log.warning("issue #%d could not be read in full this poll, so it is left as it is", issue.number)
+        current = self._with_documents(current, dry_run)
+        self._log_unread(current)
         views = job_views(self._spool, now, close_unreadable=not dry_run)
         actions = decide(current, views, now, self._config, self._settings.bot)
         if dry_run:
             return actions
-        issues = {issue.number: issue for issue in current.issues}
+        poll = _Poll({issue.number: issue for issue in current.issues}, current.main_sha, current.apps)
         waiting = {view.job_id for view in views if view.state != "closed"}
         self._publish_failures = {job: failure for job, failure in self._publish_failures.items() if job in waiting}
         failed_issues: set[int] = set()  # what follows a failed action for an issue may depend on it
         for action in actions:
             if isinstance(action, PublishRun):
-                self._publish(action, issues[action.issue], now)  # a failure delays this job only
+                self._publish(action, poll.issues[action.issue], now)  # a failure delays this job only
                 continue
             if getattr(action, "issue", None) in failed_issues:
                 continue
             log.info("%s", action.describe())  # an action's description holds no text from the issue
             try:
-                self._apply(action, issues, now)
+                self._apply(action, poll, now)
             except RateLimited:
                 raise
-            except RECOVERABLE as error:
+            except (*RECOVERABLE, ValueError) as error:  # ValueError: a text or record the factory's checks refuse
                 log.error("%s failed: %s", action.describe(), type(error).__name__)
                 if hasattr(action, "issue"):
                     failed_issues.add(action.issue)
         return actions
+
+    def _reader(self) -> gitops.MirrorReader:
+        return gitops.MirrorReader(self._settings.mirror)
+
+    def _fetch_mirror(self) -> None:
+        settings = self._settings
+        self._git.ensure_mirror(settings.mirror, f"https://github.com/{settings.repository}.git", self._token())
+
+    def _log_unread(self, current: Snapshot) -> None:
+        """One fixed line for each issue this poll could not read in full, and for each trusted open epic whose phase
+        cannot be cut (the time its previous phase merged does not parse)."""
+        for issue in current.issues:
+            if issue.unreadable:
+                log.warning("issue #%d could not be read in full this poll, so it is left as it is", issue.number)
+            elif (issue.kind == "epic" and issue.open and is_trusted(issue.trigger_actor or "", self._config)
+                  and epics.phase_view(issue) is None):
+                log.warning(PHASE_LINE, issue.number)
+
+    def _with_documents(self, current: Snapshot, dry_run: bool) -> Snapshot:
+        """The snapshot with the documents of each epic that needs them, read from the mirror at the head of `main`.
+
+        Without an epic that needs them, nothing is read. Without a head of `main` nothing is read either, and one line
+        says so; a mirror that lacks the head is fetched first, but not with `dry_run`, which reads what the mirror has.
+        Either way the epics keep no documents, which makes them wait.
+        """
+        if not any(epics.needs_documents(issue) for issue in current.issues):
+            return current
+        main = current.main_sha
+        if gitops.SHA.fullmatch(main) is None:
+            log.warning(NO_MAIN_LINE)
+            return current
+        reader = self._reader()
+        if not self._mirror_holds(reader, main, dry_run):
+            return current
+        found, failed = epics.with_documents(current, reader, self._config)
+        for number in failed:
+            log.error(UNREAD_DOCUMENTS_LINE, number)
+        return found
+
+    def _mirror_holds(self, reader: gitops.MirrorReader, commit: str, dry_run: bool) -> bool:
+        """Whether the mirror holds the commit, fetching it once when it does not (never with `dry_run`)."""
+        if _holds(reader, commit):
+            return True
+        if not dry_run:
+            try:
+                self._fetch_mirror()
+            except (GitError, AuthError, OSError):
+                log.error(FETCH_LINE)
+                return False
+            if _holds(reader, commit):
+                return True
+        log.warning(LACKS_MAIN_LINE)
+        return False
 
     def run(self, stop: threading.Event) -> None:
         """Tick until `stop` is set; the current tick always finishes."""
@@ -371,72 +478,182 @@ class Dispatcher:
         except SpoolError as error:  # its message names the file by its job-relative name only
             log.error("job %s: the count of failed publications cannot be stored: %s", job_id, error)
 
-    def _apply(self, action: Action, issues: Mapping[int, Issue], now: datetime) -> None:
+    def _apply(self, action: Action, poll: _Poll, now: datetime) -> None:
         if isinstance(action, SetStatus):
             self._publisher.set_status(action.issue, action.add, action.remove)
         elif isinstance(action, StartJob):
-            self._start_job(issues[action.issue], action, now)
+            self._start_job(poll.issues[action.issue], action, now, poll)
         elif isinstance(action, HandOff):
-            self._hand_off(issues[action.issue], action)
+            self._publisher.hand_off(poll.issues[action.issue])
         elif isinstance(action, PostNotice):
-            self._publisher.post_notice(issues[action.issue], action.key)
+            self._publisher.post_notice(poll.issues[action.issue], action.key, action.digest)
         elif isinstance(action, CloseJob):
             self._spool.close(action.job_id, action.reason, now)
+        elif isinstance(action, SyncSteps):
+            self._sync(poll.issues[action.issue], action, poll)
+        elif isinstance(action, FinishEpic):
+            self._splitter(poll).finish(poll.issues[action.issue], action)
         else:
             raise TypeError(f"unknown action {type(action).__name__}")
 
-    def _hand_off(self, issue: Issue, action: HandOff) -> None:
-        """Hand the pull request over; odd data the publisher refuses ends this action only, not the tick."""
-        try:
-            self._publisher.hand_off(issue)
-        except ValueError as error:  # its message may quote text from GitHub, so only the class is logged
-            log.error("%s failed: %s", action.describe(), type(error).__name__)
+    # The split ----------------------------------------------------------------------------------------------------
 
-    def _start_job(self, issue: Issue, action: StartJob, now: datetime) -> None:
+    def _splitter(self, poll: _Poll) -> Splitter:
+        """The splitter for this poll: its documents are read with the apps this poll saw."""
+        return Splitter(self._github, self._config, self._settings.bot, self._documents_now(poll.apps))
+
+    def _sync(self, epic: Issue, action: SyncSteps, poll: _Poll) -> None:
+        result = self._splitter(poll).sync(epic, action)
+        found = SYNC_LINES.get(result.reason)
+        if found is not None:
+            log.log(found[0], found[1], epic.number)
+
+    def _documents_now(self, apps: tuple[str, ...]) -> Callable[[Issue], EpicDocuments | None]:
+        """The epic's documents at the head of `main` as GitHub shows it now, not as the poll did.
+
+        The mirror is fetched when it lacks that head. None when the read is not possible: no app, an empty or odd
+        head, a commit the mirror still lacks after the fetch, or git failing; the splitter then writes nothing. A
+        failed request for the head is not None: it raises, and the action fails.
+        """
+        def read(epic: Issue) -> EpicDocuments | None:
+            app = jobs.choose_epic_app(epic, apps, self._config, new_app=False)
+            head = self._head_of_main()
+            if app is None or head is None:
+                return None
+            reader = self._reader()
+            try:
+                if not _holds(reader, head):
+                    self._fetch_mirror()
+                    if not _holds(reader, head):
+                        return None
+                return epics.documents(reader, commit=head, app=app, epic=epic.number)
+            except GitError:
+                return None
+
+        return read
+
+    def _head_of_main(self) -> str | None:
+        answer = self._github.get(f"{self._github.repo}/git/ref/heads/main")
+        target = answer.get("object") if isinstance(answer, dict) else None
+        sha = target.get("sha") if isinstance(target, dict) else None
+        return sha if isinstance(sha, str) and gitops.SHA.fullmatch(sha) else None
+
+    # Starting a run -----------------------------------------------------------------------------------------------
+
+    def _start_job(self, issue: Issue, action: StartJob, now: datetime, poll: _Poll) -> None:
         pull = _pull_request_to_work_on(issue) if action.stage in PULL_REQUEST_STAGES else None  # before any fetch
+        unit = units.unit_of(issue, action.stage, pull)
         settings = self._settings
-        self._git.ensure_mirror(settings.mirror, f"https://github.com/{settings.repository}.git", self._token())
+        self._fetch_mirror()
         self._git.ensure_workrepo(settings.workrepo, settings.mirror)
-        branch = branch_for(issue.number)
-        base_sha = self._base_of(branch, pull)
-        if pull is None:
-            sections, files = [], {}
-        else:
-            sections, files = self._pull_request_context(issue, action.stage, pull)
+        run = _Run(issue, action, unit, self._base_of(unit, pull, poll), pull, poll)
+        # What each stage's job is made of: its context, the files beside it and the title its job file shows.
+        build = {
+            "fix_issue": self._plain_job, "design": self._plain_job, "plan": self._plan_job, "step": self._step_job,
+            "fix": self._pull_request_job, "revise": self._pull_request_job,
+        }[action.stage]
+        built = build(run)
         job_id = new_job_id(action.stage, issue.number, now)
-        bot = settings.bot
-        request = jobs.request_file(job_id=job_id, stage=action.stage, app=action.app, branch=branch,
-                                    base_sha=base_sha, repository=settings.repository, config=self._config, bot=bot,
-                                    round=action.round, pull_request=pull.number if pull else 0)
+        request = jobs.request_file(job_id=job_id, stage=action.stage, app=action.app, branch=unit.branch,
+                                    base_sha=run.base, repository=settings.repository, config=self._config,
+                                    bot=settings.bot, round=action.round, pull_request=pull.number if pull else 0,
+                                    epic=unit.epic, step_id=unit.step_id)
         problems = jobs.validate_request(request)
         if problems:  # the runner and the publisher would refuse it, so the job would never end
             raise SpoolError(f"request.json would be refused: {'; '.join(problems)}")
-        job = jobs.job_file(stage=action.stage, app=action.app, issue=issue, branch=branch, base_sha=base_sha,
-                            config=self._config, round=action.round)
-        context = jobs.context(issue, self._config, bot, sections=sections)
+        job = jobs.job_file(stage=action.stage, app=action.app, issue=issue, branch=unit.branch, base_sha=run.base,
+                            config=self._config, round=action.round, epic=unit.epic, step_id=unit.step_id,
+                            title=built.title)
+        job = units.with_plan_base(job, unit, self._reader(), poll.main_sha)
         self._spool.submit(job_id, {
             "request.json": _json(request),
             "job.json": _json(job),
-            "context.md": context.encode("utf-8", errors="replace"),  # GitHub's JSON may hold a lone surrogate
-            **files,
+            "context.md": built.context.encode("utf-8", errors="replace"),  # GitHub's JSON may hold a lone surrogate
+            **built.files,
         })
 
-    def _base_of(self, branch: str, pull: PullRequest | None) -> str:
+    def _base_of(self, unit: Unit, pull: PullRequest | None, poll: _Poll) -> str:
         """The commit a run starts from.
 
         A run on a pull request starts from the work branch, which must still be the head the poll saw: a branch that
         moved since, or a mirror that lags, fails this poll and the next one decides again. A first run goes on from
-        the checked commits a run that asked a question left on its branch, else from main.
+        the checked commits a run that asked a question left on its branch. Else a small change starts from the
+        mirror's `main`, and a design, plan or step from `main`'s head as the poll saw it, which the mirror (fetched
+        just now) must hold: a commit the poll could have seen newer work than, or none, starts nothing.
         """
         mirror = self._settings.mirror
-        head = self._git.resolve(mirror, f"refs/heads/{branch}")
-        if pull is None:
-            head = head or self._git.resolve(mirror, MAIN_BRANCH)
+        head = self._git.resolve(mirror, f"refs/heads/{unit.branch}")
+        if pull is not None:
+            if head != pull.head_sha:
+                raise GitError("resolve", "the work branch is not at the head of the pull request")
+            return head
+        if head:
+            return head
+        if unit.kind == "fix":
+            head = self._git.resolve(mirror, MAIN_BRANCH)
             if head is None:
                 raise GitError("resolve", "no commit to start from")
-        elif head != pull.head_sha:
-            raise GitError("resolve", "the work branch is not at the head of the pull request")
-        return head
+            return head
+        units.require_main(self._reader(), poll.main_sha)
+        return poll.main_sha
+
+    def _plain_job(self, run: _Run) -> _Job:
+        """A small change's first run and an epic's design run: the issue's own context."""
+        return _Job(jobs.context(run.issue, self._config, self._settings.bot), {})
+
+    def _plan_job(self, run: _Run) -> _Job:
+        """The epic's context and where its merged design is at the run's base, which must hold the design's merge."""
+        reader = self._reader()
+        state = run.issue.epic
+        units.require_design_in(reader, state.design if state is not None else None, run.base)
+        path = units.design_path(reader, run.base, run.action.app, run.unit.epic)
+        context = jobs.context(run.issue, self._config, self._settings.bot,
+                               sections=[jobs.design_section(path, run.base)])
+        return _Job(context, {})
+
+    def _step_job(self, run: _Run) -> _Job:
+        """A step's context: its own text on `main` (as the poll saw `main`), then its stream's comments.
+
+        The step must be in a usable plan there. A step that never ran must also have the text its issue was made
+        from; a restart builds the text as `main` has it now. Every step it depends on must have merged into the base.
+        """
+        bot = self._settings.bot
+        documents = self._documents_at_main(run)
+        parsed = epics.usable_plan(documents)
+        step = units.step_to_build(parsed, run.unit.step_id)
+        if units.is_first_run(run.issue, bot):
+            units.require_first_text(step, run.issue)
+        units.require_dependencies(self._reader(), step, run.poll.issues[run.unit.epic], run.poll.issues, run.base)
+        lead = units.step_lead(step, parsed, documents.directory, run.unit.epic, run.poll.main_sha)
+        return _Job(jobs.context(run.issue, self._config, bot, lead=lead), {}, units.job_title(step))
+
+    def _pull_request_job(self, run: _Run) -> _Job:
+        """A fix or revise run's sections and files, after the step's lead on a step's pull request.
+
+        The plan is read first, since it costs no request: a step the plan no longer holds gets one fixed line in the
+        lead's place.
+        """
+        bot = self._settings.bot
+        lead, title = None, None
+        if run.unit.kind == "step":
+            documents = self._documents_at_main(run)
+            parsed = epics.usable_plan(documents)
+            found = parsed.step(run.unit.step_id) if parsed is not None else None
+            if found is None:
+                lead = [units.NO_STEP_LINE]
+            else:
+                lead = units.step_lead(found, parsed, documents.directory, run.unit.epic, run.poll.main_sha)
+                title = units.job_title(found)
+        sections, files = self._pull_request_context(run.issue, run.action.stage, run.pull)
+        return _Job(jobs.context(run.issue, self._config, bot, sections=sections, lead=lead), files, title)
+
+    def _documents_at_main(self, run: _Run) -> EpicDocuments:
+        """The unit's epic's documents at the head of `main` the poll saw, once the plan's merge is in its history."""
+        reader = self._reader()
+        epic = run.poll.issues.get(run.unit.epic)
+        if epic is None or not epics.visible(reader, epic, run.poll.main_sha):
+            raise NotReady("the plan is not visible in the head of main")
+        return epics.documents(reader, commit=run.poll.main_sha, app=run.action.app, epic=run.unit.epic)
 
     def _pull_request_context(
         self, issue: Issue, stage: str, pull: PullRequest
@@ -491,6 +708,14 @@ def _pull_request_to_work_on(issue: Issue) -> PullRequest:
     if pull is None or not pull.open or COMMIT_SHA.fullmatch(pull.head_sha) is None:
         raise NoPullRequest("no open pull request with a head commit to work on")
     return pull
+
+
+def _holds(reader: gitops.MirrorReader, commit: str) -> bool:
+    """Whether the mirror holds the commit; a mirror that does not exist yet, or cannot be read, holds nothing."""
+    try:
+        return reader.has_commit(commit)
+    except GitError:
+        return False
 
 
 def _json(record: Mapping) -> bytes:

@@ -726,7 +726,13 @@ class Runner:
         return True
 
     def _unsupported(self, request: Mapping, checkout: Path) -> Outcome | None:
-        """A refusal when the app asks for a toolchain the image lacks or for services the runner cannot start."""
+        """A refusal when the app asks for a toolchain the image lacks or for services the runner cannot start.
+
+        A design run for an app the checkout does not hold has nothing to check: the agent creates the app with
+        `scripts/new_app.py`. Anything at the app's path, a broken `factory.toml` included, is checked as for any run.
+        """
+        if request["stage"] == "design" and not os.path.lexists(checkout / "apps" / request["app"]):
+            return None
         try:
             app = load_app_config(checkout / "apps" / request["app"], self._config.image_registries)
         except AppConfigError:
