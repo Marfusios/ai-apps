@@ -144,7 +144,7 @@ def epic_number(path: Path) -> int | None:
 
 
 def directory_number(name: str) -> int | None:
-    named = plan.EPIC_DIRECTORY.fullmatch(name)
+    named = plan.EPIC_DIRECTORY.fullmatch(name) if len(name) <= plan.MAX_EPIC_DIRECTORY_CHARS else None
     return int(named[1]) if named else None
 
 

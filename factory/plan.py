@@ -13,6 +13,7 @@ MAX_PROBLEMS = 100  # a plan or a change reports at most this many problems, the
 RISKS = ("low", "medium", "high")
 STEP_ID = re.compile(r"S[1-9][0-9]{0,3}")
 EPIC_DIRECTORY = re.compile(r"([1-9][0-9]{0,8})-[a-z0-9]+(?:-[a-z0-9]+)*")  # an epic's directory: <issue number>-<slug>
+MAX_EPIC_DIRECTORY_CHARS = 100  # the longest name of an epic's directory, so that its paths stay within the readers' limit
 REMOVED = hashlib.sha256(b"").hexdigest()  # the digest of a step that is no longer in the plan
 
 _TITLE_PREFIX = "# Plan: "

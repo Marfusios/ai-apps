@@ -1,9 +1,11 @@
 """An epic's documents on `main`, read from the dispatcher's mirror as data and handed to the snapshot's epics."""
 
 import hashlib
+import re
 import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Protocol
 
 from factory import jobs, plan
@@ -40,11 +42,13 @@ def _is_commit(sha: object) -> bool:
 def epic_directories(names: Iterable[str], epic: int) -> list[str]:
     """Every name that `plan.EPIC_DIRECTORY` matches in full with the number `epic`, in the order given.
 
-    A number with a leading zero is another epic's: the pattern does not match it.
+    A number with a leading zero is another epic's: the pattern does not match it. A name of more than
+    `plan.MAX_EPIC_DIRECTORY_CHARS` characters is no epic's directory.
     """
     found = []
     for name in names:
-        match = plan.EPIC_DIRECTORY.fullmatch(name) if isinstance(name, str) else None
+        short = isinstance(name, str) and len(name) <= plan.MAX_EPIC_DIRECTORY_CHARS
+        match = plan.EPIC_DIRECTORY.fullmatch(name) if short else None
         if match is not None and int(match.group(1)) == epic:
             found.append(name)
     return found
@@ -129,15 +133,20 @@ def documents(mirror: Mirror, *, commit: str, app: str, epic: int) -> EpicDocume
     """The epic's documents at `commit`: the directory, and `PLAN.md` parsed with the digest of its bytes.
 
     No directory or several, an app name that cannot name one, and a commit that is no full id give an empty
-    directory (without asking the mirror when the app or the commit is not usable). A directory without `PLAN.md`,
-    or whose `PLAN.md` is a link or a tree, gives `plan` None. A file over `plan.MAX_PLAN_BYTES` gives the plan
-    that holds the one problem `plan.parse_bytes` gives for it, and an empty digest, since its bytes were not read.
+    directory (without asking the mirror when the app or the commit is not usable). So does a listing of the epics
+    directory over the readers' cap: content the mirror cannot serve as documents reads as "no directory". A
+    directory without `PLAN.md`, or whose `PLAN.md` is a link or a tree, gives `plan` None. A file over
+    `plan.MAX_PLAN_BYTES` gives the plan that holds the one problem `plan.parse_bytes` gives for it, and an empty
+    digest, since its bytes were not read.
     A `GitError` from the mirror is the caller's to handle: `with_documents` does.
     """
     usable_app = isinstance(app, str) and jobs.APP.fullmatch(app) is not None and len(app) <= jobs.MAX_APP_CHARS
     if not usable_app or not _is_commit(commit) or not isinstance(epic, int) or isinstance(epic, bool):
         return _no_directory(commit)
-    entries = mirror.list_directory(commit, EPICS_ROOT.format(app=app)) or ()
+    try:
+        entries = mirror.list_directory(commit, EPICS_ROOT.format(app=app)) or ()
+    except GitOutputTooLarge:
+        return _no_directory(commit)
     name = epic_directory((entry_name for kind, entry_name in entries if kind == "tree"), epic)
     if name is None:
         return _no_directory(commit)
@@ -179,27 +188,28 @@ def _read(mirror: Mirror, issue: Issue, state: EpicState, snapshot: Snapshot, co
     return replace(state, documents=documents(mirror, commit=snapshot.main_sha, app=app, epic=issue.number))
 
 
-def with_documents(snapshot: Snapshot, mirror: Mirror, config: Config) -> Snapshot:
-    """The snapshot with the documents, at the head of `main`, of each epic that needs them and can show them.
+def with_documents(snapshot: Snapshot, mirror: Mirror, config: Config) -> tuple[Snapshot, tuple[int, ...]]:
+    """The snapshot with the documents, at the head of `main`, of each epic that needs them and can show them, and
+    the numbers, ascending, of the epics whose read failed in git.
 
-    An epic that is not in the steps phase, has no app, or whose plan is not visible keeps `documents` None, and
-    so does one whose read raises `GitError`: that epic waits for the next poll while the others are still read.
-    This function does no I/O of its own and logs nothing.
+    An epic that is not in the steps phase, has no app, or whose plan is not visible (a `main` the mirror lacks, an
+    empty merge commit) keeps `documents` None and is not in the list: it waits. So does one whose read raises
+    `GitError`, but that one is in the list, since nobody else would learn of it. Content the mirror cannot serve
+    is not a failure: `documents` reads it as no directory. This function does no I/O of its own and logs nothing.
     """
     issues = []
+    failed = []
     for issue in snapshot.issues:
         if needs_documents(issue):
             try:
                 issue = replace(issue, epic=_read(mirror, issue, issue.epic, snapshot, config))
             except GitError:
-                pass
+                failed.append(issue.number)
         issues.append(issue)
-    return replace(snapshot, issues=tuple(issues))
+    return replace(snapshot, issues=tuple(issues)), tuple(sorted(failed))
 
 
 # The phase of an epic and the stream it reads ----------------------------------------------------------------------
-import re  # noqa: E402  (kept with the code that uses them: this part of the module is added apart from the rest)
-from datetime import datetime, timezone  # noqa: E402
 
 PHASES = ("design", "plan", "steps")
 _GITHUB_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")

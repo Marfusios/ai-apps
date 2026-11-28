@@ -6,7 +6,7 @@ plans in it, and the plan linter and the dispatcher that splits a plan into step
 every `PLAN.md`, so a plan that passes the checker is a plan the split can use.
 
 A plan lives at `apps/<app>/docs/epics/<issue number>-<slug>/PLAN.md`, beside the epic's
-`DESIGN.md`. It starts with a title, the epic's issue number and a short overview:
+`DESIGN.md`. The directory's name is at most 100 characters. It starts with a title, the epic's issue number and a short overview:
 
 ```markdown
 # Plan: <epic title>

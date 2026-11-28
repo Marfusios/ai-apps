@@ -113,6 +113,14 @@ class EpicDirectoryTest(unittest.TestCase):
                 self.assertIsNone(epics.epic_directory([name], 12))
         self.assertIsNone(epics.epic_directory(["12-search"], 1))
 
+    def test_a_name_of_the_longest_length_is_the_epics_and_a_longer_one_is_not(self):
+        longest = "12-" + "a" * (plan.MAX_EPIC_DIRECTORY_CHARS - 3)
+        self.assertEqual(plan.MAX_EPIC_DIRECTORY_CHARS, 100)
+        self.assertEqual(len(longest), 100)
+        self.assertEqual(epics.epic_directory([longest], 12), longest)
+        self.assertIsNone(epics.epic_directory([longest + "a"], 12))
+        self.assertEqual(epics.epic_directories([longest + "a", "12-ok"], 12), ["12-ok"])
+
     def test_document_paths_lie_under_the_repository_root(self):
         self.assertEqual(epics.document_paths("alpha", "12-search"), (
             "apps/alpha/docs/epics/12-search", "apps/alpha/docs/epics/12-search/DESIGN.md",
@@ -274,6 +282,20 @@ class DocumentsTest(unittest.TestCase):
                 self.assertEqual(found, EpicDocuments(commit, "", None, ""))
                 self.assertEqual(mirror.calls, [])
 
+    def test_a_listing_over_the_cap_reads_as_no_directory(self):
+        class Huge(FakeMirror):
+            def list_directory(self, commit, path):
+                raise GitOutputTooLarge("ls-tree", 1_000_000)
+
+        self.assertEqual(self.read(Huge()), EpicDocuments(MAIN, "", None, ""))
+
+    def test_a_directory_name_over_the_limit_is_not_the_epics_and_the_mirror_is_not_asked_to_read_it(self):
+        name = "12-" + "a" * (plan.MAX_EPIC_DIRECTORY_CHARS - 2)
+        self.assertEqual(len(name), plan.MAX_EPIC_DIRECTORY_CHARS + 1)
+        mirror = FakeMirror(directories={ROOT: (("tree", name),)})
+        self.assertEqual(self.read(mirror), EpicDocuments(MAIN, "", None, ""))
+        self.assertFalse(any(call[0] == "read_file" for call in mirror.calls))
+
     def test_a_failure_of_the_mirror_reaches_the_caller(self):
         with self.assertRaises(GitError):
             self.read(FakeMirror(failing=("epics",)))
@@ -336,7 +358,8 @@ class WithDocumentsTest(unittest.TestCase):
         return next(issue for issue in result.issues if issue.number == number).epic.documents
 
     def test_an_epic_in_the_steps_phase_gets_its_documents_at_the_head_of_main(self):
-        result = epics.with_documents(snapshot(epic_issue()), FakeMirror(), CONFIG)
+        result, failed = epics.with_documents(snapshot(epic_issue()), FakeMirror(), CONFIG)
+        self.assertEqual(failed, ())
         found = self.documents_of(result, 12)
         self.assertEqual(found.commit, MAIN)
         self.assertEqual(found.directory, f"{ROOT}/12-search")
@@ -348,20 +371,21 @@ class WithDocumentsTest(unittest.TestCase):
                   epic_issue(6, state=EpicState(pull(1), pull(2, merged=False))), epic_issue(7, kind="fix"))
         original = snapshot(*issues)
         mirror = FakeMirror()
-        result = epics.with_documents(original, mirror, CONFIG)
+        result, failed = epics.with_documents(original, mirror, CONFIG)
         self.assertEqual(result, original)
+        self.assertEqual(failed, ())
         self.assertEqual(mirror.calls, [])
 
     def test_a_main_that_could_not_be_read_gives_no_documents_and_asks_nothing(self):
         mirror = FakeMirror()
         original = snapshot(epic_issue(), main_sha="")
-        self.assertEqual(epics.with_documents(original, mirror, CONFIG), original)
+        self.assertEqual(epics.with_documents(original, mirror, CONFIG), (original, ()))
         self.assertEqual(mirror.calls, [])
 
     def test_a_merge_that_is_not_visible_leaves_the_documents_none(self):
         original = snapshot(epic_issue())
         mirror = FakeMirror(ancestors=())
-        self.assertEqual(epics.with_documents(original, mirror, CONFIG), original)
+        self.assertEqual(epics.with_documents(original, mirror, CONFIG), (original, ()))
         self.assertFalse(any(call[0] in ("list_directory", "read_file") for call in mirror.calls))
 
     def test_a_failing_read_leaves_that_epic_none_and_the_others_are_still_read(self):
@@ -373,7 +397,8 @@ class WithDocumentsTest(unittest.TestCase):
             failing=("beta",),
         )
         third = replace(epic_issue(13), body="### App\n\nbeta\n")
-        result = epics.with_documents(snapshot(epic_issue(12), third, epic_issue(14)), mirror, CONFIG)
+        result, failed = epics.with_documents(snapshot(epic_issue(12), third, epic_issue(14)), mirror, CONFIG)
+        self.assertEqual(failed, (13,))
         self.assertIsNone(self.documents_of(result, 13))
         self.assertTrue(self.documents_of(result, 12).plan.ok)
         self.assertTrue(self.documents_of(result, 14).plan.ok)
@@ -384,7 +409,38 @@ class WithDocumentsTest(unittest.TestCase):
                 raise GitError("rev-parse", 128)
 
         original = snapshot(epic_issue())
-        self.assertEqual(epics.with_documents(original, Broken(), CONFIG), original)
+        self.assertEqual(epics.with_documents(original, Broken(), CONFIG), (original, (12,)))
+
+    def test_the_failed_epics_are_named_in_ascending_order_whatever_the_order_of_the_snapshot(self):
+        mirror = FakeMirror(failing=("epics",))
+        _, failed = epics.with_documents(snapshot(epic_issue(30), epic_issue(4), epic_issue(12)), mirror, CONFIG)
+        self.assertEqual(failed, (4, 12, 30))
+
+    def test_a_listing_over_the_cap_is_content_and_not_a_failure(self):
+        class Huge(FakeMirror):
+            def list_directory(self, commit, path):
+                raise GitOutputTooLarge("ls-tree", 1_000_000)
+
+        result, failed = epics.with_documents(snapshot(epic_issue()), Huge(), CONFIG)
+        self.assertEqual(failed, ())
+        self.assertEqual(self.documents_of(result, 12), EpicDocuments(MAIN, "", None, ""))
+
+    def test_a_plan_over_the_cap_is_the_parsers_problem_and_not_a_failure(self):
+        big = b"x" * (plan.MAX_PLAN_BYTES + 1)
+        mirror = FakeMirror(files={f"{ROOT}/12-search/PLAN.md": big})
+        result, failed = epics.with_documents(snapshot(epic_issue()), mirror, CONFIG)
+        self.assertEqual(failed, ())
+        self.assertEqual(self.documents_of(result, 12).plan, plan.parse_bytes(big, epic=12))
+
+    def test_an_empty_merge_commit_and_a_main_the_mirror_lacks_are_not_visible_and_not_failures(self):
+        cases = {
+            "empty merge commit": (snapshot(epic_issue(state=EpicState(pull(1), pull(2, merge="")))), FakeMirror()),
+            "main the mirror lacks": (snapshot(epic_issue()), FakeMirror(commits=(MERGE,))),
+        }
+        for label, (original, mirror) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(epics.with_documents(original, mirror, CONFIG), (original, ()))
+                self.assertFalse(any(call[0] in ("list_directory", "read_file") for call in mirror.calls))
 
 
 class RealMirrorTest(unittest.TestCase):

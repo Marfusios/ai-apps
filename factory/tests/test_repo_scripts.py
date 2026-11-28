@@ -201,6 +201,23 @@ class RepoScriptTests(unittest.TestCase):
                 )
                 shutil.rmtree(path.parent)
 
+    def test_a_directory_name_over_one_hundred_characters_fails_with_the_directory_error(self) -> None:
+        self.assertEqual(self.new_app().returncode, 0)
+        longest = "12-" + "a" * 97
+        self.assertEqual(len(longest), 100)
+        self.write_plan(self.plan_text(1), longest)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        too_long = longest + "a"
+        path = self.write_plan(self.plan_text(1), too_long)
+        shutil.rmtree(self.plan_path(longest).parent)
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            self.plan_lines(result),
+            [f"{path.relative_to(self.repo)}: an epic's directory must be named <issue number>-<slug>"],
+        )
+
     def test_a_plan_deeper_than_an_epics_directory_is_not_read_as_an_epics(self) -> None:
         self.assertEqual(self.new_app().returncode, 0)
         deeper = self.repo / "apps" / "demo-app" / "docs" / "epics" / "12-search" / "extra" / "PLAN.md"

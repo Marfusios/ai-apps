@@ -284,11 +284,16 @@ def _checked_commit(sha: object) -> str:
     return sha
 
 
+def _is_component(name: str) -> bool:
+    """One path component: letters, digits, dots, hyphens and underscores, not led by `-`, not made only of dots."""
+    return bool(PATH_COMPONENT.fullmatch(name)) and not name.startswith("-") and bool(name.strip("."))
+
+
 def _checked_path(path: object) -> str:
     """A path of letters, digits, dots, hyphens and underscores in components, none made only of dots or led by `-`."""
     components = path.split("/") if isinstance(path, str) and len(path) <= MAX_PATH_CHARS else [""]
     for component in components:
-        if not PATH_COMPONENT.fullmatch(component) or component.startswith("-") or not component.strip("."):
+        if not _is_component(component):
             raise GitError("read", "refused: a path must be components of letters, digits, dots, hyphens and underscores")
     return path
 
@@ -333,7 +338,7 @@ def is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
 def _entry(repo: Path, commit: str, path: str) -> tuple[str, str, str] | None:
     """The mode, type and id of the one tree entry at `path`, from a single `ls-tree` answer; None when there is none.
 
-    A path that git matched under another case (a mirror on a case-insensitive file system) is no entry.
+    The record read must be the path asked for: an entry whose name differs from it is no entry.
     """
     status, output = _plumbing(repo, "ls-tree", "-z", _checked_commit(commit), "--", _checked_path(path),
                                max_output=ENTRY_LIMIT)
@@ -362,7 +367,8 @@ def _parse_entry(record: bytes) -> tuple[str, str, str, str] | None:
 
 def list_directory(repo: Path, commit: str, path: str) -> tuple[tuple[str, str], ...] | None:
     """The `(type, name)` of each entry of the tree at `path` in `commit`, as git prints them (`blob`, `tree`,
-    `commit`); None when that path is no tree there (a file, a link, a submodule or nothing).
+    `commit`); None when that path is no tree there (a file, a link, a submodule or nothing). A commit the
+    repository lacks raises GitError, not None: a caller checks `has_commit` or `visible` first.
 
     A name that is not a strict path component is left out, since no later path could use it. The listing is read
     under a cap of DIRECTORY_LIMIT bytes, and more raises GitOutputTooLarge; a failure of git raises GitError.
@@ -381,13 +387,10 @@ def list_directory(repo: Path, commit: str, path: str) -> tuple[tuple[str, str],
     return tuple(listed)
 
 
-def _is_component(name: str) -> bool:
-    return bool(PATH_COMPONENT.fullmatch(name)) and not name.startswith("-") and bool(name.strip("."))
-
-
 def read_file(repo: Path, commit: str, path: str, limit: int) -> bytes | None:
     """The bytes of the regular file at `path` in `commit`; None when there is none, or the entry is a link, a tree
-    or a submodule (a link's content is only a path, which must never be followed).
+    or a submodule (a link's content is only a path, which must never be followed). A commit the repository lacks
+    raises GitError, not None: a caller checks `has_commit` or `visible` first.
 
     The entry's mode and blob id come from one `ls-tree` answer and that blob is read by its id, so the type that
     was checked is the object that is read. The read is capped at `limit` bytes: git is stopped at the first byte
@@ -396,7 +399,10 @@ def read_file(repo: Path, commit: str, path: str, limit: int) -> bytes | None:
     entry = _entry(repo, commit, path)
     if entry is None or entry[0] not in REGULAR_FILE_MODES or entry[1] != "blob":
         return None
-    return run_git(repo, NO_REPLACE, "cat-file", "blob", entry[2], max_output=limit)
+    status, data = _plumbing(repo, "cat-file", "blob", entry[2], max_output=limit)
+    if status != 0:
+        raise GitError("cat-file", status)
+    return data
 
 
 class MirrorReader:
