@@ -689,7 +689,9 @@ nothing leaves the head as it was, and the same head is not handed over twice.
   starts a revise run, and a fix you push yourself starts nothing. The retry reads the head's
   checks. While one fails, a fix run starts at round 1. Once they have passed, no run starts and
   the pull request is handed over. While they are running, the factory waits for them, so you may
-  comment right after the rerun.
+  comment right after the rerun. The retry stays in force until a run or a hand-off answers it:
+  if you push a fix of your own while it waits and a check of the new head fails, the fix run
+  starts.
 - **After a fix run that failed.** The same holds: a fix run that could not make the checks pass
   (a flaky test it may not change, a fault on the runner) says why in its comment and waits.
   Rerun the check, comment `/factory retry`, and the pull request is handed over once the checks
@@ -964,7 +966,8 @@ answers with a normal reply and no reset time, counts the same way and waits a m
   `factory-` while the issue still shows `status:building`. Its job stays running. Restart the
   runner (`systemctl --user restart factory-runner.service`, as the runner): it records the job as **ended without a
   result** with the reason `internal`, and `/factory retry` runs it again.
-- **An open pull request, `status:building`, and no run or hand-off after a done run.** The checks
+- **An open pull request, `status:building`, and no run or hand-off after a done run or after
+  `/factory retry` on a failed fix run.** The checks
   of its head are pending: one of `repository`, `apps` and `review` is missing, cancelled or
   skipped, and no notice says so yet. The pull request's Checks tab shows which; rerun it there.
   When the checks pass but no hand-off comment appears, the dispatcher's log names the failed

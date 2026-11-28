@@ -222,7 +222,7 @@ All steering happens on GitHub:
 | --- | --- |
 | A trusted person applies `factory:fix` | Starts a small-change run |
 | A trusted person replies after the agent's questions | The next run starts, with the reply in its context |
-| A trusted person comments `/factory retry` | Runs again after a failure, a timeout, a refused job, a rejected result, used-up fix rounds, or a pull request closed without merging |
+| A trusted person comments `/factory retry` | Runs again after a failure, a timeout, a refused job, a rejected result, used-up fix rounds, or a pull request closed without merging. A fix run starts only while a check still fails: once the checks have passed, the pull request is handed over instead |
 | A trusted person writes a line `app: <name>` | Picks the app the run works on |
 | A trusted person submits a review that requests changes or leaves comments | One revise run that answers every thread of the review |
 | A trusted person comments `/factory revise <instruction>` | One revise run that carries out the instruction |

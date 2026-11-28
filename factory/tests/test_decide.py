@@ -592,6 +592,47 @@ class RetryOfAFixRunTest(unittest.TestCase):
                 command = comment(10, "/factory revise rename it")
                 self.assertEqual(run(in_flight(checks_pull(state), *self.FAILED, self.RETRY, command)), start("revise"))
 
+    def test_pause_and_halt_hold_back_the_fix_run_and_not_the_hand_off_or_the_wait(self):
+        """Pause and halt hold back new runs only, and a retry that finds nothing to fix asks for none."""
+        history = (*self.FAILED, self.RETRY)
+        cases = (
+            ("paused", ("factory:fix", "factory:pause", NEEDS_HUMAN), False),
+            ("halted", ("factory:fix", NEEDS_HUMAN), True),
+        )
+        for name, labels, halted in cases:
+            with self.subTest(name):
+                passed = issue(12, labels=labels, comments=history, pull=checks_pull("passed"))
+                self.assertEqual(run(passed, halted=halted), [SetStatus(12, BUILDING, (NEEDS_HUMAN,)), HandOff(12)])
+                pending = issue(12, labels=labels, comments=history, pull=checks_pull("pending"))
+                self.assertEqual(run(pending, halted=halted), [SetStatus(12, BUILDING, (NEEDS_HUMAN,))])
+                failed = issue(12, labels=labels, comments=history, pull=checks_pull("failed"))
+                self.assertEqual(run(failed, halted=halted), [SetStatus(12, QUEUED, (NEEDS_HUMAN,))])
+
+    def test_a_retry_that_finds_nothing_to_fix_leaves_the_start_slot_to_another_issue(self):
+        history = (*self.FAILED, self.RETRY)
+        other = [SetStatus(13, BUILDING, ()), StartJob(13, "demo")]
+        for state, own in (("passed", [HandOff(12)]), ("pending", [])):
+            with self.subTest(state=state):
+                actions = run(building_issue(checks_pull(state), *history), issue(13))
+                self.assertEqual(actions, [*own, *other])
+        taken = run(building_issue(checks_pull("failed"), *history), issue(13))
+        self.assertEqual(taken, [StartJob(12, "demo", "fix", 1), SetStatus(13, QUEUED, ())])
+
+    def test_the_retry_stays_in_force_while_it_waits_so_a_later_failed_check_starts_the_fix_run(self):
+        """Nothing is written while the retry waits, so the same comment is read against the head's checks later."""
+        waited = building_issue(checks_pull("pending"), *self.FAILED, self.RETRY)
+        self.assertEqual(run(waited), [])
+        later = building_issue(checks_pull("failed"), *self.FAILED, self.RETRY)
+        self.assertEqual(run(later), [StartJob(12, "demo", "fix", 1)])
+        moved = dataclasses.replace(checks_pull("failed"), head_sha="f" * 40)
+        self.assertEqual(run(building_issue(moved, *self.FAILED, self.RETRY)), [StartJob(12, "demo", "fix", 1)])
+
+    def test_a_cancelled_check_is_waited_for_like_a_running_one(self):
+        cancelled = dataclasses.replace(
+            checks_pull("passed"), checks=tuple(Check(name, "other", index) for index, name in
+                                                enumerate(CONFIG.dispatcher.required_checks)))
+        self.assertEqual(run(building_issue(cancelled, *self.FAILED, self.RETRY)), [])
+
     def test_a_retry_of_a_revise_run_starts_it_whatever_the_checks_say(self):
         """A revise run answers a person, not the checks."""
         for state in ("passed", "pending", "failed"):
@@ -2288,6 +2329,17 @@ class StepLifeTest(unittest.TestCase):
         self.assertEqual(self.epic_and(step), [EPIC_BUILDING, PostNotice(21, "fix-rounds-exhausted"), SetStatus(21, NEEDS_HUMAN, (BUILDING,))])
         retried = self.step(stage_comment(4, "fix", round=3), notice_comment(5, "fix-rounds-exhausted"), comment(6, "/factory retry"), pr=failed)
         self.assertEqual(self.epic_and(retried), [EPIC_BUILDING, StartJob(21, "demo", "fix", 1)])
+
+    def test_a_retry_of_a_failed_fix_run_reads_the_checks_first(self):
+        history = (stage_comment(4, "fix", "failed", round=1), comment(5, "/factory retry"))
+        waiting = (STEP, NEEDS_HUMAN)
+        back_to_building = SetStatus(21, BUILDING, (NEEDS_HUMAN,))
+        passed = self.step(*history, pr=checks_pull("passed"), labels=waiting)
+        self.assertEqual(self.epic_and(passed), [EPIC_BUILDING, back_to_building, HandOff(21)])
+        pending = self.step(*history, pr=checks_pull("pending"), labels=waiting)
+        self.assertEqual(self.epic_and(pending), [EPIC_BUILDING, back_to_building])
+        failed = self.step(*history, pr=checks_pull("failed"), labels=waiting)
+        self.assertEqual(self.epic_and(failed), [EPIC_BUILDING, back_to_building, StartJob(21, "demo", "fix", 1)])
 
     def test_passing_checks_hand_the_pull_request_over_once(self):
         passed = checks_pull("passed")

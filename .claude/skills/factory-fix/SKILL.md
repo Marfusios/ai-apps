@@ -16,9 +16,8 @@ checked out at the pull request's head, `$FACTORY_BASE_SHA`. `<app>` below is `a
 `factory/config.toml` (3). The factory starts a fix run after each finished run whose checks
 failed, and when they still fail after the last round it stops and asks a person; a person's
 answer or `/factory retry` starts again at round 1 (a retry only while a check still fails). A
-round above 1 means the last fix run did not
-make the checks pass: read the factory's earlier run comments in `context.md` first, and do not
-try the same fix again.
+round above 1 means the last fix run did not make the checks pass: read the factory's earlier
+run comments in `context.md` first, and do not try the same fix again.
 
 `$FACTORY_JOB_DIR/context.md` holds the issue, the comments, and after them these sections, each
 under a heading the dispatcher writes:
