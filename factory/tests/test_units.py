@@ -1,13 +1,15 @@
 """Tests for the unit of work a run belongs to: its branch, its epic and step, and what must hold before it starts."""
 
+import ast
 import dataclasses
 import unittest
+from pathlib import Path
 
-from factory import compose, plan
-from factory.snapshot import Bot, Comment, EpicState, Issue, PullRequest, step_link
+from factory import compose, plan, units
+from factory.snapshot import Bot, Comment, EpicDocuments, EpicState, Issue, PullRequest, step_link
 from factory.units import (
-    NO_STEP_LINE, NotReady, PlanChanged, Unit, design_path, is_first_run, job_title, require_dependencies,
-    require_design_in, require_first_text, require_main, step_lead, step_to_build, unit_of, with_plan_base,
+    NotReady, PlanChanged, Unit, design_path, is_first_run, job_title, require_dependencies, require_design_in,
+    require_first_text, require_main, require_merges_known, require_step_unmoved, step_lead, step_to_build, unit_of, with_plan_base,
 )
 
 BOT = Bot("factory-test[bot]", 4242)
@@ -211,6 +213,18 @@ class StepTest(unittest.TestCase):
             with self.subTest(step_id=step_id), self.assertRaises(PlanChanged):
                 step_to_build(parsed, step_id)
 
+    def test_the_newest_plan_must_hold_the_step_in_the_same_text(self):
+        step = parsed_plan().step("S2")
+        require_step_unmoved(parsed_plan(), step)
+        other = dataclasses.replace(step, digest="e" * 64)
+        for newest in (None, plan.parse("nothing", epic=12)):
+            with self.subTest(newest=newest), self.assertRaises(PlanChanged) as raised:
+                require_step_unmoved(newest, step)
+            self.assertEqual(str(raised.exception), units.PLAN_MOVED)
+        with self.assertRaises(PlanChanged) as raised:
+            require_step_unmoved(parsed_plan(), other)
+        self.assertEqual(str(raised.exception), units.PLAN_MOVED)
+
     def test_a_first_run_needs_the_text_its_issue_was_made_from(self):
         step = parsed_plan().step("S2")
         require_first_text(step, step_issue())
@@ -240,6 +254,43 @@ class StepTest(unittest.TestCase):
                 with self.assertRaises(NotReady):
                     require_dependencies(mirror, step, epic, {21: first, 22: step_issue(22)}, MAIN)
 
+    def test_a_dependency_is_checked_against_the_head_of_main_the_poll_saw_and_nothing_else(self):
+        step = parsed_plan().step("S2")
+        epic = dataclasses.replace(epic_issue(), epic=EpicState(None, None, (21, 22)))
+        first = dataclasses.replace(step_issue(21, "S1"), open=False, pull_request=merged_pull(MERGE))
+        issues = {21: first, 22: step_issue(22)}
+        branch_head = "d" * 40  # a restart's base: cut before the dependency merged, so it never shows the merge
+        require_dependencies(StubMirror(ancestors=[(MERGE, MAIN)]), step, epic, issues, MAIN)
+        with self.assertRaises(NotReady) as raised:
+            require_dependencies(StubMirror(ancestors=[(MERGE, branch_head)]), step, epic, issues, MAIN)
+        self.assertEqual(str(raised.exception), units.DEPENDENCY_NOT_IN_MAIN)
+
+    def test_a_dependency_without_a_merge_commit_in_the_snapshot_has_its_own_message(self):
+        step = parsed_plan().step("S2")
+        epic = dataclasses.replace(epic_issue(), epic=EpicState(None, None, (21, 22)))
+        for pull_request in (None, merged_pull(""), pull("factory/step-21", merge_commit_sha=MERGE)):
+            with self.subTest(pull=pull_request):
+                first = dataclasses.replace(step_issue(21, "S1"), open=False, pull_request=pull_request)
+                issues = {21: first, 22: step_issue(22)}
+                with self.assertRaises(NotReady) as raised:
+                    require_dependencies(StubMirror(), step, epic, issues, MAIN)
+                self.assertEqual(str(raised.exception), units.DEPENDENCY_NOT_MERGED)
+
+    def test_the_early_check_reads_the_plan_the_poll_saw_and_waits_for_none(self):
+        unit = unit_of(step_issue(22), "step", None)
+        epic = dataclasses.replace(epic_issue(), epic=EpicState(None, None, (21, 22)))
+        first = dataclasses.replace(step_issue(21, "S1"), open=False, pull_request=merged_pull(""))
+        issues = {21: first, 22: step_issue(22)}
+        no_documents = dataclasses.replace(epic, epic=EpicState(None, None, (21, 22), None))
+        require_merges_known(unit, None, issues)
+        require_merges_known(unit, no_documents, issues)  # the later reads of the start decide
+        read = EpicDocuments(MAIN, DIRECTORY, parsed_plan(), "e" * 64)
+        known = dataclasses.replace(epic, epic=EpicState(None, None, (21, 22), read))
+        with self.assertRaises(NotReady):
+            require_merges_known(unit, known, issues)
+        unknown_step = dataclasses.replace(unit, step_id="S9")
+        require_merges_known(unknown_step, known, issues)
+
     def test_a_step_without_dependencies_needs_nothing(self):
         step = parsed_plan().step("S1")
         require_dependencies(StubMirror(), step, epic_issue(), {}, MAIN)
@@ -256,8 +307,36 @@ class StepTest(unittest.TestCase):
     def test_the_title_is_the_identifier_and_the_plans_title(self):
         self.assertEqual(job_title(parsed_plan().step("S2")), "S2: Build S2")
 
-    def test_the_line_for_a_step_the_plan_lost_is_fixed(self):
-        self.assertEqual(NO_STEP_LINE, "The plan on main no longer holds this step.")
+
+class FixedMessagesTest(unittest.TestCase):
+    """A message of `NotReady` or `PlanChanged` is logged with the failed action, so it is one of a few constants."""
+
+    def raised_messages(self) -> list[tuple[str, int, ast.expr | None]]:
+        found = []
+        for path in sorted(Path(units.__file__).parent.glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                is_raise = isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call)
+                name = getattr(node.exc.func, "id", "") if is_raise else ""
+                if name in ("NotReady", "PlanChanged"):
+                    found.append((path.name, node.lineno, node.exc.args[0] if node.exc.args else None))
+        return found
+
+    def test_every_message_either_exception_is_raised_with_is_a_constant_of_the_units_module(self):
+        raised = self.raised_messages()
+        self.assertGreaterEqual(len(raised), 8)
+        for file, line, argument in raised:
+            with self.subTest(file=file, line=line):
+                reference = argument.attr if isinstance(argument, ast.Attribute) else getattr(argument, "id", "")
+                self.assertRegex(reference, r"[A-Z][A-Z_]+", "a message must be a named constant, not text built here")
+                self.assertIsInstance(getattr(units, reference), str)
+                if isinstance(argument, ast.Attribute):
+                    self.assertEqual(argument.value.id, "units")
+
+    def test_the_constants_are_few_and_hold_no_placeholder(self):
+        used = {getattr(argument, "attr", getattr(argument, "id", "")) for _, _, argument in self.raised_messages()}
+        self.assertLessEqual(len(used), 12)
+        for name in used:
+            self.assertNotRegex(getattr(units, name), r"[{}%]")
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ try:
 except ImportError:  # not on Windows: there the lock is skipped
     fcntl = None
 
-from factory import compose, epics, gitops, jobs, snapshot, threads, units
+from factory import compose, epics, gitops, jobs, plan, snapshot, threads, units
 from factory.config import Config, ConfigError, is_trusted
 from factory.config import load as load_config
 from factory.decide import (
@@ -67,6 +67,7 @@ class NoPullRequest(Exception):
 # are decided again by the next poll; a `ValueError` (a text or a record the factory's own checks refuse) is a failed
 # action too, but of an action only: the loop of `tick` catches it beside these, `run` does not.
 RECOVERABLE = (GitHubError, GitError, SpoolError, AuthError, NoPullRequest, PlanChanged, NotReady, OSError)
+FIXED_MESSAGE_ERRORS = (NotReady, PlanChanged)  # their messages are constants of `units`, by their contracts
 
 NO_MAIN_LINE = "the head of main is unknown, so the epics that need their documents wait"
 LACKS_MAIN_LINE = "the mirror lacks the head of main, so the epics that need their documents wait"
@@ -215,10 +216,11 @@ def _retry_delay(failures: int) -> timedelta:
 
 
 class Git(Protocol):
-    """The part of `factory.gitops` the dispatcher uses, so that a test can stand in for the network.
+    """The network and work-repository part of `factory.gitops` the dispatcher uses, so that a test can stand in for it.
 
-    What it reads of the mirror's files and history it reads with `gitops.MirrorReader`, which runs only plumbing on
-    the mirror's own objects and never touches the network.
+    It has no reader of commits or trees. Those are read through `gitops.MirrorReader`, straight from the mirror's own
+    objects with plumbing that never touches the network, so a test reads a real repository there and stands in for
+    nothing.
     """
 
     def ensure_mirror(self, mirror: Path, url: str, token: str) -> None: ...
@@ -316,7 +318,7 @@ class Dispatcher:
             except RateLimited:
                 raise
             except (*RECOVERABLE, ValueError) as error:  # ValueError: a text or record the factory's checks refuse
-                log.error("%s failed: %s", action.describe(), type(error).__name__)
+                log.error("%s failed: %s", action.describe(), _failure_words(error))
                 if hasattr(action, "issue"):
                     failed_issues.add(action.issue)
         return actions
@@ -351,22 +353,27 @@ class Dispatcher:
         if gitops.SHA.fullmatch(main) is None:
             log.warning(NO_MAIN_LINE)
             return current
-        reader = self._reader()
-        if not self._mirror_holds(reader, main, dry_run):
+        if not self._mirror_holds(self._reader(), main, fetch=not dry_run):
             return current
-        found, failed = epics.with_documents(current, reader, self._config)
+        found, failed = epics.with_documents(current, self._reader(), self._config)
         for number in failed:
             log.error(UNREAD_DOCUMENTS_LINE, number)
         return found
 
-    def _mirror_holds(self, reader: gitops.MirrorReader, commit: str, dry_run: bool) -> bool:
-        """Whether the mirror holds the commit, fetching it once when it does not (never with `dry_run`)."""
+    def _mirror_holds(self, reader: gitops.MirrorReader, commit: str, *, fetch: bool = True) -> bool:
+        """Whether the mirror holds the commit, fetching it once when it does not (never with `fetch` false: a dry run).
+
+        A fetch that fails the way the next poll may not (git, a token, the disk, GitHub but for its rate limit, which
+        ends the poll) logs one fixed line and answers no; so does a mirror that lacks the commit after the fetch.
+        """
         if _holds(reader, commit):
             return True
-        if not dry_run:
+        if fetch:
             try:
                 self._fetch_mirror()
-            except (GitError, AuthError, OSError):
+            except RateLimited:
+                raise
+            except (GitError, AuthError, GitHubError, OSError):
                 log.error(FETCH_LINE)
                 return False
             if _holds(reader, commit):
@@ -512,8 +519,8 @@ class Dispatcher:
         """The epic's documents at the head of `main` as GitHub shows it now, not as the poll did.
 
         The mirror is fetched when it lacks that head. None when the read is not possible: no app, an empty or odd
-        head, a commit the mirror still lacks after the fetch, or git failing; the splitter then writes nothing. A
-        failed request for the head is not None: it raises, and the action fails.
+        head, a commit the mirror still lacks after the fetch (or a fetch that failed), or git failing; the splitter
+        then writes nothing. A failed request for the head is not None: it raises, and the action fails.
         """
         def read(epic: Issue) -> EpicDocuments | None:
             app = jobs.choose_epic_app(epic, apps, self._config, new_app=False)
@@ -522,10 +529,8 @@ class Dispatcher:
                 return None
             reader = self._reader()
             try:
-                if not _holds(reader, head):
-                    self._fetch_mirror()
-                    if not _holds(reader, head):
-                        return None
+                if not self._mirror_holds(reader, head):
+                    return None
                 return epics.documents(reader, commit=head, app=app, epic=epic.number)
             except GitError:
                 return None
@@ -543,6 +548,8 @@ class Dispatcher:
     def _start_job(self, issue: Issue, action: StartJob, now: datetime, poll: _Poll) -> None:
         pull = _pull_request_to_work_on(issue) if action.stage in PULL_REQUEST_STAGES else None  # before any fetch
         unit = units.unit_of(issue, action.stage, pull)
+        if unit.kind == "step":  # a start that cannot succeed fails before a fetch
+            units.require_merges_known(unit, poll.issues.get(unit.epic), poll.issues)
         settings = self._settings
         self._fetch_mirror()
         self._git.ensure_workrepo(settings.workrepo, settings.mirror)
@@ -602,30 +609,51 @@ class Dispatcher:
         return _Job(jobs.context(run.issue, self._config, self._settings.bot), {})
 
     def _plan_job(self, run: _Run) -> _Job:
-        """The epic's context and where its merged design is at the run's base, which must hold the design's merge."""
+        """The epic's context and where its merged design is on `main` at the head the poll saw.
+
+        The run's base must hold the design's merge. A restart's base is its branch's head, not a commit of `main`, so
+        the design is looked up, and named, at the poll's head of `main`, which the mirror must hold.
+        """
         reader = self._reader()
         state = run.issue.epic
+        main = run.poll.main_sha
         units.require_design_in(reader, state.design if state is not None else None, run.base)
-        path = units.design_path(reader, run.base, run.action.app, run.unit.epic)
-        context = jobs.context(run.issue, self._config, self._settings.bot,
-                               sections=[jobs.design_section(path, run.base)])
+        units.require_main(reader, main)
+        path = units.design_path(reader, main, run.action.app, run.unit.epic)
+        context = jobs.context(run.issue, self._config, self._settings.bot, sections=[jobs.design_section(path, main)])
         return _Job(context, {})
 
     def _step_job(self, run: _Run) -> _Job:
         """A step's context: its own text on `main` (as the poll saw `main`), then its stream's comments.
 
-        The step must be in a usable plan there. A step that never ran must also have the text its issue was made
-        from; a restart builds the text as `main` has it now. Every step it depends on must have merged into the base.
+        The step must be in a usable plan there, and still be there, in the same text, in the freshest `main` the
+        mirror holds. A step that never ran must also have the text its issue was made from; a restart builds the text
+        as `main` has it now. Every step it depends on must have merged into `main` as the poll saw it.
         """
         bot = self._settings.bot
         documents = self._documents_at_main(run)
         parsed = epics.usable_plan(documents)
         step = units.step_to_build(parsed, run.unit.step_id)
+        self._require_step_unmoved(run, step)
         if units.is_first_run(run.issue, bot):
             units.require_first_text(step, run.issue)
-        units.require_dependencies(self._reader(), step, run.poll.issues[run.unit.epic], run.poll.issues, run.base)
+        units.require_dependencies(self._reader(), step, run.poll.issues[run.unit.epic], run.poll.issues,
+                                   run.poll.main_sha)
         lead = units.step_lead(step, parsed, documents.directory, run.unit.epic, run.poll.main_sha)
         return _Job(jobs.context(run.issue, self._config, bot, lead=lead), {}, units.job_title(step))
+
+    def _require_step_unmoved(self, run: _Run, step: plan.Step) -> None:
+        """Raise `PlanChanged` when the freshest `main` of the mirror holds the step in other text, or not at all.
+
+        The poll's head of `main` stays the run's base and the place its text is read, but the fetch before it may have
+        brought newer commits, and a run must not build text that `main` no longer holds: the next poll would post
+        `step-changed` while a paid run builds the old text. A mirror whose `main` is the poll's reads nothing twice.
+        """
+        newest = self._git.resolve(self._settings.mirror, MAIN_BRANCH)
+        if newest is None or newest == run.poll.main_sha:
+            return
+        documents = epics.documents(self._reader(), commit=newest, app=run.action.app, epic=run.unit.epic)
+        units.require_step_unmoved(epics.usable_plan(documents), step)
 
     def _pull_request_job(self, run: _Run) -> _Job:
         """A fix or revise run's sections and files, after the step's lead on a step's pull request.
@@ -652,7 +680,7 @@ class Dispatcher:
         reader = self._reader()
         epic = run.poll.issues.get(run.unit.epic)
         if epic is None or not epics.visible(reader, epic, run.poll.main_sha):
-            raise NotReady("the plan is not visible in the head of main")
+            raise NotReady(units.PLAN_NOT_VISIBLE)
         return epics.documents(reader, commit=run.poll.main_sha, app=run.action.app, epic=run.unit.epic)
 
     def _pull_request_context(
@@ -730,6 +758,14 @@ def _sleep(stop: threading.Event, seconds: float) -> None:
         if remaining <= 0:
             return
         stop.wait(min(SLEEP_SLICE_SECONDS, remaining))
+
+
+def _failure_words(error: Exception) -> str:
+    """What a failed action's log line says of the error: its type, and for the two types whose message is a fixed
+    constant of `units` (`NotReady`, `PlanChanged`) the message too, so that a start held back for good says why.
+    Any other message may hold text of GitHub's, a plan's or a path, and is not logged."""
+    name = type(error).__name__
+    return f"{name}: {error}" if isinstance(error, FIXED_MESSAGE_ERRORS) else name
 
 
 def _poll_failure(error: Exception) -> str:

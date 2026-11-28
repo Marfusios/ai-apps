@@ -842,6 +842,8 @@ class DocumentBranchTests(EvaluateFixture):
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn("commit abc1234", problems[0])
                 self.assertIn("close the epic", problems[0])
+                self.assertIn("only a person closes an epic", problems[0])
+                self.assertNotIn("only the factory", problems[0])
                 self.assertNotIn("ZZQUUX", problems[0])
 
     def test_a_step_branch_is_checked_as_today(self) -> None:

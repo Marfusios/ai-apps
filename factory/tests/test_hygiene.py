@@ -130,6 +130,11 @@ class ClosesEpicTests(unittest.TestCase):
             with self.subTest(message=message):
                 self.assertFalse(hygiene.closes_epic(message, 12))
 
+    def test_the_rule_says_that_a_person_closes_an_epic_and_never_the_factory(self) -> None:
+        words = " ".join((hygiene.closes_epic.__doc__ or "").split())
+        self.assertIn("which only a person closes", words)
+        self.assertNotIn("only the factory", words)
+
     def test_a_number_that_cannot_be_an_epic_closes_nothing(self) -> None:
         for epic in (0, -1, True, None, "12"):
             with self.subTest(epic=epic):

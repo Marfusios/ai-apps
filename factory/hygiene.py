@@ -121,7 +121,7 @@ def message_problems(message: str, own_issue: int | None) -> list[str]:
 def closes_epic(message: str, epic: int) -> bool:
     """Whether a closing keyword stands directly before a reference to issue `epic` in a commit message.
 
-    Merging a pull request whose commit says so closes the epic, which only the factory may do once its steps are
+    Merging a pull request whose commit says so closes the epic, which only a person closes, once its steps are
     done; the rule is for the commits of a design or a plan. A number that cannot be an issue's closes nothing.
     """
     if not isinstance(epic, int) or isinstance(epic, bool) or epic < 1:

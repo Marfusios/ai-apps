@@ -4,10 +4,19 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from factory import epics, gitops, jobs, plan
-from factory.snapshot import Bot, Issue, PullRequest, branch_for, branch_kind, work_branches
+from factory.snapshot import STAGE_KINDS, Bot, Issue, PullRequest, branch_for, branch_kind, work_branches
 
 NO_STEP_LINE = "The plan on main no longer holds this step."
-FIRST_KINDS = {"fix_issue": "fix", "design": "design", "plan": "plan", "step": "step"}  # a first stage's branch kind
+# What `NotReady` and `PlanChanged` say. The dispatcher logs these two with the action that failed, so each message is
+# one of these constants: never a text of GitHub's, of a plan or a path.
+MAIN_NOT_HELD = "the mirror does not hold the head of main"
+PLAN_NOT_VISIBLE = "the plan is not visible in the head of main"
+DESIGN_NOT_IN_BASE = "the design's merge is not in the base"
+DEPENDENCY_NOT_MERGED = "a step this one depends on has no merge commit in the snapshot"
+DEPENDENCY_NOT_IN_MAIN = "a step this one depends on is not in the head of main the poll saw"
+STEP_NOT_IN_PLAN = "the plan on main does not hold the step"
+STEP_TEXT_CHANGED = "the step's text changed since its issue was written"
+PLAN_MOVED = "the plan on main changed since the poll"
 OWN_KINDS = {"fix": ("fix",), "epic": ("design", "plan"), "step": ("step",)}  # the branch kinds of an issue's kind
 
 
@@ -19,7 +28,10 @@ class NotReady(Exception):
 
 
 class PlanChanged(Exception):
-    """A step was to start from a plan that no longer holds it, or holds another text than its step issue was made from."""
+    """A step was to start from a plan that no longer holds it, or holds another text than its step issue was made from.
+
+    Its message never carries text from GitHub or from a plan either.
+    """
 
 
 @dataclass(frozen=True)
@@ -48,8 +60,8 @@ def unit_of(issue: Issue, stage: str, pull: PullRequest | None) -> Unit:
     `ValueError`, which the dispatcher counts as a failed action.
     """
     kinds = OWN_KINDS.get(issue.kind, ())
-    if stage in FIRST_KINDS:
-        branch = branch_for(issue.number, FIRST_KINDS[stage])
+    if stage in STAGE_KINDS:
+        branch = branch_for(issue.number, STAGE_KINDS[stage])
     else:
         branch = (pull.branch if pull is not None else "") or (branch_for(issue.number) if issue.kind == "fix" else "")
     named = branch_kind(branch)
@@ -72,7 +84,7 @@ def is_first_run(step: Issue, bot: Bot) -> bool:
 def require_main(mirror: epics.Mirror, main_sha: str) -> None:
     """Raise `NotReady` unless `main_sha` is a full commit id the mirror holds."""
     if gitops.SHA.fullmatch(main_sha) is None or not mirror.has_commit(main_sha):
-        raise NotReady("the mirror does not hold the head of main")
+        raise NotReady(MAIN_NOT_HELD)
 
 
 def with_plan_base(record: dict, unit: Unit, mirror: epics.Mirror, main_sha: str) -> dict:
@@ -91,7 +103,7 @@ def require_design_in(mirror: epics.Mirror, design: PullRequest | None, base: st
     """
     merge = design.merge_commit_sha if design is not None else ""
     if gitops.SHA.fullmatch(merge) is not None and not mirror.is_ancestor(merge, base):
-        raise NotReady("the design's merge is not in the base")
+        raise NotReady(DESIGN_NOT_IN_BASE)
 
 
 def design_path(mirror: epics.Mirror, commit: str, app: str, epic: int) -> str:
@@ -108,30 +120,64 @@ def step_to_build(parsed: plan.Plan | None, step_id: str) -> plan.Step:
     """The step in the plan, or `PlanChanged` when the plan is unusable or no longer holds it."""
     found = parsed.step(step_id) if parsed is not None else None
     if found is None:
-        raise PlanChanged("the plan on main does not hold the step")
+        raise PlanChanged(STEP_NOT_IN_PLAN)
     return found
+
+
+def require_step_unmoved(newest: plan.Plan | None, step: plan.Step) -> None:
+    """Raise `PlanChanged` unless the newest plan on `main` is usable and holds the step in the same text (digest)."""
+    found = newest.step(step.id) if newest is not None else None
+    if found is None or found.digest != step.digest:
+        raise PlanChanged(PLAN_MOVED)
 
 
 def require_first_text(step: plan.Step, issue: Issue) -> None:
     """Raise `PlanChanged` unless the step's text on `main` is the one the step issue's body was made from."""
     if issue.step is None or step.digest != issue.step.digest:
-        raise PlanChanged("the step's text changed since its issue was written")
+        raise PlanChanged(STEP_TEXT_CHANGED)
 
 
-def require_dependencies(
-    mirror: epics.Mirror, step: plan.Step, epic: Issue, issues: Mapping[int, Issue], base: str
-) -> None:
-    """Raise `NotReady` unless the merge commit of the pull request of every step this one depends on is in `base`.
-
-    The merge commit comes from the snapshot's pull request of the dependency's step issue; a missing one fails.
-    """
+def _dependency_merges(step: plan.Step, epic: Issue, issues: Mapping[int, Issue]) -> list[str]:
+    """The merge commit of the pull request of each step this one depends on, from the snapshot; `NotReady` for a
+    dependency whose step issue has no merged pull request with a full commit id."""
     by_id, _ = epics.step_issues(epic, issues)
+    merges = []
     for dependency in step.depends_on:
         found = by_id.get(dependency)
         pull = found.pull_request if found is not None else None
         merge = pull.merge_commit_sha if pull is not None and pull.merged else ""
-        if gitops.SHA.fullmatch(merge) is None or not mirror.is_ancestor(merge, base):
-            raise NotReady("a step this one depends on is not in the base")
+        if gitops.SHA.fullmatch(merge) is None:
+            raise NotReady(DEPENDENCY_NOT_MERGED)
+        merges.append(merge)
+    return merges
+
+
+def require_merges_known(unit: Unit, epic: Issue | None, issues: Mapping[int, Issue]) -> None:
+    """Raise `NotReady` when a step the unit's step depends on has no usable merge commit in the snapshot.
+
+    This reads the plan the poll itself read, so it needs no fetch: a start that cannot succeed fails before any. An
+    epic without documents, or a plan that is not usable or does not hold the step, is left to the reads of the start.
+    """
+    state = epic.epic if epic is not None else None
+    parsed = epics.usable_plan(state.documents if state is not None else None)
+    step = parsed.step(unit.step_id) if parsed is not None else None
+    if epic is not None and step is not None:
+        _dependency_merges(step, epic, issues)
+
+
+def require_dependencies(
+    mirror: epics.Mirror, step: plan.Step, epic: Issue, issues: Mapping[int, Issue], main_sha: str
+) -> None:
+    """Raise `NotReady` unless the merge commit of every step this one depends on is in the history of `main_sha`.
+
+    `main_sha` is the head of `main` as the snapshot gave it, whether the run starts from it (a first run, where it is
+    also the base) or from its own branch (a restart): a branch cut before a dependency merged never shows the merge,
+    and holding the restart to it would fail every poll. The merge commit comes from the snapshot's pull request of
+    the dependency's step issue; a missing one fails with its own message.
+    """
+    for merge in _dependency_merges(step, epic, issues):
+        if not mirror.is_ancestor(merge, main_sha):
+            raise NotReady(DEPENDENCY_NOT_IN_MAIN)
 
 
 def step_lead(step: plan.Step, parsed: plan.Plan, documents_directory: str, epic: int, commit: str) -> list[str]:

@@ -141,8 +141,8 @@ def commit_message_problems(log: str, issue: int | None, epic: int | None = None
                             f"mentions no person and refers to no issue but its own, as #<issue>. {reword}")
         if epic is not None and hygiene.closes_epic(message, epic):
             problems.append(f"The message of commit {sha} has a closing keyword before the epic's number: merging "
-                            "the pull request would close the epic, which only the factory does once its steps are "
-                            f"done. Say `See #{epic}` or leave the number out. {reword}")
+                            "the pull request would close the epic, and only a person closes an epic, once its steps "
+                            f"are done. Say `See #{epic}` or leave the number out. {reword}")
     return problems
 
 
