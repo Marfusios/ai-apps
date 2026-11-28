@@ -197,12 +197,19 @@ replaces the outcome of an earlier one.
 - a status line with `role="status"`, holding `copiedMessage`, the not-ready message, or on
   failure `Copy did not work. Select the reference below and copy it.` (on Compare,
   "references");
-- on failure only, the text in a `<pre>` with `select-all` and an accessible name
-  ("Reference text"), so it can be copied by hand.
+- on failure only, the text in a read-only `<textarea>` labelled "Reference text" (a `<label>`),
+  sized to its lines and selected when it receives focus, so it can be copied by hand. A
+  `<textarea>` has the `textbox` role, which takes a name; a `<pre>` does not.
 
 Labels: on the case page "Copy reference" and "Reference copied."; on Compare "Copy references"
-and "References copied."; the not-ready message on Compare is
-`Not copied: <n> case(s) have not loaded yet.` with `plural` from `web/src/lib/format.ts`.
+and "References copied.". Compare's not-ready messages, built with `plural` from
+`web/src/lib/format.ts`, name the reason, the first that applies:
+
+- a compared case was not found: `Not copied: <n> case(s) cannot be found. Remove them from
+  compare, then copy again.`;
+- a case failed to load: `Not copied: <n> case(s) did not load. Try again on the strip, then copy
+  again.`;
+- a case is still loading: `Not copied: <n> case(s) have not loaded yet.`
 
 ## Data model
 
@@ -217,16 +224,20 @@ already loaded through `/api/cases/:ntsbNo`; no contract, table, index or fixtur
 - **Odd text in NTSB values**: a city or model with leading, trailing or internal newlines or runs
   of spaces is collapsed to single spaces, so no value breaks the one-line-per-field rule. Upper-
   case NTSB makes and cities are already title-cased by `aircraftName` and `placeShort`.
-- **Many aircraft**: the contract allows 64; the Aircraft line just grows. Letters beyond `Z`
-  follow `aircraftLetter`'s own rule.
+- **Many aircraft**: the contract allows 64; the Aircraft line just grows. Letters come from
+  `aircraftLetter`, so they match the case page. Beyond 26 aircraft without NTSB suffix letters
+  that rule repeats letters (`index % 26`); the reference accepts this, because a different label
+  would no longer match the page it points to. No such event is in the data the app has profiled;
+  changing the labelling would be its own change to the page and the reference together.
 - **Very long values**: the contract caps city at 120 characters and the report URL by its
   pattern; the text stays well within what a clipboard takes.
 - **Case page opened from a brief** (`?brief=…&step=n`) or with a hash: the AirCase link is the
   bare `/cases/<ntsbNo>` path, so no brief identifier leaks into a handout. AI context is never
   part of the reference.
-- **Compare with a case still loading, failed or not found**: nothing is copied; the status says
-  `Not copied: 1 case has not loaded yet.` The strip of a failed case already offers "Try again";
-  a not-found case can be removed from the tray. Once every case has loaded, the action copies.
+- **Compare with a case still loading, failed or not found**: nothing is copied, and the status
+  names the reason (Interfaces, "The action"), so nobody waits for a case that cannot be found.
+  The strip of a failed case already offers "Try again"; a not-found case can be removed from the
+  tray. Once every case has loaded, the action copies.
 - **Compare sorted by date or hours**: references keep the tray's order.
 - **Compare with one case**: one reference, no blank line.
 - **Clipboard refused**: a non-secure origin (plain `http` other than `localhost`), a denied
@@ -248,8 +259,13 @@ Unchanged; `factory.toml` stays as it is:
 
 Commands: `setup = "corepack enable && pnpm install --frozen-lockfile"`,
 `check = "pnpm typecheck && pnpm lint && pnpm test"`, `quick = "pnpm typecheck && pnpm lint"`.
-The module rule that `reference.ts` touches no browser API is held by its unit tests running in
-the `unit` project's Node environment, where `window` does not exist.
+The module rule that `reference.ts` touches no browser API and no React is enforced by lint, not
+left to the tests (Node 24 defines a global `navigator`, so a Node test alone would not catch it).
+The step that adds `reference.ts` adds an `overrides` entry to `.oxlintrc.json` for
+`web/src/features/case/reference.ts` with `no-restricted-imports` (`react`, `react-dom`,
+`react-router`, `@tanstack/react-query`) and `no-restricted-globals` (`window`, `document`,
+`navigator`), each with a message naming this design. That step checks that oxlint 1.95 reports a
+deliberate violation of each before it commits the rule.
 
 ## Test strategy
 
