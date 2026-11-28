@@ -81,6 +81,7 @@ Every decision of the design is built by one of these steps. By the design's own
 - While a compared case has not loaded, nothing is written to the clipboard and the status reads `Not copied: <n> case(s) have not loaded yet.`, with the count and noun from `plural` in `web/src/lib/format.ts`.
 - When a compared case cannot be found, nothing is written and the status reads `Not copied: <n> case(s) cannot be found. Remove them from compare, then copy again.`, taking precedence over the other reasons.
 - When a compared case failed to load, nothing is written and the status reads `Not copied: <n> case(s) did not load. Try again on the strip, then copy again.`, taking precedence over a case still loading.
+- In each not-ready message `<n>` counts the cases of the reason the message names, not every case that is not ready: with one case not found and two still loading, the status names one case that cannot be found.
 - Once every compared case has loaded, after a not-ready message, a new click copies all references.
 - `useCopyText` and `CopyReference` are reused unchanged, Compare passing its own label, copied message and failure message; Compare's existing "Copy link" keeps its behaviour and its existing tests pass.
 - The README's description of Compare names "Copy references", and the app's `AGENTS.md` no longer calls any part of epic #14 planned.
