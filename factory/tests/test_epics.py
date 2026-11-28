@@ -138,13 +138,15 @@ PLAN = f"{ROOT}/12-search/PLAN.md"
 
 
 class OutsideScopeTest(unittest.TestCase):
-    def outside(self, kind, changed, app="alpha", epic=12):
-        return epics.outside_scope(kind, app, epic, changed)
+    def outside(self, kind, changed, app="alpha", epic=12, plan_directory="12-search"):
+        return epics.outside_scope(kind, app, epic, changed, plan_directory=plan_directory)
 
     def test_a_design_may_change_its_documents_the_apps_description_and_the_catalog(self):
         allowed = ["apps/README.md", "apps/alpha/AGENTS.md", "apps/alpha/README.md", "apps/alpha/factory.toml",
-                   "apps/alpha/.env.example", DESIGN, f"{ROOT}/13-other/DESIGN.md", "apps/alpha/docs/glossary.md",
-                   "apps/alpha/docs/deep/er/note.md"]
+                   "apps/alpha/.env.example", DESIGN, f"{ROOT}/12-search/diagram.svg", "apps/alpha/docs/glossary.md",
+                   "apps/alpha/docs/deep/er/note.md", "apps/alpha/docs/notes.txt", "apps/alpha/docs/a.png",
+                   "apps/alpha/docs/a.jpg", "apps/alpha/docs/a.jpeg", "apps/alpha/docs/a.gif", "apps/alpha/docs/a.webp",
+                   "apps/alpha/docs/a.svg", f"{ROOT}/12-search/img/shot.png"]
         self.assertEqual(epics.DESIGN_FILES, ("AGENTS.md", "README.md", "factory.toml", ".env.example"))
         self.assertEqual(self.outside("design", allowed), [])
 
@@ -157,13 +159,33 @@ class OutsideScopeTest(unittest.TestCase):
         self.assertEqual(self.outside("design", ["apps/alpha/src/x.ts", DESIGN, "README.md"]),
                          ["apps/alpha/src/x.ts", "README.md"])
 
+    def test_a_design_may_change_only_its_own_epics_directory_under_epics(self):
+        refused = [f"{ROOT}/13-other/DESIGN.md", f"{ROOT}/13-other/img/a.png", f"{ROOT}/012-search/DESIGN.md",
+                   f"{ROOT}/12/DESIGN.md", f"{ROOT}/12-Search/DESIGN.md", f"{ROOT}/note.md", f"{ROOT}/12-search",
+                   f"{ROOT}/12-" + "a" * 99 + "/DESIGN.md"]
+        self.assertEqual(self.outside("design", refused), refused)
+        self.assertEqual(self.outside("design", [DESIGN, f"{ROOT}/13-other/DESIGN.md"], epic=13),
+                         [DESIGN])
+
+    def test_a_design_may_add_only_documents_and_images_under_docs(self):
+        refused = ["apps/alpha/docs/run.sh", "apps/alpha/docs/page.html", "apps/alpha/docs/data.json",
+                   "apps/alpha/docs/NOTES.MD", "apps/alpha/docs/a.PNG", "apps/alpha/docs/noextension",
+                   "apps/alpha/docs/a.md.exe", "apps/alpha/docs/x.mdx", f"{ROOT}/12-search/tool.py",
+                   f"{ROOT}/12-search/notes"]
+        self.assertEqual(self.outside("design", refused), refused)
+
+    def test_a_design_may_not_use_a_name_that_starts_with_a_dot_under_docs(self):
+        refused = ["apps/alpha/docs/.hidden.md", "apps/alpha/docs/.github/notes.md", "apps/alpha/docs/a/.b/c.md",
+                   f"{ROOT}/12-search/.notes.md", f"{ROOT}/12-search/.cache/a.md", "apps/alpha/docs/.md"]
+        self.assertEqual(self.outside("design", refused), refused)
+
     def test_a_design_may_not_change_any_plan(self):
         paths = [PLAN, f"{ROOT}/13-other/PLAN.md", f"{ROOT}/odd name/PLAN.md", f"{ROOT}/12-search/more/PLAN.md"]
         self.assertEqual(self.outside("design", paths), paths)
         self.assertEqual(self.outside("design", [f"{ROOT}/12-search/plan.md", f"{ROOT}/12-search/PLAN.md.txt",
                                                  "apps/alpha/docs/PLAN.md"]), [])
 
-    def test_a_plan_may_change_one_plan_of_its_epic_and_nothing_else(self):
+    def test_a_plan_may_change_the_plan_of_the_directory_it_is_given_and_nothing_else(self):
         self.assertEqual(self.outside("plan", [PLAN]), [])
         self.assertEqual(self.outside("plan", [PLAN, PLAN]), [])
         refused = [DESIGN, "apps/README.md", "apps/alpha/README.md", "apps/alpha/docs/x.md", f"{ROOT}/12-search/x/PLAN.md",
@@ -172,10 +194,17 @@ class OutsideScopeTest(unittest.TestCase):
                    "PLAN.md", ""]
         self.assertEqual(self.outside("plan", refused), refused)
 
-    def test_a_plan_may_not_change_the_plans_of_two_directories(self):
+    def test_a_plan_in_a_second_directory_is_outside_whichever_was_written_first(self):
         second = f"{ROOT}/12-search-again/PLAN.md"
+        self.assertEqual(self.outside("plan", [second, PLAN]), [second])
         self.assertEqual(self.outside("plan", [PLAN, second, PLAN]), [second])
-        self.assertEqual(self.outside("plan", [second, PLAN]), [PLAN])
+        self.assertEqual(self.outside("plan", [second, PLAN], plan_directory="12-search-again"), [PLAN])
+
+    def test_a_plan_without_a_usable_directory_may_change_nothing(self):
+        for directory in (None, "", "13-other", "012-search", "12-Search", "../x", 12, "12-" + "a" * 99):
+            with self.subTest(directory=directory):
+                self.assertEqual(self.outside("plan", [PLAN], plan_directory=directory), [PLAN])
+        self.assertEqual(epics.outside_scope("plan", "alpha", 12, [PLAN]), [PLAN])
 
     def test_the_paths_come_back_in_the_order_given_and_repeated(self):
         self.assertEqual(self.outside("design", ["b/x", "apps/README.md", "a/x", "b/x"]), ["b/x", "a/x", "b/x"])
@@ -188,7 +217,8 @@ class OutsideScopeTest(unittest.TestCase):
     def test_a_path_that_climbs_or_holds_odd_characters_is_outside(self):
         paths = ["apps/alpha/docs/../src/x.ts", "apps/alpha/docs/./x.md", "apps/alpha/docs//x.md",
                  "apps/alpha/docs/x\\..\\..\\x.md", "apps/alpha/docs/a\nb.md", "apps/alpha/docs/a\x00.md",
-                 "apps/alpha/docs/a​b.md", "/apps/alpha/docs/x.md", "apps/alpha/docs/x.md\n"]
+                 "apps/alpha/docs/a​b.md", "/apps/alpha/docs/x.md", "apps/alpha/docs/x.md\n",
+                 "apps/alpha/docs/a�b.md"]
         self.assertEqual(self.outside("design", paths), paths)
         self.assertEqual(self.outside("plan", [f"{ROOT}/12-search/PLAN.md\n", f"{ROOT}/../epics/12-search/PLAN.md"]),
                          [f"{ROOT}/12-search/PLAN.md\n", f"{ROOT}/../epics/12-search/PLAN.md"])
@@ -198,16 +228,17 @@ class OutsideScopeTest(unittest.TestCase):
         for app in ("", "..", "a/b", "Alpha", "alpha/", "a" * 65, "alpha\n", None, 5):
             for kind in ("design", "plan"):
                 with self.subTest(app=app, kind=kind):
-                    self.assertEqual(epics.outside_scope(kind, app, 12, paths), paths)
+                    self.assertEqual(epics.outside_scope(kind, app, 12, paths, plan_directory="12-search"), paths)
         for epic in (0, -3, True, None, "12", 1.5):
             for kind in ("design", "plan"):
                 with self.subTest(epic=epic, kind=kind):
-                    self.assertEqual(epics.outside_scope(kind, "alpha", epic, paths), paths)
+                    self.assertEqual(epics.outside_scope(kind, "alpha", epic, paths, plan_directory="12-search"), paths)
 
     def test_a_path_that_is_no_string_is_outside_and_nothing_raises(self):
         self.assertEqual(self.outside("design", [None, 5, b"apps/README.md", "apps/README.md"]),
                          [None, 5, b"apps/README.md"])
         self.assertEqual(self.outside(None, ["x"]), [])
+        self.assertEqual(self.outside("plan", [None, PLAN]), [None])
 
 
 class DocumentsTest(unittest.TestCase):

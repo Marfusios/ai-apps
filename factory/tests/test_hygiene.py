@@ -1,5 +1,6 @@
 """Tests for the credential, personal path and private address patterns shared with the checker."""
 
+import time
 import unittest
 from pathlib import PurePosixPath
 
@@ -133,6 +134,32 @@ class ClosesEpicTests(unittest.TestCase):
         for epic in (0, -1, True, None, "12"):
             with self.subTest(epic=epic):
                 self.assertFalse(hygiene.closes_epic("Closes #12", epic))
+
+
+class LongMessageTests(unittest.TestCase):
+    """A commit message is up to 100 kB: the rules that read it must not take longer for a pattern's backtracking."""
+
+    SIZE = 100_000
+    SECONDS = 2  # the bound is a few milliseconds; the rest leaves room for a slow machine
+
+    def test_a_long_message_of_a_repeated_fragment_is_judged_by_both_rules_within_the_bound(self) -> None:
+        for fragment in ("fix-", "fix.", "a", "close/", "fix-a/"):
+            message = fragment * (self.SIZE // len(fragment))
+            for name, rule in (("message_problems", lambda text: hygiene.message_problems(text, 12)),
+                               ("closes_epic", lambda text: hygiene.closes_epic(text, 12))):
+                with self.subTest(fragment=fragment, rule=name):
+                    started = time.perf_counter()
+                    rule(message)
+                    self.assertLess(time.perf_counter() - started, self.SECONDS)
+
+    def test_real_references_are_judged_as_before(self) -> None:
+        for message in ("Resolves owner/name#12", "Closes https://github.com/owner/name/issues/12", "Closes #12",
+                        "Fixes " + "o" * 39 + "/" + "n" * 100 + "#12", "closes o.w-n_er/na.me-1_#12"):
+            with self.subTest(message=message):
+                self.assertTrue(hygiene.closes_epic(message, 12))
+        self.assertIn("a reference to an issue other than its own", hygiene.message_problems("See owner/name#12", 12))
+        self.assertIn("a reference to an issue other than its own", hygiene.message_problems("Resolves owner/name#12", 12))
+        self.assertEqual(hygiene.message_problems("Closes #12", 12), [])
 
 
 class LabelTests(unittest.TestCase):

@@ -16,8 +16,10 @@
    the factory scans (stop);
 10. at most 2,000 changed entries over all commits, listed within a cap (stop);
 11. only when the caller gives `Documents` (a design or a plan branch): over all commits, only paths that
-    `epics.outside_scope` allows are changed; the head holds the epic's one directory with a regular `DESIGN.md`;
-    a plan's `PLAN.md` follows the plan format as `plan.lint_change` judges it against the base's plan. Check 6
+    `epics.outside_scope` allows are changed, each as a regular file that is not executable (mode 100644) or a
+    deletion; a plan's directory is the epic's one directory that holds a regular `DESIGN.md` at the base commit;
+    the head holds the epic's one directory with a regular `DESIGN.md`; a plan's `PLAN.md` follows the plan format
+    as `plan.lint_change` judges it against the plan on `Documents.plan_base` (the base when that is empty). Check 6
     also refuses, on such a branch, a commit message that would close the epic when the pull request merges.
 
 Everything git prints about the bundle is read under a cap, so that a small bundle cannot make the dispatcher
@@ -30,10 +32,9 @@ import posixpath
 import re
 import stat
 import unicodedata
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-
-from collections import deque
 
 from factory import epics, gitops, hygiene, plan, spool
 from factory.config import Config, is_writable
@@ -56,6 +57,7 @@ OUTPUT_MARGIN = 4096
 BLOB_MODES = ("100644", "100755", "120000")
 LINK_MODE = "120000"
 SUBMODULE_MODE = "160000"
+REGULAR_MODE = "100644"  # what a design or plan branch may add or change: not a link, a submodule or an executable
 GIT_DIRECTORY = (".git", "git~1")  # as `_as_stored` spells it; git~1 is its NTFS short name
 GIT_MODULES = (".gitmodules", "gitmod~1")
 HEAD_LISTING = re.compile(rb"([0-9a-f]{40}) ([^\n]*)\n")
@@ -80,6 +82,7 @@ TOO_MANY_FILES = f"the commits change more than {MAX_ENTRIES:,} files"
 FILES_TOO_LONG = f"{TOO_MANY_FILES}, or their paths are too long to check"  # the cap on git's output says no more
 WITHHELD_PATH = "a path that is not shown"
 SEVERAL_AT_BASE = "the base commit holds several directories for this epic"
+NO_DESIGN_AT_BASE = "the base commit holds no DESIGN.md for this epic in one directory"
 PLAN_PROBLEMS = 5  # of a plan's problems, as many as a sentence gives
 
 Problem = tuple[int, str]  # the number of the check that found it, then the sentence
@@ -107,11 +110,16 @@ class _Stop(Exception):
 
 @dataclass(frozen=True)
 class Documents:
-    """What the work branch is for, when it is for an epic's documents: its kind (`design` or `plan`), app and epic."""
+    """What the work branch is for, when it is for an epic's documents: its kind (`design` or `plan`), app and epic.
+
+    `plan_base` is a full commit id of `main` to judge a plan's change rules against, or empty to judge them against
+    the job's base: the base of a fix or revise run on a plan branch is the pull request's head, not `main`.
+    """
 
     kind: str
     app: str
     epic: int
+    plan_base: str = ""
 
 
 @dataclass(frozen=True)
@@ -477,16 +485,21 @@ def _where(documents: Documents) -> str:
     return f"apps/{documents.app}/docs/epics/{documents.epic}-<slug>/"
 
 
-def _scope_problems(documents: Documents, entries: list[_Entry]) -> list[Problem]:
-    """Check 11's first part: each changed entry, over all commits, whose path the kind may not change."""
-    outside = deque(epics.outside_scope(documents.kind, documents.app, documents.epic, [e.path for e in entries]))
+def _scope_problems(documents: Documents, entries: list[_Entry], plan_directory: str | None) -> list[Problem]:
+    """Check 11's first part: each changed entry, over all commits, whose path the kind may not change, or that is
+    not a regular file that is not executable (a link, a submodule or an executable) and not a deletion."""
+    outside = deque(epics.outside_scope(documents.kind, documents.app, documents.epic, [e.path for e in entries],
+                                        plan_directory=plan_directory))
     problems = []
     for entry in entries:
+        where = f"commit {entry.commit[:SHORT_SHA]} changes {_shown(entry.path)}"
         # `outside_scope` answers the paths it refuses in the order given, and a path is always judged alike
         if outside and entry.path == outside[0]:
             outside.popleft()
-            problems.append((11, f"commit {entry.commit[:SHORT_SHA]} changes {_shown(entry.path)}, which a "
-                                 f"{documents.kind} may not change"))
+            problems.append((11, f"{where}, which a {documents.kind} may not change"))
+        elif not entry.deleted and entry.mode != REGULAR_MODE:
+            problems.append((11, f"{where}, which a {documents.kind} may change only as a regular file that is not "
+                                 "executable"))
     return problems
 
 
@@ -504,15 +517,34 @@ def _file(workrepo: Path, commit: str, path: str, limit: int) -> bytes | None:
         return bytes(limit + 1)
 
 
-def _base_plan(workrepo: Path, base: str, documents: Documents) -> tuple[bytes | None, bool]:
-    """The `PLAN.md` of the epic's directory at the base, found by the epic's number; and whether several exist."""
-    found = _epic_directories(workrepo, base, documents)
+def _design_directories(workrepo: Path, commit: str, documents: Documents) -> list[str]:
+    """The epic's directories at `commit` that hold a regular `DESIGN.md`."""
+    return [name for name in _epic_directories(workrepo, commit, documents)
+            if _file(workrepo, commit, epics.document_paths(documents.app, name)[1], 1) is not None]
+
+
+def _plan_directory(workrepo: Path, base: str, documents: Documents) -> tuple[str | None, list[Problem]]:
+    """The directory a plan may change: the epic's one directory with a regular `DESIGN.md` at the base commit.
+
+    Without one, a problem; with an app or epic that cannot form a path, neither (scope refuses every path then).
+    """
+    if not epics.names_a_path(documents.app, documents.epic):
+        return None, []
+    found = _design_directories(workrepo, base, documents)
+    if len(found) == 1:
+        return found[0], []
+    return None, [(11, SEVERAL_AT_BASE if found else NO_DESIGN_AT_BASE)]
+
+
+def _base_plan(workrepo: Path, commit: str, documents: Documents) -> tuple[bytes | None, bool]:
+    """The `PLAN.md` of the epic's directory at `commit`, found by the epic's number; and whether several exist."""
+    found = _epic_directories(workrepo, commit, documents)
     if len(found) > 1:
         return None, True
     if not found:
         return None, False
     path = epics.document_paths(documents.app, found[0])[2]
-    return _file(workrepo, base, path, plan.MAX_PLAN_BYTES), False
+    return _file(workrepo, commit, path, plan.MAX_PLAN_BYTES), False
 
 
 def _plan_problems(workrepo: Path, base: str, head: str, documents: Documents, name: str) -> list[Problem]:
@@ -520,7 +552,7 @@ def _plan_problems(workrepo: Path, base: str, head: str, documents: Documents, n
     data = _file(workrepo, head, path, plan.MAX_PLAN_BYTES)
     if data is None:
         return [(11, "the commits leave no PLAN.md in the epic's directory")]
-    previous, several = _base_plan(workrepo, base, documents)
+    previous, several = _base_plan(workrepo, documents.plan_base or base, documents)
     if several:
         return [(11, SEVERAL_AT_BASE)]
     shown = plan.lint_change(data, epic=documents.epic, base=previous)[:PLAN_PROBLEMS]
@@ -570,8 +602,13 @@ def check(bundle: Path, *, workrepo: Path, base_sha: str, branch: str, job_id: s
         commits = _commits_on_base(workrepo, base_sha, head, config.dispatcher.max_commits)
         entries = _judge_commits(workrepo, commits, bot, config, own_issue, scoped.epic if scoped else None, problems)
         if scoped:
-            problems.extend(_scope_problems(scoped, entries))
-            problems.extend(_document_problems(workrepo, base_sha, head, scoped))
+            directory, directory_problems = (_plan_directory(workrepo, base_sha, scoped) if scoped.kind == "plan"
+                                             else (None, []))
+            problems.extend(directory_problems)
+            if not directory_problems:
+                problems.extend(_scope_problems(scoped, entries, directory))
+            problems.extend(found for found in _document_problems(workrepo, base_sha, head, scoped)
+                            if found not in problems)
     except _Stop as stop:
         problems.append(stop.problem)
     except (GitError, _Unreadable):

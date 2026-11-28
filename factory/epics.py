@@ -17,6 +17,7 @@ EPICS_ROOT = "apps/{app}/docs/epics"
 DESIGN_FILE = "DESIGN.md"
 DESIGN_FILES = ("AGENTS.md", "README.md", "factory.toml", ".env.example")  # the files a design may change in an app
 PLAN_FILE = "PLAN.md"
+DOCUMENT_SUFFIXES = (".md", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")  # a design's files under docs/
 SCOPED_KINDS = ("design", "plan")  # the branch kinds whose commits may change only documents
 
 
@@ -67,8 +68,9 @@ def document_paths(app: str, directory_name: str) -> tuple[str, str, str]:
 
 
 def _is_odd_character(char: str) -> bool:
-    """A backslash, or a control, format, private, unassigned or surrogate character."""
-    return char == "\\" or unicodedata.category(char).startswith("C")
+    """A backslash, the mark of bytes that were not UTF-8, or a control, format, private, unassigned or surrogate
+    character."""
+    return char in ("\\", "\N{REPLACEMENT CHARACTER}") or unicodedata.category(char).startswith("C")
 
 
 def _is_plain_path(path: object) -> bool:
@@ -77,23 +79,26 @@ def _is_plain_path(path: object) -> bool:
             and all(name not in ("", ".", "..") for name in path.split("/")))
 
 
-def _is_plan_of_epic(path: str, directory: str, epic: int) -> bool:
-    parts = path.split("/")
-    named = plan.EPIC_DIRECTORY.fullmatch(parts[4]) if len(parts) == 6 else None
-    return (named is not None and int(named.group(1)) == epic and parts[:4] == directory.split("/")
-            and parts[5] == PLAN_FILE)
+def is_epic_directory(name: object, epic: object) -> bool:
+    """Whether `name` is a directory name of the epic `epic`: what `epic_directories` finds."""
+    return isinstance(epic, int) and isinstance(name, str) and epic_directories([name], epic) == [name]
 
 
-def _is_design_scope(path: str, app: str) -> bool:
+def _is_design_scope(path: str, app: str, epic: int) -> bool:
     if path == "apps/README.md":
         return True
     parts = path.split("/")
-    in_app = len(parts) >= 3 and parts[:2] == ["apps", app]
-    if not in_app:
+    if len(parts) < 3 or parts[:2] != ["apps", app]:
         return False
-    is_plan = len(parts) >= 6 and parts[2:4] == ["docs", "epics"] and parts[-1] == PLAN_FILE
-    is_document = len(parts) >= 4 and parts[2] == "docs" and not is_plan
-    return is_document or (len(parts) == 3 and parts[2] in DESIGN_FILES)
+    if len(parts) == 3:
+        return parts[2] in DESIGN_FILES
+    below = parts[3:]
+    if parts[2] != "docs" or any(name.startswith(".") for name in below) or not below[-1].endswith(DOCUMENT_SUFFIXES):
+        return False
+    if below[0] != "epics":
+        return True
+    # under epics/ only the design's own directory, and never a plan
+    return len(below) >= 3 and is_epic_directory(below[1], epic) and below[-1] != PLAN_FILE
 
 
 def names_a_path(app: object, epic: object) -> bool:
@@ -102,15 +107,18 @@ def names_a_path(app: object, epic: object) -> bool:
             and isinstance(epic, int) and not isinstance(epic, bool) and epic > 0)
 
 
-def outside_scope(kind: str, app: str, epic: int, changed: Sequence[str]) -> list[str]:
+def outside_scope(kind: str, app: str, epic: int, changed: Sequence[str],
+                  plan_directory: str | None = None) -> list[str]:
     """The changed paths that a branch of this kind may not change, in the order given.
 
-    A design may change the apps catalog, the files of `DESIGN_FILES` of its app and anything under the app's
-    `docs/`, but no `PLAN.md` of an epic. A plan may change one `PLAN.md` of its epic's directory and nothing else;
-    the first such path names the directory, and the same file in another directory is outside. Any other kind has
-    no limit here. Paths are compared exactly, case and all. A path that is no string or that no file system reads
-    as one fixed path (an empty or dot component, a backslash, a control or format character) is always outside,
-    and so is every path when `app` or `epic` cannot form a path. Never raises, whatever it is given.
+    A design may change the apps catalog, the files of `DESIGN_FILES` of its app, and under the app's `docs/` files
+    whose name ends in one of `DOCUMENT_SUFFIXES` (lower case) and no file or directory whose name starts with a
+    dot; under `docs/epics/` only its own epic's directory (`<epic>-<slug>`), and never a `PLAN.md`. A plan may
+    change one file, the `PLAN.md` of `plan_directory`, the name of the directory that holds the epic's `DESIGN.md`
+    at the base commit, which the caller reads; without a usable one every path is outside. Any other kind has no
+    limit here. Paths are compared exactly, case and all. A path that is no string or that no file system reads as
+    one fixed path (an empty or dot component, a backslash, a control or format character) is always outside, and
+    so is every path when `app` or `epic` cannot form a path. Never raises, whatever it is given.
     """
     if kind not in SCOPED_KINDS:
         return []
@@ -118,11 +126,10 @@ def outside_scope(kind: str, app: str, epic: int, changed: Sequence[str]) -> lis
         return list(changed)
     plain = [path if _is_plain_path(path) else None for path in changed]
     if kind == "design":
-        return [path for path, ok in zip(changed, plain) if ok is None or not _is_design_scope(ok, app)]
-    root = EPICS_ROOT.format(app=app)
-    chosen = next((path.split("/")[4] for path in plain if path is not None and _is_plan_of_epic(path, root, epic)), None)
-    return [path for path, ok in zip(changed, plain)
-            if ok is None or not _is_plan_of_epic(ok, root, epic) or ok.split("/")[4] != chosen]
+        return [path for path, ok in zip(changed, plain) if ok is None or not _is_design_scope(ok, app, epic)]
+    usable = is_epic_directory(plan_directory, epic)
+    allowed = f"{EPICS_ROOT.format(app=app)}/{plan_directory}/{PLAN_FILE}" if usable else None
+    return [path for path, ok in zip(changed, plain) if ok is None or ok != allowed]
 
 
 def _no_directory(commit: str) -> EpicDocuments:

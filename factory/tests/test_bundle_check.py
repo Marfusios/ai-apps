@@ -504,9 +504,10 @@ class DocumentsCheckTestCase(BundleFixture):
         self.base = self.work.commit(files)
         git("-C", str(self.mirror), "fetch", "-q", str(self.work.path), "+refs/heads/main:refs/heads/main")
 
-    def judge(self, kind: str, *commits: Mapping, app: str = "demo", epic: int = 12, **options) -> bundle_check.Verdict:
+    def judge(self, kind: str, *commits: Mapping, app: str = "demo", epic: int = 12, plan_base: str = "",
+              **options) -> bundle_check.Verdict:
         bundle = self.bundle_of(*commits, **options)
-        return self.check(bundle, documents=bundle_check.Documents(kind, app, epic))
+        return self.check(bundle, documents=bundle_check.Documents(kind, app, epic, plan_base))
 
     def test_a_design_that_adds_its_document_and_updates_the_apps_description_passes(self):
         self.new_base(DOCUMENT_BASE)
@@ -564,7 +565,7 @@ class DocumentsCheckTestCase(BundleFixture):
             "removed again": [{DESIGN: "# Design\n"}, {DESIGN: None}],
         }.items():
             with self.subTest(name):
-                self.assertEqual(self.judge("design", *commits).problems, (expected,))
+                self.assertEqual(self.judge("design", *commits).problems[-1:], (expected,))
 
     def test_a_design_document_that_is_a_link_is_no_document(self):
         self.new_base(DOCUMENT_BASE)
@@ -576,6 +577,76 @@ class DocumentsCheckTestCase(BundleFixture):
         verdict = self.judge("design", {DESIGN: "# Design\n", PLAN: plan_of(1)})
         self.assertEqual(verdict.problems,
                          (f"commit {self.work.head[:12]} changes {PLAN}, which a design may not change",))
+
+    def test_a_design_may_change_only_its_own_epics_directory_and_only_documents_and_images(self):
+        self.new_base(DOCUMENT_BASE)
+        ok = self.judge("design", {DESIGN: "# Design\n", f"{EPICS}/12-search/shot.png": b"png",
+                                   "apps/demo/docs/notes.txt": "n\n"})
+        self.assertEqual(ok.problems, ())
+        for path in (f"{EPICS}/13-other/DESIGN.md", f"{EPICS}/notes.md", "apps/demo/docs/run.sh",
+                     "apps/demo/docs/NOTES.MD", "apps/demo/docs/.hidden.md", "apps/demo/docs/.dot/notes.md"):
+            with self.subTest(path):
+                verdict = self.judge("design", {DESIGN: "# Design\n", path: "x\n"})
+                self.assertEqual(verdict.problems,
+                                 (f"commit {self.work.head[:12]} changes {path}, which a design may not change",))
+
+    def test_a_design_may_delete_a_document(self):
+        self.new_base({**DOCUMENT_BASE, "apps/demo/docs/old.md": "old\n"})
+        self.assertEqual(self.judge("design", {DESIGN: "# Design\n", "apps/demo/docs/old.md": None}).problems, ())
+
+    def test_a_link_an_executable_and_a_submodule_are_refused_for_a_design_and_a_plan(self):
+        words = "which a {kind} may change only as a regular file that is not executable"
+        self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n"})
+        cases = {
+            "a link under docs": ({"apps/demo/docs/link.md": "notes.md"}, {"apps/demo/docs/link.md": LINK}),
+            "an executable document": ({"apps/demo/docs/run.md": "x\n"}, {"apps/demo/docs/run.md": "100755"}),
+            "a submodule under docs": ({"apps/demo/docs/lib.md": "ab" * 20}, {"apps/demo/docs/lib.md": SUBMODULE}),
+        }
+        for name, (files, mode) in cases.items():
+            path = next(iter(files))
+            with self.subTest(name):
+                verdict = self.judge("design", {DESIGN: "# Design\n", **files}, mode=mode)
+                self.assertIn(f"commit {self.work.head[:12]} changes {path}, " + words.format(kind="design"),
+                              verdict.problems)
+        executable = self.judge("plan", {PLAN: plan_of(1)}, mode={PLAN: "100755"})
+        self.assertEqual(executable.problems,
+                         (f"commit {self.work.head[:12]} changes {PLAN}, " + words.format(kind="plan"),))
+        linked = self.judge("plan", {PLAN: "DESIGN.md"}, mode={PLAN: LINK})
+        self.assertIn(f"commit {self.work.head[:12]} changes {PLAN}, " + words.format(kind="plan"), linked.problems)
+
+    def test_a_plan_written_into_a_stray_directory_and_then_moved_is_told_the_strays_path(self):
+        self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n"})
+        stray = f"{EPICS}/12-stray/PLAN.md"
+        verdict = self.judge("plan", {stray: plan_of(1)}, {stray: None, PLAN: plan_of(1)})
+        self.assertEqual(len(verdict.problems), 2, verdict.problems)
+        self.assertTrue(all(f"changes {stray}, which a plan may not change" in p for p in verdict.problems),
+                        verdict.problems)
+        self.assertFalse(any(f"changes {PLAN}" in problem for problem in verdict.problems))
+
+    def test_a_plan_branch_whose_base_has_no_design_in_one_directory_is_refused_in_fixed_words(self):
+        self.new_base(DOCUMENT_BASE)
+        none = self.judge("plan", {DESIGN: "# Design\n", PLAN: plan_of(1)})
+        self.assertIn("the base commit holds no DESIGN.md for this epic in one directory", none.problems)
+        self.new_base({f"{EPICS}/12-a/DESIGN.md": "# Design\n", f"{EPICS}/12-b/DESIGN.md": "# Design\n"})
+        two = self.judge("plan", {f"{EPICS}/12-a/PLAN.md": plan_of(1)})
+        self.assertIn(bundle_check.SEVERAL_AT_BASE, two.problems)
+        self.assertEqual(two.problems.count(bundle_check.SEVERAL_AT_BASE), 1)
+
+    def test_the_plan_is_judged_against_the_plan_on_the_plan_base_when_one_is_given(self):
+        self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n", PLAN: plan_of(1, 3)})
+        on_main = self.base
+        self.new_base({PLAN: plan_of(1, 2, 3)})  # the pull request's head, as the job's base for a fix run
+        self.assertEqual(self.judge("plan", {PLAN: plan_of(1, 2, 3, 4)}).problems, ())
+        verdict = self.judge("plan", {PLAN: plan_of(1, 2, 3, 4)}, plan_base=on_main)
+        self.assertRejected(verdict, "the plan does not follow factory/PLAN_FORMAT.md: line ")
+
+    def test_a_plan_base_that_git_refuses_or_cannot_read_is_the_unreadable_outcome_and_never_raises(self):
+        self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n"})
+        for name, value in {"not hex": "HEAD", "an option": "-" + "a" * 39, "upper case": "A" * 40,
+                            "a commit the repository lacks": "1" * 40}.items():
+            with self.subTest(name):
+                verdict = self.judge("plan", {PLAN: plan_of(1)}, plan_base=value)
+                self.assertIn(UNREADABLE, verdict.problems)
 
     def test_a_plan_that_changes_only_its_plan_beside_the_design_passes(self):
         self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n"})
@@ -627,15 +698,16 @@ class DocumentsCheckTestCase(BundleFixture):
         self.new_base({**DOCUMENT_BASE, DESIGN: "# Design\n"})
         both = self.judge("plan", {PLAN: plan_of(1), f"{EPICS}/12-other/PLAN.md": plan_of(1)})
         self.assertRejected(both, "the commits leave no DESIGN.md in one directory")
+        self.assertRejected(both, f"changes {EPICS}/12-other/PLAN.md, which a plan may not change")
         self.new_base({f"{EPICS}/12-a/DESIGN.md": "# Design\n", f"{EPICS}/12-b/DESIGN.md": "# Design\n",
                        f"{EPICS}/12-a/PLAN.md": plan_of(1)})
         again = self.judge("plan", {f"{EPICS}/12-a/PLAN.md": plan_of(1, 2)})
         self.assertRejected(again, "the commits leave no DESIGN.md in one directory")
 
     def test_several_directories_at_the_base_only_are_refused(self):
-        self.new_base({**DOCUMENT_BASE, f"{EPICS}/12-a/X.md": "x\n", f"{EPICS}/12-b/X.md": "x\n"})
-        verdict = self.judge("plan", {f"{EPICS}/12-a/DESIGN.md": "# Design\n", f"{EPICS}/12-a/PLAN.md": plan_of(1),
-                                      f"{EPICS}/12-b/X.md": None})  # the head has one directory, the base two
+        self.new_base({**DOCUMENT_BASE, f"{EPICS}/12-a/DESIGN.md": "# Design\n", f"{EPICS}/12-b/DESIGN.md": "# Design\n"})
+        verdict = self.judge("plan", {f"{EPICS}/12-a/PLAN.md": plan_of(1),
+                                      f"{EPICS}/12-b/DESIGN.md": None})  # the head has one directory, the base two
         self.assertRejected(verdict, "the base commit holds several directories for this epic")
 
     def test_a_plan_that_is_a_link_or_missing_is_refused(self):
@@ -658,10 +730,13 @@ class DocumentsCheckTestCase(BundleFixture):
         for kind, files, base in (("design", {DESIGN: "# Design\n"}, DOCUMENT_BASE),
                                   ("plan", {PLAN: plan_of(1)}, {**DOCUMENT_BASE, DESIGN: "# Design\n"})):
             self.new_base(base)
-            for message in messages:
-                with self.subTest(kind=kind, message=message):
-                    verdict = self.judge(kind, files, message=message)  # the job id is that of a fix run
-                    self.assertRejected(verdict, f"commit {self.work.head[:12]} has a message that closes the epic")
+            for stage in ("design", "plan", "fix", "revise"):
+                for message in messages:
+                    with self.subTest(kind=kind, stage=stage, message=message):
+                        bundle = self.bundle_of(files, message=message)
+                        job_id = f"20260101T120000Z-{stage}-12-{next(self.numbers):08x}"
+                        verdict = self.check(bundle, job_id=job_id, documents=bundle_check.Documents(kind, "demo", 12))
+                        self.assertRejected(verdict, f"commit {self.work.head[:12]} has a message that closes the epic")
 
     def test_other_messages_follow_the_rule_that_holds_without_documents(self):
         self.new_base(DOCUMENT_BASE)

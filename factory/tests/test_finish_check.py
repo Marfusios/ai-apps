@@ -41,8 +41,12 @@ LOG_ARGV = ("git", "log", "-z", "--format=%h%x00%B", f"{BASE}..HEAD")
 
 def paths_argv(base: str) -> tuple[str, ...]:
     """The command that lists the paths every commit above the base changes, the oldest commit first."""
-    return ("git", "-c", "core.quotePath=false", "log", "-z", "-m", "--reverse", "--no-renames", "--name-only",
-            "--format=", f"{base}..HEAD")
+    return ("git", "-c", "core.quotePath=false", "log", "-z", "-m", "--reverse", "--no-renames", "--raw",
+            "--no-abbrev", "--format=", f"{base}..HEAD")
+
+
+REGULAR = "100644"
+NULL_ID = "0" * 40
 KEY = "sk-" + "a" * 24  # built at run time: the repository checker refuses a literal that looks like a key
 HOME_PATH = "/" + "home/someone/project"
 
@@ -62,7 +66,8 @@ class FakeRun:
 
     def __init__(self, status: str = "", count: str = "1", diff: str = "apps/x/a.ts\n",
                  checker: tuple[int, str] = (0, ""), quick: tuple[int, str] = (0, ""),
-                 ancestor: tuple[int, str] = (0, ""), log: str = "", paths: str = "", base: str = BASE):
+                 ancestor: tuple[int, str] = (0, ""), log: str = "", paths: str = "", base: str = BASE,
+                 trees: dict[str, dict[str, str]] | None = None, failing: tuple[str, ...] = ()):
         self.answers = {
             ("git", "status", "--porcelain"): (0, status),
             ("git", "merge-base", "--is-ancestor", base, "HEAD"): ancestor,
@@ -73,11 +78,35 @@ class FakeRun:
             ("checker",): checker,
             ("sh", "-c", "make quick"): quick,
         }
+        self.trees = trees or {}  # a commit (or HEAD) to the files of its tree, each with its mode
+        self.failing = failing  # the specs of the `git ls-tree` calls that fail
         self.calls: list[tuple[tuple[str, ...], Path, int]] = []
+
+    def ls_tree(self, rev: str, spec: str) -> tuple[int, str]:
+        """What `git ls-tree -z <rev> -- <spec>` prints for the tree of `rev`: the entries below `spec/`, or `spec`."""
+        if spec in self.failing:
+            return 128, "fatal: not a tree object"
+        files = self.trees.get(rev, {})
+        found: dict[str, tuple[str, str]] = {}
+        if spec.endswith("/"):
+            for path, mode in files.items():
+                if path.startswith(spec):
+                    rest = path[len(spec):]
+                    found[spec + rest.split("/")[0]] = ("040000", "tree") if "/" in rest else (mode, "blob")
+        else:
+            for path, mode in files.items():
+                if path == spec:
+                    found[path] = (mode, "blob")
+                elif path.startswith(spec + "/"):
+                    found[spec] = ("040000", "tree")
+        return 0, "".join(f"{mode} {kind} {'a' * 40}\t{path}\0" for path, (mode, kind) in found.items())
 
     def __call__(self, argv: Sequence[str], cwd: Path, timeout: int) -> tuple[int, str]:
         key = ("checker",) if any(part.endswith("check_repo.py") for part in argv) else tuple(argv)
         self.calls.append((tuple(argv), cwd, timeout))
+        if tuple(argv[:3]) == ("git", "ls-tree", "-z"):
+            assert argv[4] == "--", argv
+            return self.ls_tree(argv[3], argv[5])
         return self.answers[key]
 
     def commands(self) -> list[tuple[str, ...]]:
@@ -618,9 +647,14 @@ DESIGN_PATH = f"{EPIC_ROOT}/12-search/DESIGN.md"
 PLAN_PATH = f"{EPIC_ROOT}/12-search/PLAN.md"
 
 
-def listed(*paths: str) -> str:
-    """Paths as `git log -z --name-only` lists them."""
-    return "".join(f"{path}\0" for path in paths)
+def listed(*entries: str | tuple[str, str]) -> str:
+    """Entries as `git log -z --raw` lists them: a path (added as a regular file) or a path and the new mode."""
+    out = ""
+    for entry in entries:
+        path, mode = (entry, REGULAR) if isinstance(entry, str) else entry
+        status = "D" if mode == "000000" else "A"
+        out += f":000000 {mode} {NULL_ID} {'1' * 40} {status}\0{path}\0"
+    return out
 
 
 class DocumentBranchTests(EvaluateFixture):
@@ -641,97 +675,169 @@ class DocumentBranchTests(EvaluateFixture):
         (job_dir / "job.json").write_text(json.dumps(record), encoding="utf-8")
         return {"FACTORY_JOB_DIR": str(job_dir)}
 
-    def write_documents(self, *names: str, directory: str = "12-search") -> None:
-        folder = self.repo / "apps" / "x" / "docs" / "epics" / directory
-        folder.mkdir(parents=True, exist_ok=True)
-        for name in names:
-            (folder / name).write_text("text\n", encoding="utf-8")
-
-    def run_of(self, **kwargs) -> FakeRun:
-        return FakeRun(base=FULL_BASE, **kwargs)
+    def run_of(self, head: tuple[str, ...] = (), base: tuple[str, ...] = (DESIGN_PATH,), modes: dict | None = None,
+               **kwargs) -> FakeRun:
+        """A run whose tree at `HEAD` holds the files `head` and whose tree at the base holds the files `base`."""
+        modes = modes or {}
+        trees = {"HEAD": {path: modes.get(path, REGULAR) for path in head},
+                 FULL_BASE: {path: modes.get(path, REGULAR) for path in base}}
+        return FakeRun(base=FULL_BASE, trees=trees, **kwargs)
 
     def test_a_design_that_changes_its_documents_only_may_end_and_the_checker_gets_the_base(self) -> None:
-        self.write_documents("DESIGN.md")
-        run = self.run_of(paths=listed(DESIGN_PATH, "apps/x/AGENTS.md", "apps/README.md", "apps/x/docs/glossary.md"))
+        run = self.run_of(head=(DESIGN_PATH,), paths=listed(DESIGN_PATH, "apps/x/AGENTS.md", "apps/README.md",
+                                                            "apps/x/docs/glossary.md"))
         self.assertEqual(self.evaluate(run, "design", **self.job("design")), [])
         (checker,) = [argv for argv in run.commands() if any(part.endswith("check_repo.py") for part in argv)]
         self.assertEqual(checker[-2:], ("--plan-base", FULL_BASE))
         self.assertEqual(checker[-3], "scripts/check_repo.py")
 
     def test_a_design_that_changed_application_code_in_any_commit_is_named(self) -> None:
-        self.write_documents("DESIGN.md")
         # the net change is clean: a later commit removed the code, which the dispatcher still refuses
-        run = self.run_of(paths=listed("apps/x/src/a.ts", DESIGN_PATH, "apps/x/src/a.ts"), diff=f"{DESIGN_PATH}\n")
+        run = self.run_of(head=(DESIGN_PATH,), diff=f"{DESIGN_PATH}\n",
+                          paths=listed("apps/x/src/a.ts", DESIGN_PATH, ("apps/x/src/a.ts", "000000")))
         problems = self.evaluate(run, "design", **self.job("design"))
         self.assertEqual(len(problems), 2, problems)
         self.assertTrue(all(problem.startswith("apps/x/src/a.ts ") for problem in problems), problems)
         self.assertIn("a design may change only", problems[0])
 
-    def test_a_design_may_not_touch_a_plan_or_change_a_file_of_another_app(self) -> None:
-        self.write_documents("DESIGN.md")
-        run = self.run_of(paths=listed(DESIGN_PATH, PLAN_PATH, "apps/y/README.md", "README.md"))
+    def test_a_design_may_not_touch_a_plan_or_change_a_file_of_another_app_or_another_epics_directory(self) -> None:
+        other = f"{EPIC_ROOT}/13-other/DESIGN.md"
+        run = self.run_of(head=(DESIGN_PATH,), paths=listed(DESIGN_PATH, PLAN_PATH, "apps/y/README.md", other, "README.md"))
         problems = self.evaluate(run, "design", **self.job("design"))
-        self.assertEqual([problem.split(" ")[0] for problem in problems], [PLAN_PATH, "apps/y/README.md", "README.md"])
+        self.assertEqual([problem.split(" ")[0] for problem in problems],
+                         [PLAN_PATH, "apps/y/README.md", other, "README.md"])
+
+    def test_a_design_may_not_add_a_file_that_is_no_document_or_a_dot_file_under_docs(self) -> None:
+        paths = ["apps/x/docs/run.sh", "apps/x/docs/.hidden.md", "apps/x/docs/NOTES.MD"]
+        run = self.run_of(head=(DESIGN_PATH,), paths=listed(DESIGN_PATH, *paths))
+        problems = self.evaluate(run, "design", **self.job("design"))
+        self.assertEqual([problem.split(" ")[0] for problem in problems], paths)
 
     def test_a_design_without_its_document_or_with_two_directories_is_named(self) -> None:
         job = self.job("design")
-        self.assertEqual(len(self.evaluate(self.run_of(paths=listed("apps/x/AGENTS.md")), "design", **job)), 1)
-        self.write_documents("DESIGN.md")
-        self.write_documents("DESIGN.md", directory="12-other")
-        problems = self.evaluate(self.run_of(paths=listed(DESIGN_PATH)), "design", **job)
+        problems = self.evaluate(self.run_of(head=(), paths=listed("apps/x/AGENTS.md")), "design", **job)
+        self.assertEqual(len(problems), 1, problems)
+        run = self.run_of(head=(DESIGN_PATH, f"{EPIC_ROOT}/12-other/DESIGN.md"), paths=listed(DESIGN_PATH))
+        problems = self.evaluate(run, "design", **job)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("12", problems[0])
         self.assertIn("one directory", problems[0])
 
-    def test_a_design_document_that_is_no_file_is_no_document(self) -> None:
-        (self.repo / "apps" / "x" / "docs" / "epics" / "12-search" / "DESIGN.md").mkdir(parents=True)
-        problems = self.evaluate(self.run_of(paths=listed(DESIGN_PATH)), "design", **self.job("design"))
-        self.assertEqual(len(problems), 1, problems)
-        self.assertIn("DESIGN.md", problems[0])
+    def test_a_design_document_that_is_no_regular_file_is_no_document(self) -> None:
+        for name, modes, head in (("a link", {DESIGN_PATH: "120000"}, (DESIGN_PATH,)),
+                                  ("a submodule", {DESIGN_PATH: "160000"}, (DESIGN_PATH,)),
+                                  ("a directory", {}, (f"{DESIGN_PATH}/inner",))):
+            with self.subTest(name):
+                run = self.run_of(head=head, modes=modes, paths=listed("apps/x/AGENTS.md"))
+                problems = self.evaluate(run, "design", **self.job("design"))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("DESIGN.md", problems[0])
+
+    def test_the_working_tree_does_not_change_the_answer(self) -> None:
+        folder = self.repo / "apps" / "x" / "docs" / "epics"
+        (folder / "12-extra").mkdir(parents=True)  # an empty directory, which git does not track
+        (folder / "12-search").mkdir()
+        (folder / "12-search" / "DESIGN.md").write_text("untracked\n", encoding="utf-8")
+        run = self.run_of(head=(DESIGN_PATH,), paths=listed(DESIGN_PATH))
+        self.assertEqual(self.evaluate(run, "design", **self.job("design")), [])
+        empty = self.run_of(head=(), paths=listed("apps/x/AGENTS.md"))  # the tree lacks the file the checkout holds
+        self.assertEqual(len(self.evaluate(empty, "design", **self.job("design"))), 1)
+        link = folder / "12-link"
+        try:
+            link.symlink_to(folder / "12-search", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            return  # no symbolic links here
+        self.assertEqual(self.evaluate(run, "design", **self.job("design")), [])
+
+    def test_the_trees_are_read_with_git_and_an_argument_list_of_validated_parts(self) -> None:
+        run = self.run_of(head=(DESIGN_PATH, PLAN_PATH), paths=listed(PLAN_PATH))
+        self.evaluate(run, "plan", **self.job("plan"))
+        reads = [argv for argv in run.commands() if argv[:3] == ("git", "ls-tree", "-z")]
+        self.assertIn(("git", "ls-tree", "-z", FULL_BASE, "--", f"{EPIC_ROOT}/"), reads)
+        self.assertIn(("git", "ls-tree", "-z", FULL_BASE, "--", DESIGN_PATH), reads)
+        self.assertIn(("git", "ls-tree", "-z", "HEAD", "--", f"{EPIC_ROOT}/"), reads)
+        self.assertIn(("git", "ls-tree", "-z", "HEAD", "--", PLAN_PATH), reads)
 
     def test_a_plan_that_changes_only_its_plan_beside_the_design_may_end(self) -> None:
-        self.write_documents("DESIGN.md", "PLAN.md")
-        run = self.run_of(paths=listed(PLAN_PATH))
+        run = self.run_of(head=(DESIGN_PATH, PLAN_PATH), paths=listed(PLAN_PATH))
         self.assertEqual(self.evaluate(run, "plan", **self.job("plan")), [])
 
     def test_a_plan_that_also_touches_the_design_or_anything_else_is_named(self) -> None:
-        self.write_documents("DESIGN.md", "PLAN.md")
-        run = self.run_of(paths=listed(PLAN_PATH, DESIGN_PATH, "apps/x/AGENTS.md", f"{EPIC_ROOT}/13-other/PLAN.md"))
+        run = self.run_of(head=(DESIGN_PATH, PLAN_PATH),
+                          paths=listed(PLAN_PATH, DESIGN_PATH, "apps/x/AGENTS.md", f"{EPIC_ROOT}/13-other/PLAN.md"))
         problems = self.evaluate(run, "plan", **self.job("plan"))
         self.assertEqual([problem.split(" ")[0] for problem in problems],
                          [DESIGN_PATH, "apps/x/AGENTS.md", f"{EPIC_ROOT}/13-other/PLAN.md"])
         self.assertTrue(all("a plan may change only" in problem for problem in problems), problems)
 
+    def test_a_plan_written_into_a_stray_directory_and_moved_is_told_the_strays_path(self) -> None:
+        stray = f"{EPIC_ROOT}/12-stray/PLAN.md"
+        run = self.run_of(head=(DESIGN_PATH, PLAN_PATH), paths=listed(stray, (stray, "000000"), PLAN_PATH))
+        problems = self.evaluate(run, "plan", **self.job("plan"))
+        self.assertEqual([problem.split(" ")[0] for problem in problems], [stray, stray])
+
+    def test_a_plan_whose_base_has_no_design_or_two_is_a_problem_in_fixed_words(self) -> None:
+        for name, base in (("none", ()), ("two", (DESIGN_PATH, f"{EPIC_ROOT}/12-other/DESIGN.md"))):
+            with self.subTest(name):
+                run = self.run_of(head=(DESIGN_PATH, PLAN_PATH), base=base, paths=listed(PLAN_PATH))
+                problems = self.evaluate(run, "plan", **self.job("plan"))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("one DESIGN.md at FACTORY_BASE_SHA", problems[0])
+
     def test_a_plan_without_its_plan_file_is_named(self) -> None:
-        self.write_documents("DESIGN.md")
-        problems = self.evaluate(self.run_of(paths=listed(DESIGN_PATH)), "plan", **self.job("plan"))
+        run = self.run_of(head=(DESIGN_PATH,), paths=listed(DESIGN_PATH))
+        problems = self.evaluate(run, "plan", **self.job("plan"))
         self.assertTrue(any("PLAN.md" in problem and "regular file" in problem for problem in problems), problems)
 
+    def test_a_link_an_executable_and_a_submodule_are_named_for_a_design_and_a_plan(self) -> None:
+        for mode in ("120000", "100755", "160000"):
+            with self.subTest(mode=mode, kind="design"):
+                path = "apps/x/docs/a.md"
+                run = self.run_of(head=(DESIGN_PATH,), paths=listed(DESIGN_PATH, (path, mode)))
+                problems = self.evaluate(run, "design", **self.job("design"))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith(f"{path} is changed by a commit of this design branch as a link"),
+                                problems)
+            with self.subTest(mode=mode, kind="plan"):
+                run = self.run_of(head=(DESIGN_PATH, PLAN_PATH), paths=listed((PLAN_PATH, mode)),
+                                  modes={PLAN_PATH: mode})
+                problems = self.evaluate(run, "plan", **self.job("plan"))
+                self.assertTrue(any(problem.startswith(f"{PLAN_PATH} is changed by a commit of this plan branch as a link")
+                                    for problem in problems), problems)
+
+    def test_a_deletion_is_not_a_mode_problem(self) -> None:
+        run = self.run_of(head=(DESIGN_PATH,), paths=listed(DESIGN_PATH, ("apps/x/docs/old.md", "000000")))
+        self.assertEqual(self.evaluate(run, "design", **self.job("design")), [])
+
+    def test_a_path_in_a_mode_problem_is_shown_as_printable_ascii(self) -> None:
+        path = "apps/x/docs/café.md"
+        run = self.run_of(head=(DESIGN_PATH,), paths=listed(DESIGN_PATH, (path, "100755")))
+        (problem,) = self.evaluate(run, "design", **self.job("design"))
+        self.assertTrue(problem.startswith("apps/x/docs/caf?.md is changed"), problem)
+
     def test_a_fix_or_revise_run_on_a_plan_branch_is_held_to_the_plans_scope(self) -> None:
-        self.write_documents("DESIGN.md", "PLAN.md")
         for stage in ("fix", "revise"):
             with self.subTest(stage):
-                run = self.run_of(paths=listed(PLAN_PATH, "apps/x/a.ts"), count="0")
+                run = self.run_of(head=(DESIGN_PATH, PLAN_PATH), paths=listed(PLAN_PATH, "apps/x/a.ts"), count="0")
                 problems = self.evaluate(run, stage, **self.job("plan", stage))
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn("apps/x/a.ts", problems[0])
 
     def test_a_job_file_without_a_usable_app_or_epic_is_a_problem_in_itself(self) -> None:
-        self.write_documents("DESIGN.md")
         for name, fields in {"no app": {"app": None}, "an app that cannot name a path": {"app": "../x"},
                              "no epic": {"epic": None}, "an epic that is a boolean": {"epic": True},
                              "an epic of zero": {"epic": 0}, "an epic that is text": {"epic": "12"}}.items():
             with self.subTest(name):
-                problems = self.evaluate(self.run_of(paths=listed(DESIGN_PATH)), "design", **self.job("design", **fields))
+                run = self.run_of(head=(DESIGN_PATH,), paths=listed(DESIGN_PATH))
+                problems = self.evaluate(run, "design", **self.job("design", **fields))
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn("job file", problems[0])
 
     def test_a_commit_that_would_close_the_epic_is_named_without_its_text(self) -> None:
-        self.write_documents("DESIGN.md")
         log = "abc1234\0Add the design\n\nCloses #12\n\0def5678\0See #12 for ZZQUUX\n\0"
         for stage in ("design", "fix"):
             with self.subTest(stage):
-                run = self.run_of(paths=listed(DESIGN_PATH), log=log, count="1")
+                run = self.run_of(head=(DESIGN_PATH,), paths=listed(DESIGN_PATH), log=log, count="1")
                 problems = self.evaluate(run, stage, **self.job("design", stage))
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn("commit abc1234", problems[0])
@@ -743,24 +849,99 @@ class DocumentBranchTests(EvaluateFixture):
         self.assertEqual(self.evaluate(run, "step", **self.job("step")), [])
         self.assertNotIn(paths_argv(FULL_BASE), run.commands())
 
-    def test_a_failing_listing_of_the_commits_paths_is_a_problem_not_a_pass(self) -> None:
-        self.write_documents("DESIGN.md")
-
+    def test_a_failing_listing_of_the_commits_paths_or_of_a_tree_is_a_problem_not_a_pass(self) -> None:
         class Failing(FakeRun):
             def __call__(self, argv, cwd, timeout):
                 if tuple(argv) == paths_argv(FULL_BASE):
                     return 128, "fatal"
                 return super().__call__(argv, cwd, timeout)
 
-        problems = self.evaluate(Failing(base=FULL_BASE), "design", **self.job("design"))
+        run = Failing(base=FULL_BASE, trees={"HEAD": {DESIGN_PATH: REGULAR}})
+        problems = self.evaluate(run, "design", **self.job("design"))
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("cannot tell", problems[0])
+        for spec in (f"{EPIC_ROOT}/", DESIGN_PATH):
+            with self.subTest(spec=spec):
+                run = self.run_of(head=(DESIGN_PATH,), paths=listed(DESIGN_PATH), failing=(spec,))
+                problems = self.evaluate(run, "design", **self.job("design"))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("cannot tell", problems[0])
+
+    def test_an_output_of_git_log_that_is_not_in_the_form_git_prints_is_a_problem(self) -> None:
+        run = self.run_of(head=(DESIGN_PATH,), paths="apps/x/docs/a.md\0")
+        problems = self.evaluate(run, "design", **self.job("design"))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("cannot read", problems[0])
 
     def test_quick_does_not_run_for_the_stages_that_write_documents(self) -> None:
-        self.write_documents("DESIGN.md")
-        run = self.run_of(paths=listed("apps/x/AGENTS.md", DESIGN_PATH))
+        run = self.run_of(head=(DESIGN_PATH,), paths=listed("apps/x/AGENTS.md", DESIGN_PATH))
         self.assertEqual(self.evaluate(run, "design", **self.job("design")), [])
         self.assertNotIn(("sh", "-c", "make quick"), run.commands())
+
+    def test_the_checker_gets_the_plan_base_of_the_job_file_before_the_base(self) -> None:
+        plan_base = "f" * 40
+        run = self.run_of(head=(DESIGN_PATH, PLAN_PATH), paths=listed(PLAN_PATH))
+        self.assertEqual(self.evaluate(run, "fix", **self.job("plan", "fix", plan_base=plan_base)), [])
+        (checker,) = [argv for argv in run.commands() if any(part.endswith("check_repo.py") for part in argv)]
+        self.assertEqual(checker[-2:], ("--plan-base", plan_base))
+
+    def test_a_plan_base_that_is_present_and_not_a_full_commit_id_is_one_problem_and_is_never_passed(self) -> None:
+        for value in ("HEAD", "F" * 40, "abc", 12, ["a" * 40], "-" + "a" * 39):
+            with self.subTest(value=value):
+                run = self.run_of(head=(DESIGN_PATH, PLAN_PATH), paths=listed(PLAN_PATH))
+                problems = self.evaluate(run, "plan", **self.job("plan", plan_base=value))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("plan_base is not a full commit id", problems[0])
+                (checker,) = [argv for argv in run.commands() if any(part.endswith("check_repo.py") for part in argv)]
+                self.assertEqual(checker[-2:], ("--plan-base", FULL_BASE))
+                if value != "HEAD":  # the revision of the listing of the tree at the end of the branch
+                    self.assertFalse(any(part == value for argv in run.commands() for part in argv))
+        for value in (None, ""):
+            with self.subTest(value=value):
+                run = self.run_of(head=(DESIGN_PATH, PLAN_PATH), paths=listed(PLAN_PATH))
+                self.assertEqual(self.evaluate(run, "plan", **self.job("plan", plan_base=value)), [])
+
+    def test_a_base_that_is_not_a_full_commit_id_on_a_design_or_plan_branch_is_one_problem_and_not_passed_to_git(self) -> None:
+        run = FakeRun(trees={})
+        problems = self.evaluate(run, "design", **self.job("design", base_sha=BASE))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("job file's base is not a full commit id", problems[0])
+        self.assertFalse(any(argv[:2] == ("git", "ls-tree") or argv == paths_argv(BASE) for argv in run.commands()))
+        (checker,) = [argv for argv in run.commands() if any(part.endswith("check_repo.py") for part in argv)]
+        self.assertNotIn("--plan-base", checker)
+
+
+class RealGitTests(unittest.TestCase):
+    """The output of the real `git log` command that the finish check parses, from a throwaway repository."""
+
+    def test_the_paths_and_modes_of_real_commits_are_parsed_with_a_tab_and_a_newline_in_a_path(self) -> None:
+        from factory.tests.gitrepo import Repo
+
+        with tempfile.TemporaryDirectory() as holder:
+            repo = Repo(Path(holder) / "repo")
+            base = repo.commit({"z.txt": "z\n"})
+            repo.commit({"a.txt": "a\n", "bin/run": "x\n", "lib": "b" * 40},
+                        mode={"bin/run": "100755", "lib": "160000"})
+            tab, newline = "docs/with\ttab.md", "docs/with\nnewline.md"
+            # git mktree takes the names that the index refuses on some platforms
+            first = repo.tree({"a.txt": "a\n", "z.txt": "z\n", "docs": {"with\ttab.md": "t\n", "with\nnewline.md": "n\n"}})
+            repo.commit_tree(first, [repo.head])
+            second = repo.tree({"z.txt": "z\n", "docs": {"with\ttab.md": "t2\n", "with\nnewline.md": "n\n"}})
+            repo.commit_tree(second, [repo.head])
+            code, output = finish_check.run_command(["git", *finish_check.commit_paths_argv(base)], repo.path, 60)
+            self.assertEqual(code, 0, output)
+            entries = finish_check.changed_entries(output)
+            self.assertIsNotNone(entries)
+            by_path: dict[str, list[tuple[str, bool]]] = {}
+            for mode, deleted, path in entries:
+                by_path.setdefault(path, []).append((mode, deleted))
+            gone = ("000000", True)
+            self.assertEqual(by_path, {
+                "a.txt": [(REGULAR, False), gone], "bin/run": [("100755", False), gone],
+                "lib": [("160000", False), gone], tab: [(REGULAR, False), (REGULAR, False)],
+                newline: [(REGULAR, False)],
+            })
+            self.assertEqual(len(entries), 9)
 
 
 class PlanBaseTests(EvaluateFixture):

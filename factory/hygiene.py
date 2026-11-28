@@ -35,7 +35,9 @@ _MENTION = re.compile(r"@[A-Za-z0-9]")
 _GITHUB_LINK = re.compile(r"github\.com/", re.IGNORECASE)
 _ISSUE_NUMBER = re.compile(r"#([0-9]+)")  # explicit [0-9]: \d would accept other scripts' digits
 # `GH-<n>` names an issue too, and `owner/repo#<n>` one in another repository even when the number is the job's own
-_REPOSITORY = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+# Each part is bounded (GitHub allows an owner of 39 characters and a name of 100), so that a long message of
+# repository-like characters costs a bounded scan from each position instead of one to its end.
+_REPOSITORY = r"[A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100}"
 _OTHER_REFERENCE = re.compile(rf"GH-[0-9]|{_REPOSITORY}#[0-9]", re.IGNORECASE)
 # The words GitHub closes an issue for, unless a letter precedes them (`prefix #12` closes nothing), with an optional
 # colon and any space before the reference. A message is judged for any repository's reference to the number: it
