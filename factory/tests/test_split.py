@@ -609,17 +609,41 @@ class EpicStateTest(unittest.TestCase):
 
 
 class SyncResultTest(unittest.TestCase):
-    def test_the_record_is_frozen_and_the_reasons_are_the_six_fixed_words(self):
+    def test_the_record_is_frozen_and_the_reasons_are_the_seven_fixed_words(self):
         result = SyncResult(3, "done")
         with self.assertRaises(dataclasses.FrozenInstanceError):
             result.written = 4
-        self.assertEqual(SYNC_REASONS, ("done", "limit", "plan-changed", "no-documents", "not-an-epic", "bad-action"))
+        self.assertEqual(SYNC_REASONS, ("done", "limit", "plan-changed", "no-documents", "not-an-epic", "bad-action",
+                                        "nothing-needed"))
 
     def test_a_sync_that_made_all_its_writes_says_done_and_one_that_hit_the_limit_says_limit(self):
         world = World("S1")
         self.assertEqual(world.run(), SyncResult(2, "done"))
         world = World(*(f"S{n}" for n in range(1, 13)))
         self.assertEqual(world.run(), SyncResult(8, "limit"))
+
+    def test_a_sync_whose_planned_writes_were_all_made_already_says_nothing_needed(self):
+        world = World("S1", "S2")
+        action = world.poll()
+        self.assertEqual(world.run(action), SyncResult(4, "done"))
+        self.assertEqual(world.run(action), SyncResult(0, "nothing-needed"))  # the same creates, found made
+
+    def test_a_sync_with_one_needed_write_among_unneeded_ones_says_done(self):
+        world = World("S1", "S2")
+        action = world.poll()
+        first_create = world.action(action.writes[0])
+        self.assertEqual(world.run(first_create), SyncResult(2, "done"))
+        self.assertEqual(world.run(action), SyncResult(2, "done"))  # S1 is made, S2 is not
+
+    def test_an_action_without_a_write_says_done_not_nothing_needed(self):
+        world = World("S1")
+        self.assertEqual(world.run(world.action()), SyncResult(0, "done"))
+
+    def test_a_sync_that_made_nothing_because_it_stopped_says_why_and_not_nothing_needed(self):
+        world = World("S1")
+        action = world.poll()
+        world.plan_is("S1", title="Another")
+        self.assertEqual(world.run(action), SyncResult(0, "plan-changed"))
 
     def test_a_sync_that_ends_exactly_at_the_limit_with_nothing_left_says_done(self):
         world = World(*(f"S{n}" for n in range(1, 13)))
@@ -846,7 +870,7 @@ class ChecklistTest(unittest.TestCase):
         [write] = world.poll().writes
         self.assertEqual(MAX_CHECKLIST_BODY, 65_536)
         room = MAX_CHECKLIST_BODY - len(write.body) - 1  # the person's text ends in a line feed, which one more joins
-        cases = {"at the limit": (room - 1, SyncResult(1, "done"), 1), "one over": (room, SyncResult(0, "done"), 0)}
+        cases = {"at the limit": (room - 1, SyncResult(1, "done"), 1), "one over": (room, SyncResult(0, "nothing-needed"), 0)}
         for name, (padding, expected, patches) in cases.items():
             with self.subTest(name):
                 world.epic["body"] = "x" * padding + "\n"

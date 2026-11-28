@@ -84,6 +84,9 @@ SYNC_LINES = {
     "not-an-epic": (logging.WARNING, "issue #%d: the issue is no open epic any more; nothing was split"),
     "bad-action": (logging.WARNING,
                    "issue #%d: the split was given a plan digest it could not use; nothing was written"),
+    "nothing-needed": (logging.WARNING,
+                       "issue #%d: the split planned writes that were already made; if this repeats, the snapshot "
+                       "and GitHub disagree about the epic's step issues"),
 }
 
 class SettingsError(ValueError):

@@ -23,7 +23,7 @@ from factory.github_auth import AuthError
 from factory.gitops import GitError
 from factory.publish import Publisher
 from factory.snapshot import Bot, Check, Comment, EpicState, Issue, PullRequest, Review, Snapshot, step_link
-from factory.split import Splitter, SyncResult
+from factory.split import SYNC_REASONS, Splitter, SyncResult
 from factory.spool import Spool, SpoolError, new_job_id
 from factory.tests.fakes import FakeGitHub
 from factory.tests.gitrepo import Repo
@@ -1747,12 +1747,21 @@ class SplitTest(EpicTestCase):
             "no-documents": "issue #12: the epic's documents could not be read for the split; it waits for the next poll",
             "not-an-epic": "issue #12: the issue is no open epic any more; nothing was split",
             "bad-action": "issue #12: the split was given a plan digest it could not use; nothing was written",
+            "nothing-needed": "issue #12: the split planned writes that were already made; if this repeats, the snapshot "
+                              "and GitHub disagree about the epic's step issues",
         }
         for reason, line in lines.items():
             with self.subTest(reason=reason), self.assertLogs("factory.dispatcher", "INFO") as logged:
                 self.sync(result=SyncResult(0, reason))
             self.assertIn(line, [record.getMessage() for record in logged.records])
-        self.assertEqual(set(lines), {"plan-changed", "limit", "no-documents", "not-an-epic", "bad-action"})
+        self.assertEqual(set(lines), set(SYNC_REASONS) - {"done"})
+
+    def test_a_sync_that_found_every_write_made_already_warns_with_the_epics_number(self):
+        with self.assertLogs("factory.dispatcher", "INFO") as logged:
+            self.sync(result=SyncResult(0, "nothing-needed"))
+        [record] = [record for record in logged.records if "already made" in record.getMessage()]
+        self.assertEqual(record.levelname, "WARNING")
+        self.assertIn("issue #12", record.getMessage())
 
     def test_a_valueerror_or_a_failed_request_from_the_sync_is_a_failed_action_and_the_next_goes_on(self):
         for error in (ValueError("a plan's words"), GitHubError(502, "down"), GitError("fetch", 1)):

@@ -15,7 +15,7 @@ MAX_SYNC_WRITES = 10
 # GitHub refuses the write of an issue body longer than this many characters, on every try.
 MAX_CHECKLIST_BODY = 65_536
 # Why a sync made the writes it did, or none: the fixed words the dispatcher logs.
-SYNC_REASONS = ("done", "limit", "plan-changed", "no-documents", "not-an-epic", "bad-action")
+SYNC_REASONS = ("done", "limit", "plan-changed", "no-documents", "not-an-epic", "bad-action", "nothing-needed")
 # A create is up to three requests: the issue, the label when GitHub dropped it, the attach. It starts only when all
 # three fit, so a sync is never stopped between a create and its attach and leaves no orphan of its own making.
 CREATE_REQUESTS = 3
@@ -32,10 +32,14 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 class SyncResult:
     """What a sync did: the number of writing requests it made and why it ended as it did (one of `SYNC_REASONS`).
 
-    `done`: every write the action planned was made or found no longer needed. `limit`: it stopped before the request
-    that would exceed `MAX_SYNC_WRITES`. `plan-changed`: `PLAN.md` on `main` is not the one the decision saw.
+    `done`: at least one write was made, or the action held none. `nothing-needed`: the action held writes, the
+    sync ran to its end, and none was made because each was found already made (or, for the checklist, too long for
+    GitHub): when this repeats, the snapshot and GitHub disagree about the epic's step issues. `limit`: it stopped
+    before the request that would exceed `MAX_SYNC_WRITES`. `plan-changed`: `PLAN.md` on `main` is not the one the
+    decision saw.
     `no-documents`: the epic's documents are missing or not usable. `not-an-epic`: the epic is closed or lost its
-    label. `bad-action`: the action's digest is not a SHA-256 in lower-case hex. Nothing is written for the last four.
+    label. `bad-action`: the action's digest is not a SHA-256 in lower-case hex.
+    Nothing is written for the last four.
     """
 
     written: int
@@ -330,7 +334,7 @@ class Splitter:
                 run.apply(write)
         except _Full:
             return SyncResult(run.made, "limit")
-        return SyncResult(run.made, "done")
+        return SyncResult(run.made, "nothing-needed" if action.writes and run.made == 0 else "done")
 
     def finish(self, epic: Issue, action: FinishEpic) -> bool:
         """Post the epic's summary unless the epic read afresh is not an open epic or its fresh comments hold the bot's
