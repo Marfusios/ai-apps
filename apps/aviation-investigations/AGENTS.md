@@ -17,6 +17,11 @@ older name `aviation-casebook`). For anything beyond this file read `README.md` 
 - `shared/`: types, contracts, vocabularies and pure rules. Imports nothing from the other directories.
 - `server/`: Fastify app, routes, auth, evidence (AI search) and briefs pipelines, database, search. Imports `shared/`.
 - `web/`: the React client (`web/src`) and the mock API (`web/mock`). `web/src` imports `shared/` only.
+  - Planned in epic #14 (`docs/epics/14-copy-a-case-reference-for-lesson/DESIGN.md`):
+    `web/src/features/case/reference.ts` builds the case reference as pure text (no React, no
+    browser API; the origin is a parameter), `web/src/lib/use-copy-text.ts` copies a string and
+    holds the outcome, and `web/src/features/case/CopyReference.tsx` is the action that the case
+    page and Compare use.
 - `worker/`: command-line jobs (`worker/cli.ts`): ingestion, index building, the importer. Imports `shared/` and `server/`.
 - `scripts/`: operator and build scripts (fixtures, compose, release, provisioning). Imports the four above.
 - `evals/`: retrieval and ranking evaluations. Imports `shared/`, `server/`, `worker/`, and in places `scripts/`.
@@ -50,6 +55,11 @@ Not a clean layering, so do not add to it:
 - Brief: a stored AI-assisted case summary request (generated summaries are disabled).
 - Spend gate: reserves and settles model cost on a ledger before a provider call.
 - Q0 and top-50: the baseline ranking and the model re-ranking of the leading 50 results.
+- Case reference: the plain text that identifies one case for lesson material: NTSB number, date,
+  location, aircraft, NTSB report (link or labelled search fallback), AirCase link, data snapshot.
+- Place: a case's city with its state or non-US country (`placeShort`); not `CaseDetail.location`,
+  which holds the coordinates.
+- AirCase link: the canonical case page URL, `<origin>/cases/<ntsbNo>`, with no query or hash.
 
 ## Commands
 
