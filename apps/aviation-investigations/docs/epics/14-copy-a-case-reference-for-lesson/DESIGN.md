@@ -227,8 +227,8 @@ already loaded through `/api/cases/:ntsbNo`; no contract, table, index or fixtur
 - **Many aircraft**: the contract allows 64; the Aircraft line just grows. Letters come from
   `aircraftLetter`, so they match the case page. Beyond 26 aircraft without NTSB suffix letters
   that rule repeats letters (`index % 26`); the reference accepts this, because a different label
-  would no longer match the page it points to. No such event is in the data the app has profiled;
-  changing the labelling would be its own change to the page and the reference together.
+  would no longer match the page it points to.
+  Changing the labelling would be its own change to the page and the reference together.
 - **Very long values**: the contract caps city at 120 characters and the report URL by its
   pattern; the text stays well within what a clipboard takes.
 - **Case page opened from a brief** (`?brief=…&step=n`) or with a hash: the AirCase link is the
