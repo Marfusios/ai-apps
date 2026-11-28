@@ -35,10 +35,11 @@ Gaps (the epic leaves these to the design):
 6. **The AirCase link's origin.** The browser knows no configured site URL (`APP_URL` reaches the
    server only) and the server is out of scope. Decided: the link is built from the page's own
    origin (`window.location.origin`) and the canonical path `/cases/<ntsbNo>`. In production that
-   is the `APP_URL` origin; see Risks and Open questions.
+   is the `APP_URL` origin; see Risks and Open questions, decision 1.
 7. **The report fallback's wording.** Decided: the contract's fixed note and label, plus the
    page's own "(a search page, not the report)", so the fallback is never mistaken for the report.
-   The report link's capture date is not part of the reference (the epic does not ask for it).
+   The report link's capture date is not part of the reference (the epic does not ask for it;
+   Open questions, decision 2).
 8. **The Compare page when a case has not loaded.** Decided: nothing is copied unless every
    compared case has loaded; the status names the reason and the count (Interfaces, "The
    action"). A partial list would be a silently incomplete handout.
@@ -47,7 +48,7 @@ Gaps (the epic leaves these to the design):
    follow it, whatever the Sort control shows.
 10. **Where the actions sit.** Decided: on the case page, after "Print for class" in the actions
     row; on Compare, after "Copy link" in the tools. The case drawer over Explore does not get it
-    (the epic names the case page).
+    (the epic names the case page; Open questions, decision 3).
 
 Contradiction:
 
@@ -57,7 +58,7 @@ Contradiction:
   `web/src/features/case/CaseStory.tsx`) silently resets. Decided: the new actions follow
   "Copy details": a polite status announces success and failure, and on failure the reference is
   shown as selectable text so the reader can copy it by hand. `CopyCaseNumber`'s silent failure
-  is left as a follow-up, since the epic does not ask to change it.
+  is left as a follow-up, since the epic does not ask to change it (Open questions, decision 4).
 
 ## Stack
 
@@ -299,7 +300,7 @@ All offline, in the projects the epic names.
   (a preview, `localhost`, a tunnel). Handled: in production the page is served at the `APP_URL`
   origin, so the link is canonical there; elsewhere the link still opens the same case on the
   host the instructor used. Exposing `APP_URL` through `/api/config` would remove the risk but
-  changes the server, which the epic puts out of scope (Open questions).
+  changes the server, which the epic puts out of scope (Open questions, decision 1).
 - **Clipboard access is refused** in some browsers and embedded views. Handled by the visible,
   selectable fallback text and the announced failure.
 - **The reference's wording drifts from the page's** (place, aircraft names, fallback words).
@@ -310,12 +311,15 @@ All offline, in the projects the epic names.
 
 ## Open questions
 
-1. Should the AirCase link use the configured `APP_URL` instead of the page's origin? That needs
-   the server to expose it (for example in `/api/config`), a server change this epic excludes.
-   Default: the page's origin.
-2. Should the reference include the report link's capture date ("link captured 3 Oct 2026"),
-   since the newest-report link can change? Default: no, as the epic does not list it.
-3. Should the case drawer over Explore also offer "Copy reference"? Default: no; only the case
-   page, as the epic says.
-4. Should the existing case-number "Copy" announce its failure too? Default: not in this epic; it
-   is recorded as a follow-up.
+None remain. The four questions of the first draft were decided at review by taking the default
+each one proposed, so the plan starts with nothing open:
+
+1. **The AirCase link's origin.** Decided: the page's origin (`window.location.origin`), not the
+   configured `APP_URL`. Using `APP_URL` would need the server to expose it (for example in
+   `/api/config`), a server change this epic excludes.
+2. **The report link's capture date.** Decided: the reference does not include it ("link captured
+   3 Oct 2026"), as the epic does not list it, even though the newest-report link can change.
+3. **The case drawer over Explore.** Decided: it does not offer "Copy reference"; only the case
+   page does, as the epic says.
+4. **The case-number "Copy" button's silent failure.** Decided: not changed in this epic; it stays
+   a follow-up (Gaps and contradictions, Contradiction).
