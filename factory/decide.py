@@ -186,9 +186,11 @@ def _is_live(issue: Issue, by_number: Mapping[int, Issue], unreadable_epics: set
         return True
     if not _trusted(issue.trigger_actor, config):
         return False
-    link = issue.step
-    if issue.kind != "step" or link is None:  # a step body that names no epic has none to ask: the trigger decides
+    if issue.kind != "step":
         return True
+    link = issue.step
+    if link is None:  # a step issue whose body names no epic counts for none
+        return False
     return _counting_epic(issue, by_number, config) is not None or link.epic in unreadable_epics
 
 

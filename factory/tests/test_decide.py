@@ -1475,10 +1475,11 @@ class OtherKindsTest(unittest.TestCase):
             with self.subTest(options=options):
                 self.assertEqual(run(self.of_kind("step", **options)), [])
 
-    def test_a_step_issue_does_not_hold_another_issue_back_and_its_jobs_are_left_to_rule_one(self):
+    def test_a_step_issue_without_a_link_holds_nothing_back_and_rule_one_closes_its_jobs(self):
+        """The snapshot gives no trigger to such an issue; built by hand, it still counts for no epic."""
         step = self.of_kind("step")
         self.assertEqual(run(step, issue(13)), [SetStatus(13, BUILDING, ()), StartJob(13, "demo")])
-        self.assertEqual(run(step, jobs=[JobView("j", 12, "finished")]), [])
+        self.assertEqual(run(step, jobs=[JobView("j", 12, "finished")]), [CloseJob("j", CLOSE_REASON)])
 
     def test_a_kind_this_code_does_not_know_gets_no_action(self):
         self.assertEqual(run(self.of_kind("mystery")), [])
