@@ -1,5 +1,7 @@
 """Tests for scripts/new_app.py and scripts/check_repo.py, run in a throwaway git repository."""
 
+import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -277,6 +279,123 @@ class RepoScriptTests(unittest.TestCase):
         result = self.check_with("--plan-base", base, cwd=self.repo / "apps" / "demo-app")
         self.assertEqual(result.returncode, 1)
         self.assertIn("S2 is below the highest identifier of the base", result.stdout)
+
+    def test_a_renamed_epic_directory_keeps_the_identifiers_of_the_plan_it_replaces(self) -> None:
+        self.assertEqual(self.new_app().returncode, 0)
+        self.write_plan(self.plan_text(1, 2, 4))
+        base = self.commit_everything()
+        shutil.rmtree(self.plan_path().parent)
+        renamed = self.write_plan(self.plan_text(1, 2, 3, 4), "12-search-v2")
+        result = self.check_with("--plan-base", base)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(
+            self.plan_lines(result),
+            [f"{renamed.relative_to(self.repo)}:{self.step_line(3)}: "
+             "S3 is below the highest identifier of the base: a step added later takes the next unused number"],
+        )
+        renamed.write_text(self.plan_text(1, 2, 4), encoding="utf-8")
+        again = self.check_with("--plan-base", base)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+
+    @staticmethod
+    def step_line(position: int) -> int:
+        """The line of the heading of the step at a position (1 is the first) in `plan_text` of steps in order."""
+        return 7 + 11 * (position - 1)
+
+    def test_a_new_epic_is_still_new_beside_the_plans_of_other_epics(self) -> None:
+        self.assertEqual(self.new_app().returncode, 0)
+        self.write_plan(self.plan_text(1, 2, 4))
+        base = self.commit_everything()
+        self.write_plan(self.plan_text(1, 2, epic=13), "13-other")
+        result = self.check_with("--plan-base", base)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_the_base_directory_with_the_same_name_is_used_when_the_base_holds_several(self) -> None:
+        self.assertEqual(self.new_app().returncode, 0)
+        self.write_plan(self.plan_text(1, 2, 4), "12-a")
+        self.write_plan(self.plan_text(1), "12-b")
+        base = self.commit_everything()
+        shutil.rmtree(self.plan_path("12-b").parent)
+        self.plan_path("12-a").write_text(self.plan_text(1, 2, 3, 4), encoding="utf-8")
+        result = self.check_with("--plan-base", base)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("S3 is below the highest identifier of the base", result.stdout)
+
+    def test_a_base_that_holds_several_directories_of_the_epic_gives_no_answer_for_a_new_name(self) -> None:
+        self.assertEqual(self.new_app().returncode, 0)
+        self.write_plan(self.plan_text(1, 2, 4), "12-a")
+        self.write_plan(self.plan_text(1), "12-b")
+        base = self.commit_everything()
+        shutil.rmtree(self.plan_path("12-a").parent)
+        shutil.rmtree(self.plan_path("12-b").parent)
+        path = self.write_plan(self.plan_text(1, 2, 3, 4), "12-c")
+        result = self.check_with("--plan-base", base)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            self.plan_lines(result),
+            [f"{path.relative_to(self.repo)}: the base commit holds several directories for this epic"],
+        )
+
+    def test_a_plan_that_git_cannot_read_at_the_base_is_an_error_and_not_a_new_plan(self) -> None:
+        self.assertEqual(self.new_app().returncode, 0)
+        path = self.plan_path()
+        (path / "inside").mkdir(parents=True)  # at the base, PLAN.md is a directory
+        (path / "inside" / "file.txt").write_text("x", encoding="utf-8")
+        base = self.commit_everything()
+        shutil.rmtree(path)
+        self.write_plan(self.plan_text(1, 3))  # as a new plan it would leave a gap
+        result = self.check_with("--plan-base", base)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            self.plan_lines(result),
+            [f"{path.relative_to(self.repo)}: git could not read the plan at the --plan-base commit"],
+        )
+        self.assertNotIn("gap", result.stdout)
+
+    def test_an_epic_number_has_one_directory_with_or_without_a_plan(self) -> None:
+        self.assertEqual(self.new_app().returncode, 0)
+        self.write_plan(self.plan_text(1), "12-a")
+        self.write_plan(self.plan_text(1), "12-b")
+        design_only = self.plan_path("12-c").parent
+        design_only.mkdir(parents=True)
+        (design_only / "DESIGN.md").write_text("# Design", encoding="utf-8")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        prefix = Path("apps", "demo-app", "docs", "epics")
+        self.assertEqual(
+            [line.strip() for line in result.stdout.splitlines() if "an epic has one directory" in line],
+            [f"{prefix / name}: an epic has one directory; this epic number already has another"
+             for name in ("12-b", "12-c")],
+        )
+
+    def test_epics_of_different_numbers_or_apps_do_not_share_a_directory_budget(self) -> None:
+        self.assertEqual(self.new_app().returncode, 0)
+        self.write_plan(self.plan_text(1), "12-a")
+        self.write_plan(self.plan_text(1, epic=13), "13-a")
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_plan_that_is_a_symbolic_link_is_refused(self) -> None:
+        self.assertEqual(self.new_app().returncode, 0)
+        target = self.write_plan(self.plan_text(1), "13-target", design=True)
+        link = self.plan_path()
+        link.parent.mkdir(parents=True)
+        (link.parent / "DESIGN.md").write_text("# Design", encoding="utf-8")
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"this platform cannot create symbolic links here: {type(error).__name__}")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"{link.relative_to(self.repo)}: a plan must be a regular file", result.stdout)
+
+    def test_a_path_is_printed_without_control_characters_or_line_separators(self) -> None:
+        spec = importlib.util.spec_from_file_location("check_repo_under_test", ROOT / "scripts" / "check_repo.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        dirty = "a\nb\rc\x1bd\u2028e\x85f\u2029g\x7fh"
+        self.assertEqual(module.printable(dirty), "a?b?c?d?e?f?g?h")
+        self.assertEqual(module.printable("apps/x y/\u00e9.md"), "apps/x y/\u00e9.md")
 
     def test_this_repository_passes(self) -> None:
         result = _run(ROOT / "scripts" / "check_repo.py", ROOT)

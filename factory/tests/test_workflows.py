@@ -151,7 +151,7 @@ class ChecksWorkflowTests(unittest.TestCase):
         self.assertEqual(permission_lines(read("checks.yml")), ["contents: read"])
 
 
-SAME_REPOSITORY ="github.event.pull_request.head.repo.full_name == github.repository"
+SAME_REPOSITORY = "github.event.pull_request.head.repo.full_name == github.repository"
 CODEX_ACTION = "openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14"
 
 

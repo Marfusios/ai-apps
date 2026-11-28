@@ -23,6 +23,7 @@ SECRET_VARIABLE = re.compile(r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", re.IGN
 ASSIGNMENT = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 MARKDOWN_LINK = re.compile(r"!?\[[^\]\n]*\]\(([^\s)]+)(?:\s+\"[^\"]*\")?\)")
 COMMIT_ID = re.compile(r"[0-9a-f]{40}")
+UNPRINTABLE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 def repo_files() -> list[Path]:
@@ -116,66 +117,111 @@ def git_output(*args: str) -> bytes | None:
     return done.stdout if done.returncode == 0 else None
 
 
+def printable(text: str) -> str:
+    """A text with every control character and line separator replaced, so a path cannot start a line of its own."""
+    return UNPRINTABLE.sub("?", text)
+
+
+def exists(path: Path) -> bool:
+    """Whether a listed file is in the working tree (a tracked deletion is not), a broken link included."""
+    return (ROOT / path).exists() or (ROOT / path).is_symlink()
+
+
+def epics_directory(path: Path) -> bool:
+    return len(path.parts) >= 5 and path.parts[0] == "apps" and path.parts[2:4] == ("docs", "epics")
+
+
 def epic_plan_candidates(files: list[Path]) -> list[Path]:
     """Every PLAN.md under an app's docs/epics directory, however it is named."""
-    return [
-        path for path in files
-        if path.name == "PLAN.md" and len(path.parts) >= 6 and path.parts[0] == "apps" and path.parts[2:4] == ("docs", "epics")
-    ]
+    return [path for path in files if epics_directory(path) and len(path.parts) >= 6 and path.name == "PLAN.md" and exists(path)]
 
 
 def epic_number(path: Path) -> int | None:
     """The issue number of an epic's plan path `apps/<app>/docs/epics/<number>-<slug>/PLAN.md`, else None."""
-    app, directory = path.parts[1], path.parts[4]
-    if len(path.parts) != 6 or jobs.APP.fullmatch(app) is None:
+    if len(path.parts) != 6 or jobs.APP.fullmatch(path.parts[1]) is None:
         return None
-    named = plan.EPIC_DIRECTORY.fullmatch(directory)
+    return directory_number(path.parts[4])
+
+
+def directory_number(name: str) -> int | None:
+    named = plan.EPIC_DIRECTORY.fullmatch(name)
     return int(named[1]) if named else None
 
 
-def plan_at_base(base: str, path: Path) -> tuple[bytes | None, bool]:
-    """The plan's bytes at the base commit (None when the commit has no such path) and whether git could be read."""
-    listed = git_output("ls-tree", "-z", "--name-only", base, "--", path.as_posix())
+def check_epic_directories(files: list[Path], errors: list[str]) -> None:
+    """An epic has one directory under its app: the dispatcher finds its plan by the epic's number."""
+    directories: dict[tuple[str, int], set[str]] = {}
+    for path in files:
+        if epics_directory(path) and jobs.APP.fullmatch(path.parts[1]) and exists(path):
+            number = directory_number(path.parts[4])
+            if number is not None:
+                directories.setdefault((path.parts[1], number), set()).add(path.parts[4])
+    for (app, _), names in sorted(directories.items()):
+        for name in sorted(names)[1:]:
+            shown = printable(str(Path("apps", app, "docs", "epics", name)))
+            errors.append(f"{shown}: an epic has one directory; this epic number already has another")
+
+
+def base_plan(base: str, path: Path) -> tuple[bytes | None, str | None]:
+    """The plan of the epic of `path` at the base commit, whatever its directory was called there.
+
+    Returns (bytes, None); (None, None) for a plan the base does not have; or (None, the error) when git cannot be
+    read or the base holds several directories for the epic and none of them is named like this one.
+    """
+    app, own = path.parts[1], path.parts[4]
+    epics = f"apps/{app}/docs/epics"
+    listed = git_output("ls-tree", "-z", "--name-only", base, "--", f"{epics}/")
     if listed is None:
-        return None, False
-    if not listed:
-        return None, True
-    data = git_output("cat-file", "blob", f"{base}:{path.as_posix()}")
-    return data, data is not None
+        return None, "git could not read the plan at the --plan-base commit"
+    names = {entry.decode("utf-8", "replace").rpartition("/")[2] for entry in listed.split(b"\0") if entry}
+    same_epic = sorted(name for name in names if directory_number(name) == directory_number(own))
+    if len(same_epic) > 1:
+        if own not in same_epic:
+            return None, "the base commit holds several directories for this epic"
+        same_epic = [own]
+    if not same_epic:
+        return None, None
+    plan_path = f"{epics}/{same_epic[0]}/PLAN.md"
+    present = git_output("ls-tree", "-z", "--name-only", base, "--", plan_path)
+    if present is None:
+        return None, "git could not read the plan at the --plan-base commit"
+    if not present:
+        return None, None
+    data = git_output("cat-file", "blob", f"{base}:{plan_path}")
+    return (data, None) if data is not None else (None, "git could not read the plan at the --plan-base commit")
 
 
 def check_plan(path: Path, base: str | None, errors: list[str]) -> None:
     absolute = ROOT / path
+    shown = printable(str(path))
     number = epic_number(path)
     if number is None:
-        errors.append(f"{path}: an epic's directory must be named <issue number>-<slug>")
+        errors.append(f"{shown}: an epic's directory must be named <issue number>-<slug>")
     if not (absolute.parent / "DESIGN.md").is_file():
-        errors.append(f"{path}: a plan needs the epic's DESIGN.md beside it")
+        errors.append(f"{shown}: a plan needs the epic's DESIGN.md beside it")
     if number is None:
         return
     if absolute.is_symlink():
-        errors.append(f"{path}: a plan must be a regular file")
+        errors.append(f"{shown}: a plan must be a regular file")
         return
-    if not absolute.is_file():
-        return  # a tracked deletion is not part of the working tree being checked
     data = absolute.read_bytes()
     if base is None:
         problems = plan.parse_bytes(data, epic=number).problems
     else:
-        previous, readable = plan_at_base(base, path)
-        if not readable:
-            errors.append(f"{path}: git could not read the plan at the --plan-base commit")
+        previous, failure = base_plan(base, path)
+        if failure:
+            errors.append(f"{shown}: {failure}")
             return
         problems = plan.lint_change(data, epic=number, base=previous)
-    errors.extend(f"{path}:{problem.line}: {problem.text}" if problem.line else f"{path}: {problem.text}" for problem in problems)
+    errors.extend(f"{shown}:{problem.line}: {problem.text}" if problem.line else f"{shown}: {problem.text}" for problem in problems)
 
 
 def check_plans(files: list[Path], base: str | None, errors: list[str]) -> None:
-    candidates = epic_plan_candidates(files)
     if base is not None and git_output("cat-file", "-e", f"{base}^{{commit}}") is None:
         errors.append("--plan-base names a commit git cannot read")
         base = None  # the plans are still read, against no base
-    for path in candidates:
+    check_epic_directories(files, errors)
+    for path in epic_plan_candidates(files):
         check_plan(path, base, errors)
 
 
@@ -211,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     if errors:
         print("Repository checks failed:")
         for error in errors:
-            print(f"  {error}")
+            print(f"  {printable(error)}")
         return 1
     print(f"Repository checks passed ({len(files)} files, {len(apps)} apps).")
     return 0
