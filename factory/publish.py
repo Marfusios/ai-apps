@@ -57,6 +57,7 @@ BRANCH_MOVED = "the work branch changed on GitHub while the run was going"
 # The sentences a run comment carries when the unit's pull request or phase was over before the run was published
 # and its commits were therefore not pushed.
 DOCUMENT_ALREADY_MERGED = "the document was already merged, so the run's commits were not published"
+STEP_ALREADY_MERGED = "the step's pull request was already merged, so the run's commits were not published"
 PULL_REQUEST_ALREADY_MERGED = "the pull request was already merged, so the run's commits were not published"
 # What GitHub answers to a review request it cannot take (the person is the author, or no collaborator), and to a
 # reply whose comment or thread is gone: neither stops the publish.
@@ -682,12 +683,12 @@ class Publisher:
 
     def _unit_state(self, branch: str, pull: Mapping | None) -> str:
         """What the run's unit is in now: a fix or revise run's pull request merged, closed without a merge or
-        neither, or for a design or plan run whether its branch already has a merged pull request."""
+        neither, or for a design, plan or step run whether its branch already has a merged pull request."""
         if pull is not None:
             if _is_merged(pull):
                 return UNIT_MERGED
             return UNIT_CLOSED if _is_closed(pull) else UNIT_OPEN
-        if _kind(branch) in epics.SCOPED_KINDS and self._has_merged_pull(branch):
+        if _kind(branch) in (*epics.SCOPED_KINDS, "step") and self._has_merged_pull(branch):
             return UNIT_MERGED
         return UNIT_OPEN
 
@@ -703,9 +704,16 @@ class Publisher:
         state = self._unit_state(branch, pull)
         settled = dataclasses.replace(settled, unit_state=state)
         if state == UNIT_MERGED and settled.head_sha is not None:
-            why = PULL_REQUEST_ALREADY_MERGED if pull is not None else DOCUMENT_ALREADY_MERGED
+            why = self._already_merged(branch, pull)
             settled = dataclasses.replace(settled, head_sha=None, commits=0, problems=(*settled.problems, why))
         return self._store(job_id, settled)
+
+    @staticmethod
+    def _already_merged(branch: str, pull: Mapping | None) -> str:
+        """The fixed sentence for a run whose unit was merged: a fix or revise run's pull request, a step's, a document."""
+        if pull is not None:
+            return PULL_REQUEST_ALREADY_MERGED
+        return STEP_ALREADY_MERGED if _kind(branch) == "step" else DOCUMENT_ALREADY_MERGED
 
     def _has_merged_pull(self, branch: str) -> bool:
         owner = self._repository.split("/")[0]

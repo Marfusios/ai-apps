@@ -17,6 +17,7 @@ from factory import config as factory_config
 from factory.github_api import GitHubError, GraphQLRefused
 from factory.gitops import GitError, PushRefused
 from factory.publish import (DOCUMENT_ALREADY_MERGED, MAX_SETTLED_BYTES, PULL_REQUEST_ALREADY_MERGED, STAGE_LABELS,
+                             STEP_ALREADY_MERGED,
                              WORKING, Publisher)
 from factory.result import MAX_RESULT_BYTES, MAX_THREAD_REPLIES
 from factory.snapshot import Bot, Comment, Issue, PullRequest
@@ -1807,7 +1808,7 @@ def pull_state(state: str, merged_at: str | None = None) -> dict:
 
 
 class DocumentRunTestCase(PublishTestCase):
-    """A run that opens the pull request of a design or a plan: GitHub's list of the branch's pull requests is empty."""
+    """A run that opens the pull request of a design, a plan or a step: GitHub lists no pull request of the branch."""
 
     def build(self, config: factory_config.Config = CONFIG) -> None:
         super().build(config)
@@ -1952,7 +1953,7 @@ class PlanRunTest(DocumentRunTestCase):
         self.assertNoStatusWritten()
 
 
-class StepRunTest(PublishTestCase):
+class StepRunTest(DocumentRunTestCase):
     stage = "step"
     branch = "factory/step-12"
     request_extra = {"epic": 9, "step_id": "S2"}
@@ -1967,6 +1968,48 @@ class StepRunTest(PublishTestCase):
         self.assertEqual(self.github.posted(f"{self.github.repo}/issues/{FIRST_NUMBER}/labels"),
                          {"labels": ["stage:step"]})
         self.assertEqual(markers.parse(self.comment())["stage"], "step")  # on the step issue
+        self.assertEqual(self.github.posted(self.labels), {"labels": ["status:building"]})
+
+    def test_a_run_published_after_the_steps_pull_request_merged_opens_no_second_one_and_sets_no_status(self):
+        self.listed_pulls(merged_pull_json(3, self.branch))
+        self.finish(result=done_result(), bundle=self.bundle_of(GOOD_CHANGE))
+        self.assertEqual(self.publish(), "done")
+        self.assertIsNone(self.remote_branch())  # the commits were not published
+        self.assertEqual(self.writes("POST", self.pulls), [])
+        self.assertEqual([call for call in self.github.calls if call[0] == "PATCH"], [])
+        self.assertEqual(len(self.writes("POST", self.comments)), 1)  # on the step issue, where a step run comments
+        body = self.comment()
+        self.assertEqual(markers.parse(body)["outcome"], "done")
+        self.assertIn(STEP_ALREADY_MERGED, body)
+        self.assertIn("step", STEP_ALREADY_MERGED)
+        self.assertNotIn("Pull request:", body)
+        self.assertNoStatusWritten()
+        self.assertEqual((self.settled()["head_sha"], self.settled()["commits"]), (None, 0))
+        self.assertEqual(self.settled()["problems"], [STEP_ALREADY_MERGED])
+        self.assertEqual(self.spool.state(self.job), "closed")
+
+    def test_a_repeat_after_an_interruption_does_the_same_and_says_it_once(self):
+        self.listed_pulls(merged_pull_json(3, self.branch))
+        self.finish(result=done_result(), bundle=self.bundle_of(GOOD_CHANGE))
+        self.github.fail_once.add(("POST", self.comments))
+        with self.assertRaises(GitHubError):
+            self.publish()
+        self.assertEqual(self.settled()["unit_state"], "merged")
+        self.listed_pulls()  # the listing has changed meanwhile: the verdict stands
+        self.assertEqual(self.publish(), "done")
+        self.assertEqual(self.comment().count(STEP_ALREADY_MERGED), 1)
+        self.assertEqual(self.writes("POST", self.pulls), [])
+        self.assertIsNone(self.remote_branch())
+        self.assertNoStatusWritten()
+
+    def test_a_step_run_whose_branch_has_no_merged_pull_request_is_published_as_before(self):
+        closed = {**pull_json(3, ref=self.branch), "state": "closed", "merged_at": None}
+        self.listed_pulls(closed)
+        self.finish(result=done_result(), bundle=self.bundle_of(GOOD_CHANGE))
+        self.assertEqual(self.publish(), "done")
+        self.assertEqual(self.settled()["unit_state"], "open")
+        self.assertEqual(len(self.writes("POST", self.pulls)), 1)
+        self.assertNotIn(STEP_ALREADY_MERGED, self.comment())
         self.assertEqual(self.github.posted(self.labels), {"labels": ["status:building"]})
 
     def test_a_request_without_the_step_it_is_for_cannot_open_the_pull_request(self):
@@ -1991,6 +2034,8 @@ class DocumentsByBranchTest(PublishTestCase):
     def prepare(self, stage: str, branch: str, extra: dict, base_files: dict = DOCUMENT_BASE) -> None:
         self.stage, self.branch, self.request_extra, self.base_files = stage, branch, extra, base_files
         self.build()
+        # a step run asks whether its branch already has a merged pull request: none has
+        self.github.answers[key(self.pulls, {"head": f"owner:{branch}", "state": "all", "per_page": "100"})] = []
 
     def published_with(self, result: dict, bundle: dict) -> bundle_check.Documents | None:
         self.finish(result=result, bundle=self.bundle_of(bundle))

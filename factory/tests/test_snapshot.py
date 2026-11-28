@@ -1069,11 +1069,41 @@ class EpicFetchTest(unittest.TestCase):
                          (False, "completed", (), None))
         self.assertEqual((closed.pull_request.number, closed.pull_request.merged), (61, True))
 
-    def test_a_step_pull_request_is_the_newest_of_its_branch_as_for_a_small_change(self) -> None:
+    def test_a_step_pull_request_is_the_merged_one_of_its_branch_even_when_a_newer_one_is_not(self) -> None:
         github = steps_phase()
-        add_step_history(github, 102, pulls=[merged(step_pull(61, 102)), step_pull(62, 102, state="closed")], closed=True)
+        add_step_history(github, 102, pulls=[step_pull(62, 102, state="closed"), merged(step_pull(61, 102))], closed=True)
+
+        pull = by_number(github)[102].pull_request
+
+        self.assertEqual((pull.number, pull.merged), (61, True))
+
+    def test_of_two_merged_step_pull_requests_the_earliest_merge_is_the_steps(self) -> None:
+        github = steps_phase()
+        pulls = [merged(step_pull(62, 102), merged_at="2026-11-27T10:00:00Z"),
+                 merged(step_pull(61, 102), merged_at="2026-11-27T09:00:00Z")]
+        add_step_history(github, 102, pulls=pulls, closed=True)
+
+        self.assertEqual(by_number(github)[102].pull_request.number, 61)
+
+    def test_without_a_merged_one_a_step_pull_request_is_the_newest_of_its_branch(self) -> None:
+        github = steps_phase()
+        add_step_history(github, 102, pulls=[step_pull(61, 102, state="closed"), step_pull(62, 102, state="closed")],
+                         closed=True)
 
         self.assertEqual(by_number(github)[102].pull_request.number, 62)
+
+    def test_a_small_change_pull_request_is_still_the_newest_of_its_branch_merged_or_not(self) -> None:
+        github = github_with([issue_json(12)])
+        add_history(github, 12, pulls=[merged(pull_json(31)), pull_json(32, state="closed")])
+
+        self.assertEqual(snapshot.fetch(github, CONFIG, BOT).issues[0].pull_request.number, 32)
+
+    def test_a_full_page_of_a_steps_branch_without_a_merged_one_is_still_read_as_ten(self) -> None:
+        github = steps_phase()
+        pulls = [step_pull(70 + n, 102, state="closed") for n in range(10)]
+        add_step_history(github, 102, pulls=pulls, closed=True)
+
+        self.assertEqual(by_number(github)[102].pull_request.number, 79)
 
     def test_an_open_step_with_an_open_pull_request_reads_its_details(self) -> None:
         github = steps_phase()

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from unittest import mock
 
 from factory import config as factory_config
-from factory import compose, markers, plan
+from factory import compose, markers, plan, snapshot as snapshot_module
 from factory.decide import (
     DESIGN_STATUS, PLAN_STATUS, CloseJob, FinishEpic, HandOff, JobView, PostNotice, PublishRun, SetStatus, StartJob,
     SyncSteps, decide, reviews_to_answer, revise_instruction,
@@ -15,6 +15,7 @@ from factory.epics import Write
 from factory.snapshot import (
     Bot, Check, Comment, EpicDocuments, EpicState, Issue, PullRequest, Review, Snapshot, step_link,
 )
+from factory.tests.fakes import FakeGitHub
 
 CONFIG = factory_config.load()
 BOT = Bot("mk-factory[bot]", 4242)
@@ -1955,6 +1956,32 @@ class StepsBlockedTest(unittest.TestCase):
         three = plan_of(("S1", "none"), ("S2", "none"), ("S3", "S1"))
         steps = (step_issue(21, "S1", three, open=False), step_issue(22, "S2", three), step_issue(23, "S3", three))
         self.assertEqual(run_steps(steps_epic(*steps), *steps), [EPIC_BUILDING, *starts_step(22)])
+
+
+class MergedStepWithALaterPullRequestTest(unittest.TestCase):
+    """A step run published after its pull request merged may have opened a second one: the merged one is the step's."""
+
+    def listed(self, github: FakeGitHub, number: int, pulls: list) -> None:
+        params = {"head": f"owner:factory/step-{number}", "state": "all", "per_page": "10"}
+        github.answers[(f"{github.repo}/pulls", tuple(sorted(params.items())))] = pulls
+
+    def test_the_closed_step_is_finished_the_next_one_starts_and_the_epic_is_not_blocked(self):
+        github = FakeGitHub()
+        head = {"ref": "factory/step-21", "sha": "b" * 40, "repo": {"full_name": "owner/name"}}
+        first = {"number": 61, "state": "closed", "merged_at": "2026-01-01T10:50:00Z", "head": head,
+                 "html_url": "https://github.com/owner/name/pull/61", "node_id": "PR_61"}
+        later = {"number": 62, "state": "open", "merged_at": None, "head": head, "draft": True,
+                 "html_url": "https://github.com/owner/name/pull/62", "node_id": "PR_62"}
+        self.listed(github, 21, [later, first])
+        found = snapshot_module._pull_request_of(github, 21, "step")
+        two = plan_of(("S1", "none"), ("S2", "S1"))
+        steps = (finished(21, "S1", two, pr=found), step_issue(22, "S2", two))
+
+        actions = run_steps(steps_epic(*steps, parsed=two), *steps)
+
+        self.assertEqual(found.number, 61)
+        self.assertEqual(actions, [EPIC_BUILDING, *starts_step(22)])
+        self.assertNotIn(PostNotice(12, "step-blocked"), actions)
 
 
 class StepStartsTest(unittest.TestCase):

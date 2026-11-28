@@ -460,15 +460,17 @@ def _pull_request_of(
 ) -> PullRequest | None:
     """The pull request of one kind of unit of work of an issue.
 
-    Ten are listed and the newest wins, except with `merged_wins` (an epic's design or plan branch): there a page of
-    100 is listed and the first merged one wins. A phase never goes back, so a full page without a merged pull
+    A small change's is the newest of its branch among ten listed. A step's is chosen like an epic's: the merged one
+    wins (the earliest merge), else the newest, from the same ten: a step run published after its pull request merged
+    may have opened a newer one, and the merged step must not read as dropped. With `merged_wins` (an epic's design
+    or plan branch) a page of 100 is listed, and a phase never goes back, so a full page without a merged pull
     request raises GitHubError: a merged one may lie beyond the page, and the epic is unreadable for this poll.
     """
     owner = github.repo.removeprefix("/repos/").split("/")[0]
     branch = branch_for(number, kind)
     per_page = BRANCH_PULLS_PER_PAGE if merged_wins else 10
     pulls = github.get(f"{github.repo}/pulls", {"head": f"{owner}:{branch}", "state": "all", "per_page": str(per_page)})
-    found = _pull_request(pulls, branch, github.repo.removeprefix("/repos/"), merged_wins=merged_wins)
+    found = _pull_request(pulls, branch, github.repo.removeprefix("/repos/"), merged_wins=merged_wins or kind == "step")
     full = isinstance(pulls, list) and len(pulls) >= per_page
     if merged_wins and full and (found is None or not found.merged):
         raise GitHubError(0, f"GET {github.repo}/pulls listed a full page and none of it merged")
