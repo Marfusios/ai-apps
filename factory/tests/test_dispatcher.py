@@ -214,8 +214,12 @@ class DispatcherTestCase(unittest.TestCase):
             {"event": "labeled", "label": {"name": "factory:fix"}, "actor": {"login": "Marfusios"}}]
         answers[key(self.comments, {"per_page": "100"})] = []
         answers[key(f"{repo}/pulls", {"head": "owner:factory/fix-12", "state": "all", "per_page": "10"})] = []
+        answers[key(f"{repo}/issues", {"state": "open", "labels": "factory:epic", "per_page": "100"})] = []
+        answers[key(f"{repo}/issues", {"state": "closed", "labels": "factory:epic", "sort": "updated",
+                                       "direction": "desc", "per_page": "30"})] = []
         answers[key(f"{repo}/issues", {"state": "open", "labels": "factory:halt", "per_page": "1"})] = []
         answers[key(f"{repo}/contents/apps", {})] = [{"name": "demo", "type": "dir"}]
+        answers[key(f"{repo}/git/ref/heads/main", {})] = {"object": {"sha": "c" * 40}}
 
     def build(self, spool: Spool, settings: Settings | None = None) -> Dispatcher:
         settings = settings or self.settings

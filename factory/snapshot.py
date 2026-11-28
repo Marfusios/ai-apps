@@ -4,7 +4,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
-from factory import markers
+from factory import markers, plan
 from factory.config import Config
 from factory.github_api import GitHub, GitHubError, RateLimited
 
@@ -20,6 +20,8 @@ CLOSED_ISSUES_SEEN = 30
 REVIEW_TEXT_LIMIT = 20_000
 VERDICTS = frozenset({"pass", "fail", "unavailable"})
 _SHA = re.compile(r"[0-9a-f]{40}")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")  # the one form GitHub writes
 _FAILED_CONCLUSIONS = frozenset({"failure", "timed_out"})  # action_required waits for a person: no agent can fix it
 
 
@@ -86,6 +88,41 @@ class PullRequest:
     verdict: str = ""  # the second-model review's verdict for this head, or empty
     review_text: str = ""
     reviews: tuple[Review, ...] = ()
+    branch: str = ""  # the head's ref
+    merged_at: str = ""  # GitHub's time as `YYYY-MM-DDTHH:MM:SSZ`, or empty when the pull request is not merged or it is odd
+    merge_commit_sha: str = ""  # a full commit id, or empty when GitHub gave none
+
+
+@dataclass(frozen=True)
+class StepLink:
+    """What a step issue's body says it is: step `step_id` of the plan for `epic`, with that step's digest."""
+
+    epic: int
+    step_id: str
+    digest: str
+
+
+@dataclass(frozen=True)
+class EpicDocuments:
+    """An epic's documents on `main` at `commit`. `directory` is `apps/<app>/docs/epics/<epic>-<slug>`, or empty
+    when there is no such directory or several; `plan` is None without a `PLAN.md`, and `digest` is the SHA-256 of
+    its bytes (empty without one)."""
+
+    commit: str
+    directory: str
+    plan: plan.Plan | None
+    digest: str
+
+
+@dataclass(frozen=True)
+class EpicState:
+    """An epic's design and plan pull requests (the merged one of the branch when there is one, else the newest)
+    and the numbers of its step issues in the order GitHub lists its sub-issues. `documents` None means not read."""
+
+    design: PullRequest | None
+    plan: PullRequest | None
+    steps: tuple[int, ...] = ()
+    documents: EpicDocuments | None = None
 
 
 @dataclass(frozen=True)
@@ -98,9 +135,15 @@ class Issue:
     labels: tuple[str, ...]
     trigger_actor: str | None
     comments: tuple[Comment, ...]
-    pull_request: PullRequest | None
+    pull_request: PullRequest | None  # for an epic, its current pull request: the design's, then the plan's
     # GitHub would not give this open issue's events, comments or pull request in this poll, so it has none of them
     unreadable: bool = False
+    kind: str = "fix"  # "fix", "epic" or "step"
+    author_id: int = 0
+    database_id: int = 0  # the issue's `id`, which the sub-issue API takes
+    state_reason: str = ""
+    step: StepLink | None = None  # set for any issue whose body is a step body of the bot, labelled or not
+    epic: EpicState | None = None  # None for an epic that could not be read in this poll
 
     def markers(self, bot: Bot) -> tuple[Marker, ...]:
         """Markers in the bot's own comments, oldest first.
@@ -125,6 +168,8 @@ class Snapshot:
     issues: tuple[Issue, ...]
     halted: bool
     apps: tuple[str, ...]
+    main_sha: str = ""  # the head of `main` read after every pull request list; empty when unknown
+    repository: str = ""  # `owner/name`
 
 
 def branch_for(issue_number: int, kind: str = "fix") -> str:
@@ -162,8 +207,32 @@ def _login(user: object) -> str:
     return _text(user.get("login")) if isinstance(user, dict) else ""
 
 
+def _author_id(entry: dict) -> int:
+    user = entry.get("user")
+    return _integer(user.get("id")) if isinstance(user, dict) else 0
+
+
 def _labels(raw: dict) -> tuple[str, ...]:
     return tuple(_text(label.get("name")) for label in _objects(raw.get("labels")))
+
+
+def step_link(body: str, author_id: int, bot: Bot) -> StepLink | None:
+    """The step a body says it mirrors: its last marker, when the bot wrote the body and the marker is well formed.
+
+    This is the one reading of a step marker. Anyone can copy a marker, so the author's numeric id decides first,
+    and only the last marker counts: a marker quoted earlier in the body cannot stand in for the bot's own.
+    """
+    if bot.user_id <= 0 or author_id != bot.user_id:
+        return None
+    data = markers.parse(body)
+    if data is None or data.get("kind") != "step":
+        return None
+    epic, step, digest = _integer(data.get("epic")), data.get("step"), data.get("digest")
+    if epic <= 0 or not isinstance(step, str) or not plan.STEP_ID.fullmatch(step):
+        return None
+    if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
+        return None
+    return StepLink(epic, step, digest)
 
 
 def comment_from(entry: object) -> Comment | None:
@@ -179,12 +248,12 @@ def comment_from(entry: object) -> Comment | None:
                    _text(entry.get("body")))
 
 
-def _trigger_actor(events: list) -> str | None:
+def _trigger_actor(events: list, label_name: str) -> str | None:
     """Who applied the label last: removing and re-applying it makes the later person the trigger."""
     actor = None
     for event in _objects(events):
         label = event.get("label")
-        if event.get("event") == "labeled" and isinstance(label, dict) and label.get("name") == FIX_LABEL:
+        if event.get("event") == "labeled" and isinstance(label, dict) and label.get("name") == label_name:
             actor = _login(event.get("actor")) or None
     return actor
 
@@ -199,19 +268,31 @@ def _on_branch(pull: dict, branch: str, repository: str) -> bool:
     return not name or name.casefold() == repository.casefold()
 
 
-def _pull_request(candidates: object, branch: str, repository: str) -> PullRequest | None:
+def _exact(pattern: re.Pattern[str], value: object) -> str:
+    return value if isinstance(value, str) and pattern.fullmatch(value) else ""
+
+
+def _pull_request(
+    candidates: object, branch: str, repository: str, *, merged_wins: bool = False
+) -> PullRequest | None:
+    """The newest pull request from the branch, or with `merged_wins` the newest merged one when any is merged."""
     pulls = [
         pull for pull in _objects(candidates)
         if _integer(pull.get("number")) > 0 and _on_branch(pull, branch, repository)
     ]
     if not pulls:
         return None
-    latest = max(pulls, key=lambda pull: pull["number"])
+    merged = [pull for pull in pulls if pull.get("merged_at") is not None] if merged_wins else []
+    latest = max(merged or pulls, key=lambda pull: pull["number"])
     head = latest.get("head")
+    is_merged = latest.get("merged_at") is not None
     return PullRequest(
-        latest["number"], latest.get("state") == "open", latest.get("merged_at") is not None,
+        latest["number"], latest.get("state") == "open", is_merged,
         _text(latest.get("html_url")), latest.get("draft") is True,
         _text(head.get("sha")) if isinstance(head, dict) else "", _text(latest.get("node_id")),
+        branch=_text(head.get("ref")) if isinstance(head, dict) else "",
+        merged_at=_exact(_TIMESTAMP, latest.get("merged_at")) if is_merged else "",
+        merge_commit_sha=_exact(_SHA, latest.get("merge_commit_sha")) if is_merged else "",
     )
 
 
@@ -328,7 +409,8 @@ def _unfinished(entry: dict) -> bool:
 
 def _issue(
     entry: dict, is_open: bool, trigger_actor: str | None, comments: tuple[Comment, ...],
-    pull_request: PullRequest | None, *, unreadable: bool = False,
+    pull_request: PullRequest | None, *, unreadable: bool = False, kind: str = "fix",
+    step: StepLink | None = None, epic: EpicState | None = None,
 ) -> Issue:
     return Issue(
         number=entry["number"],
@@ -341,15 +423,23 @@ def _issue(
         comments=comments,
         pull_request=pull_request,
         unreadable=unreadable,
+        kind=kind,
+        author_id=_author_id(entry),
+        database_id=_integer(entry.get("id")),
+        state_reason=_text(entry.get("state_reason")),
+        step=step,
+        epic=epic,
     )
 
 
-def _pull_request_of(github: GitHub, number: int) -> PullRequest | None:
+def _pull_request_of(
+    github: GitHub, number: int, kind: str = "fix", *, merged_wins: bool = False
+) -> PullRequest | None:
+    """The pull request of one kind of unit of work of an issue (at most ten listed, newest wins)."""
     owner = github.repo.removeprefix("/repos/").split("/")[0]
-    pulls = github.get(
-        f"{github.repo}/pulls", {"head": f"{owner}:{branch_for(number)}", "state": "all", "per_page": "10"}
-    )
-    return _pull_request(pulls, branch_for(number), github.repo.removeprefix("/repos/"))
+    branch = branch_for(number, kind)
+    pulls = github.get(f"{github.repo}/pulls", {"head": f"{owner}:{branch}", "state": "all", "per_page": "10"})
+    return _pull_request(pulls, branch, github.repo.removeprefix("/repos/"), merged_wins=merged_wins)
 
 
 def _open_pull_details(
@@ -392,7 +482,130 @@ def _open_issue(github: GitHub, entry: dict, config: Config) -> Issue:
     except GitHubError:
         return _issue(entry, True, None, (), None, unreadable=True)
     comments = _merged(_sorted_comments(raw_comments), pull_comments)
-    return _issue(entry, True, _trigger_actor(events), comments, pull_request)
+    return _issue(entry, True, _trigger_actor(events, FIX_LABEL), comments, pull_request)
+
+
+@dataclass(frozen=True)
+class _SubIssue:
+    """An entry of an epic's sub-issue listing that reads as a step issue (it carries the label or a bot's link)."""
+
+    entry: dict
+    link: StepLink | None
+    trusted: bool  # the bot wrote it for this very epic: its number may start work, and it is the epic's step
+    pull_request: PullRequest | None = None
+
+
+def _is_step(entry: dict, bot: Bot) -> bool:
+    """True for an issue that is a step issue whatever else it carries: it is never an epic or a small change."""
+    link = step_link(_text(entry.get("body")), _author_id(entry), bot)
+    return STEP_LABEL in _labels(entry) or link is not None
+
+
+def _sub_issues(github: GitHub, epic: int, bot: Bot, claimed: set[int]) -> list[_SubIssue]:
+    """The step issues among the epic's sub-issues, one page of 100, each number once across all epics.
+
+    A listing longer than one page raises GitHubError, which makes the epic unreadable: an epic holds at most 30
+    steps, so a longer listing was not made by the factory. An issue GitHub lists under two epics stays with the
+    first, which can only stall a step and never gives one a trigger: the trigger is decided per epic below.
+    """
+    listing = github.get_all(f"{github.repo}/issues/{epic}/sub_issues", {"per_page": "100"}, max_pages=1)
+    found = []
+    for entry in _first_of_each(_issue_entries(listing), set(claimed)):
+        link = step_link(_text(entry.get("body")), _author_id(entry), bot)
+        if STEP_LABEL in _labels(entry) or link is not None:
+            found.append(_SubIssue(entry, link, link is not None and link.epic == epic))
+    return found
+
+
+def _with_merge_commit(github: GitHub, pull: PullRequest) -> PullRequest:
+    """The merged pull request with the merge commit GitHub's list did not give, read by number."""
+    answer = github.get(f"{github.repo}/pulls/{pull.number}")
+    sha = _exact(_SHA, answer.get("merge_commit_sha")) if isinstance(answer, dict) else ""
+    return replace(pull, merge_commit_sha=sha)
+
+
+def _current_pull_request(design: PullRequest | None, plan_pull: PullRequest | None) -> PullRequest | None:
+    """The design pull request until it is merged, then the plan pull request until that is merged: then none.
+
+    After the plan merged the epic is in its steps phase, where no pull request is the epic's own: the plan's
+    merge stays in `EpicState.plan`, and the steps have their pull requests.
+    """
+    if design is None or not design.merged:
+        return design
+    return None if plan_pull is not None and plan_pull.merged else plan_pull
+
+
+def _step_issue(github: GitHub, epic: int, epic_actor: str | None, sub: _SubIssue, config: Config) -> Issue:
+    """A step issue, read in full only when it is the epic's own; any other costs no request and gets no trigger."""
+    entry, link = sub.entry, sub.link
+    is_open = entry.get("state") == "open"
+    if not sub.trusted or not is_open:
+        return _issue(entry, is_open, None, (), sub.pull_request, kind="step", step=link)
+    pull_request = sub.pull_request
+    try:
+        raw_comments = github.get_all(f"{github.repo}/issues/{entry['number']}/comments", {"per_page": "100"})
+        pull_comments: tuple[Comment, ...] = ()
+        if pull_request is not None and pull_request.open:
+            pull_request, pull_comments = _open_pull_details(github, pull_request, config)
+    except RateLimited:
+        raise
+    except GitHubError:
+        return _issue(entry, True, None, (), None, unreadable=True, kind="step", step=link)
+    # a step issue whose label a person removed is theirs now: it stays an open step, with no trigger
+    actor = epic_actor if STEP_LABEL in _labels(entry) else None
+    comments = _merged(_sorted_comments(raw_comments), pull_comments)
+    return _issue(entry, True, actor, comments, pull_request, kind="step", step=link)
+
+
+def _open_epic(github: GitHub, entry: dict, config: Config, bot: Bot, claimed: set[int]) -> list[Issue]:
+    """An open epic followed by its step issues, or the epic alone and unreadable when GitHub refuses any request.
+
+    Everything read for the epic itself (its history, its two branches' pull requests, the merge commit, the
+    sub-issues and each step's pull requests) makes the epic unreadable when it fails, with no step listed: a half
+    read listing would let the split act on steps it cannot see. A step issue's own comments and pull request
+    details fail on their own, in `_step_issue`.
+    """
+    number = entry["number"]
+    try:
+        events = github.get_all(f"{github.repo}/issues/{number}/events", {"per_page": "100"})
+        raw_comments = github.get_all(f"{github.repo}/issues/{number}/comments", {"per_page": "100"})
+        design = _pull_request_of(github, number, "design", merged_wins=True)
+        plan_pull = _pull_request_of(github, number, "plan", merged_wins=True)
+        if plan_pull is not None and plan_pull.merged and not plan_pull.merge_commit_sha:
+            plan_pull = _with_merge_commit(github, plan_pull)
+        current = _current_pull_request(design, plan_pull)
+        pull_comments: tuple[Comment, ...] = ()
+        if current is not None and current.open:
+            detailed, pull_comments = _open_pull_details(github, current, config)
+            design, plan_pull = (detailed, plan_pull) if current is design else (design, detailed)
+            current = detailed
+        subs: list[_SubIssue] = []
+        if plan_pull is not None and plan_pull.merged:
+            subs = _sub_issues(github, number, bot, claimed)
+            subs = [replace(sub, pull_request=_pull_request_of(github, sub.entry["number"], "step"))
+                    if sub.trusted else sub for sub in subs]
+    except RateLimited:
+        raise
+    except GitHubError:
+        return [_issue(entry, True, None, (), None, unreadable=True, kind="epic")]
+    claimed.update(sub.entry["number"] for sub in subs)
+    actor = _trigger_actor(events, EPIC_LABEL)
+    state = EpicState(design, plan_pull, tuple(sub.entry["number"] for sub in subs if sub.trusted))
+    comments = _merged(_sorted_comments(raw_comments), pull_comments)
+    epic = _issue(entry, True, actor, comments, current, kind="epic", epic=state)
+    return [epic, *(_step_issue(github, number, actor, sub, config) for sub in subs)]
+
+
+def _main_sha(github: GitHub) -> str:
+    """The head of `main`; empty when GitHub does not give one, which only holds back what needs `main`."""
+    try:
+        answer = github.get(f"{github.repo}/git/ref/heads/main")
+    except RateLimited:
+        raise
+    except GitHubError:
+        return ""
+    target = answer.get("object") if isinstance(answer, dict) else None
+    return _exact(_SHA, target.get("sha")) if isinstance(target, dict) else ""
 
 
 def _halted(github: GitHub) -> bool:
@@ -406,35 +619,63 @@ def _apps(github: GitHub) -> tuple[str, ...]:
     return tuple(sorted(_text(e.get("name")) for e in _objects(entries) if e.get("type") == "dir" and _text(e.get("name"))))
 
 
-def fetch(github: GitHub, config: Config) -> Snapshot:
-    """Read the issues, the halt switch and the apps.
+def _open_list(github: GitHub, label: str, bot: Bot) -> list[dict]:
+    """The open issues with the label, a step issue never among them."""
+    entries = github.get_all(f"{github.repo}/issues", {"state": "open", "labels": label, "per_page": "100"})
+    return [entry for entry in _issue_entries(entries) if not _is_step(entry, bot)]
 
-    For an open issue whose pull request is open it also reads that pull request's comments (merged into the
-    issue's) and reviews, and, when its head is a full commit id, its check runs and the review bot's verdict.
+
+def _closed_list(github: GitHub, label: str, bot: Bot) -> list[dict]:
+    """The most recently updated closed issues with the label, a step issue never among them."""
+    entries = github.get(
+        f"{github.repo}/issues",
+        {
+            "state": "closed", "labels": label, "sort": "updated", "direction": "desc",
+            "per_page": str(CLOSED_ISSUES_SEEN),
+        },
+    )
+    return [entry for entry in _issue_entries(entries) if not _is_step(entry, bot)]
+
+
+def fetch(github: GitHub, config: Config, bot: Bot) -> Snapshot:
+    """Read the epics, the small changes, the halt switch, the apps and the head of `main`.
+
+    An open epic is read with its history, the pull requests of its design and plan branches and, once its plan is
+    merged, its step issues. For an open issue whose pull request is open it also reads that pull request's
+    comments (merged into the issue's) and reviews, and, when its head is a full commit id, its check runs and the
+    review bot's verdict. A closed epic or small change is kept while it carries a status other than `status:done`.
+
+    A step issue counts (gets a trigger actor) only through its epic's sub-issue listing, written by `bot` for
+    that epic, and labelled; see `_step_issue`. A step issue is never read as an epic or a small change.
 
     A GitHubError from a list, or a rate limit anywhere, ends the poll without a snapshot; any other GitHubError
-    while reading one open issue's history makes that issue unreadable instead.
+    while reading one open issue's history makes that issue unreadable instead, and one while reading an open
+    epic's makes the epic unreadable with none of its steps listed. A failed read of `main` only leaves
+    `main_sha` empty.
     """
-    open_entries = _issue_entries(
-        github.get_all(f"{github.repo}/issues", {"state": "open", "labels": FIX_LABEL, "per_page": "100"})
-    )
-    closed_entries = _issue_entries(
-        github.get(
-            f"{github.repo}/issues",
-            {
-                "state": "closed", "labels": FIX_LABEL, "sort": "updated", "direction": "desc",
-                "per_page": str(CLOSED_ISSUES_SEEN),
-            },
-        )
-    )
-    # Pagination can repeat an issue and one can reopen between the two lists: the open list wins.
+    # The epics come first, so that an issue with both labels is read once, as an epic. Pagination can repeat an
+    # issue and one can reopen between a kind's two lists: the open list wins.
     seen: set[int] = set()
-    open_entries = _first_of_each(open_entries, seen)
-    closed_entries = _first_of_each(closed_entries, seen)
-    issues = [_open_issue(github, entry, config) for entry in open_entries]
+    open_epics = _first_of_each(_open_list(github, EPIC_LABEL, bot), seen)
+    closed_epics = _first_of_each(_closed_list(github, EPIC_LABEL, bot), seen)
+    open_entries = _first_of_each(_open_list(github, FIX_LABEL, bot), seen)
+    closed_entries = _first_of_each(_closed_list(github, FIX_LABEL, bot), seen)
+    claimed: set[int] = set()
+    issues: list[Issue] = []
+    for entry in open_epics:
+        issues += _open_epic(github, entry, config, bot, claimed)
+    issues += [
+        _issue(entry, False, None, (), None, kind="epic", epic=EpicState(None, None))
+        for entry in closed_epics
+        if _unfinished(entry)
+    ]
+    issues += [_open_issue(github, entry, config) for entry in open_entries]
     issues += [
         _issue(entry, False, None, (), _pull_request_of(github, entry["number"]))
         for entry in closed_entries
         if _unfinished(entry)
     ]
-    return Snapshot(tuple(issues), _halted(github), _apps(github))
+    halted, apps = _halted(github), _apps(github)
+    # Last of all, after every list of pull requests: `main` can only have moved on since the merges this poll saw,
+    # so its head holds each of them. Read earlier, a merge could show here that `main`'s head does not hold yet.
+    return Snapshot(tuple(issues), halted, apps, _main_sha(github), github.repo.removeprefix("/repos/"))
