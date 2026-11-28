@@ -13,6 +13,8 @@ import { formatChartDate } from '../lib/format';
 import { caseContextQuery } from '../features/brief/api';
 import type { AiCaseContext } from '../features/case/BriefContext';
 import { CaseStory } from '../features/case/CaseStory';
+import { CopyReference } from '../features/case/CopyReference';
+import { caseReference } from '../features/case/reference';
 import { StorySkeleton } from '../features/case/CaseDrawer';
 import { COMPARE_FULL_MESSAGE, CompareTray } from '../features/explore/CompareTray';
 import { useCompareSelection } from '../features/explore/url-state';
@@ -102,6 +104,7 @@ export function CasePage() {
   };
 
   const notFound = !valid || isNotFound(query.error);
+  const detail = query.data;
   return (
     <div className={cx('mx-auto w-full max-w-case px-4 pt-5 pb-12 sm:pt-7', compare.selected.length > 0 && 'pb-24')}>
       <title>{pageTitle({ kind: 'case', ntsbNo: query.data?.ntsbNo ?? ntsbNo, detail: query.data ?? null })}</title>
@@ -128,12 +131,12 @@ export function CasePage() {
             .
           </p>
         </div>
-      ) : query.data ? (
+      ) : detail ? (
         <>
-          <PrintHeader title="Case" cases={[query.data.ntsbNo]} snapshotDate={query.data.provenance.snapshotDate} />
+          <PrintHeader title="Case" cases={[detail.ntsbNo]} snapshotDate={detail.provenance.snapshotDate} />
           <div className="card px-4 py-5 sm:px-8 sm:py-7">
             <CaseStory
-              detail={query.data}
+              detail={detail}
               mode="page"
               ai={ai}
               openAtCited={false}
@@ -145,6 +148,12 @@ export function CasePage() {
                   <Button variant="search" size="sm" onClick={() => window.print()}>
                     Print for class
                   </Button>
+                  <CopyReference
+                    label="Copy reference"
+                    copiedMessage="Reference copied."
+                    failedMessage="Copy did not work. Select the reference below and copy it."
+                    reference={() => ({ text: caseReference(detail, window.location.origin) })}
+                  />
                   {notice && (
                     <p role="status" className="text-meta text-ink">
                       {notice}
