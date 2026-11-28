@@ -9,19 +9,19 @@ MAX_STEPS = 30
 MAX_STEP_CHARS = 20_000
 MAX_TITLE_CHARS = 120
 MAX_PLAN_TITLE_CHARS = 300
+MAX_PROBLEMS = 100  # a plan or a change reports at most this many problems, then one that says more were left out
 RISKS = ("low", "medium", "high")
 STEP_ID = re.compile(r"S[1-9][0-9]{0,3}")
 EPIC_DIRECTORY = re.compile(r"([1-9][0-9]{0,8})-[a-z0-9]+(?:-[a-z0-9]+)*")  # an epic's directory: <issue number>-<slug>
 REMOVED = hashlib.sha256(b"").hexdigest()  # the digest of a step that is no longer in the plan
 
-_BOM = b"\xef\xbb\xbf"
 _TITLE_PREFIX = "# Plan: "
 _OVERVIEW_HEADING = "## Overview"
 _ACCEPTANCE = "### Acceptance criteria"
 _VERIFICATION = "### Verification"
 _FIELD_NAMES = ("Depends on", "Risk", "Scope")
 _BLANK_CHARS = " \t"  # what a line may end in without changing it; every other character is content
-_FENCE_NESTING = 4  # how many quote or list markers may stand before a fence that a reader still sees
+_BYTE_ORDER_MARK = "\ufeff"
 
 # Why no pattern backtracks badly: each is anchored at its start, searched or matched once per line, and holds no
 # nested or overlapping repeat. `_ATX` is up to three spaces, one to six `#`, then a space, a tab or the end: the
@@ -32,42 +32,58 @@ _FENCE_NESTING = 4  # how many quote or list markers may stand before a fence th
 _ATX = re.compile(r" {0,3}(#{1,6})(?:[ \t]|\Z)")
 _EPIC_LINE = re.compile(r"Epic: #([1-9][0-9]{0,8})")
 _STEP_NUMBER = re.compile(r"S[0-9]+")
-_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f  ‪-‮⁦-⁩\ud800-\udfff]")
+_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
 
-# The fixed sentences of the problems. None of them holds a word of the plan.
+# The fixed sentences of the problems. None of them holds a word of the plan. `_say` registers the sentences of the
+# rules `parse` applies, so that a test can require that every one of them is reached.
+_RULE_SENTENCES: list[str] = []
+
+
+def _say(sentence: str) -> str:
+    _RULE_SENTENCES.append(sentence)
+    return sentence
+
+
 _NOT_UTF8 = "the file is not valid UTF-8"
 _TOO_BIG = f"the file is larger than {MAX_PLAN_BYTES} bytes"
-_TITLE = f"the first line that is not blank must be '# Plan: <title>' with a title of 1 to {MAX_PLAN_TITLE_CHARS} characters"
-_EPIC = "the next line that is not blank must be 'Epic: #<n>' with a positive number without leading zeros"
-_EPIC_MISMATCH = "the Epic line must name the epic this plan belongs to"
-_OVERVIEW = "the next line that is not blank must be '## Overview'"
-_OVERVIEW_EMPTY = "the Overview needs at least one line that is not blank"
-_NOT_A_STEP = "after the Overview every level-2 heading must be a step heading '## S<n>: <title>'"
-_LEVEL_ONE = "a level-1 heading may appear only as the first line"
-_UNDERLINE = "a line of only '=' or '-' characters could turn the line above it into a heading"
-_ID_FORM = "a step identifier must be S followed by a positive number of at most four digits without leading zeros"
-_ID_ORDER = "step identifiers must strictly increase"
-_STEP_TITLE = f"a step title must have 1 to {MAX_TITLE_CHARS} printable characters and no leading space"
-_STEP_COUNT = f"a plan must have 1 to {MAX_STEPS} steps"
-_FIELDS = (
+_TITLE = _say(f"the first line that is not blank must be '# Plan: <title>' with a title of 1 to {MAX_PLAN_TITLE_CHARS} characters, no leading space and no closing run of '#'")
+_EPIC = _say("the next line that is not blank must be 'Epic: #<n>' with a positive number without leading zeros")
+_EPIC_MISMATCH = _say("the Epic line must name the epic this plan belongs to")
+_OVERVIEW = _say("the next line that is not blank must be '## Overview'")
+_OVERVIEW_EMPTY = _say("the Overview needs at least one line that is not blank")
+_NOT_A_STEP = _say("after the Overview every level-2 heading must be a step heading '## S<n>: <title>'")
+_LEVEL_ONE = _say("a level-1 heading may appear only as the first line")
+_UNDERLINE = _say("a line of only '=' or '-' characters could turn the line above it into a heading")
+_ID_FORM = _say("a step identifier must be S followed by a positive number of at most four digits without leading zeros")
+_ID_ORDER = _say("step identifiers must strictly increase")
+_STEP_TITLE = _say(f"a step title must have 1 to {MAX_TITLE_CHARS} printable characters, no leading space and no closing run of '#'")
+_STEP_COUNT = _say(f"a plan must have 1 to {MAX_STEPS} steps")
+_FIELDS = _say(
     "the first three lines of a step that are not blank must be '- **Depends on:** <value>', '- **Risk:** <value>' and "
     "'- **Scope:** <value>' in that order, one directly after the other, each with a value"
 )
-_DEPENDS = "Depends on must be 'none' or step identifiers separated by commas"
-_DEPENDS_TWICE = "Depends on names a step twice"
-_DEPENDS_EARLIER = "Depends on must name only earlier steps of this plan"
-_RISK = "Risk must be low, medium or high"
-_SUB_HEADINGS = "a step needs the sub-headings '### Acceptance criteria' and '### Verification', each once, in that order"
-_OTHER_HEADING = "a step may hold no other heading of level 3 or deeper"
-_ITEMS = "each sub-heading needs at least one list item '- <text>' on one line"
-_COMMAND = "a verification item must be exactly one command in one pair of backticks, with no backtick inside"
-_OTHER_LINE = "a step may hold no line that is not blank except its fields, its sub-headings and their list items"
-_STEP_SIZE = f"a step section may hold at most {MAX_STEP_CHARS} characters"
-_FENCE = "a line may not be a code fence"
-_COMMENT = "an HTML comment hides text from the rendered page and may not appear"
-_CONTROL_CHARACTER = "a line holds a control character other than tab"
+_DEPENDS = _say("Depends on must be 'none' or step identifiers separated by commas")
+_DEPENDS_TWICE = _say("Depends on names a step twice")
+_DEPENDS_EARLIER = _say("Depends on must name only earlier steps of this plan")
+_RISK = _say("Risk must be low, medium or high")
+_SUB_HEADINGS = _say("a step needs the sub-headings '### Acceptance criteria' and '### Verification', each once, in that order")
+_OTHER_HEADING = _say("a step may hold no other heading of level 3 or deeper")
+_ITEMS = _say("each sub-heading needs at least one list item '- <text>' on one line")
+_COMMAND = _say("a verification item must be exactly one command in one pair of backticks, with no backtick inside")
+_OTHER_LINE = _say("a step may hold no line that is not blank except its fields, its sub-headings and their list items")
+_STEP_SIZE = _say(f"a step section may hold at most {MAX_STEP_CHARS} characters")
+_OVERVIEW_HIDDEN = _say(
+    "a line of the Overview may not start an HTML block or be a link reference definition, which a reader of the page "
+    "does not see"
+)
+_FENCE = _say("a line may not be a code fence, also after quote or list markers")
+_COMMENT = _say("an HTML comment hides text from the rendered page and may not appear")
+_CONTROL_CHARACTER = _say("a line holds a control character other than tab")
 _GAP = "the identifier S{number} leaves a gap: a new plan numbers its steps S1, S2, ... without gaps"
 _REUSED = "S{number} is below the highest identifier of the base: a step added later takes the next unused number"
+
+PARSE_SENTENCES = tuple(_RULE_SENTENCES)
+_MORE = "more problems were left out"
 
 
 @dataclass(frozen=True)
@@ -100,7 +116,8 @@ class Step:
 
 @dataclass(frozen=True)
 class Plan:
-    """A parsed plan. `steps` holds the steps that have no problem of their own; trust it only when `ok`."""
+    """A parsed plan. `steps` is empty unless the plan has no problem at all, so a caller that forgets `ok` finds nothing
+    to act on. `problems` holds at most `MAX_PROBLEMS` problems, then one of line 0 that says more were left out."""
 
     title: str
     epic: int | None
@@ -119,6 +136,7 @@ class Plan:
 @dataclass(frozen=True)
 class _Parsed:
     plan: Plan
+    found: tuple[Problem, ...]  # every problem, in line order, before the cap of `Plan.problems`
     heading_ids: tuple[tuple[int, int], ...]  # (line, number) of every step heading with a valid identifier
 
 
@@ -139,6 +157,12 @@ class _Problems:
 
     def result(self) -> tuple[Problem, ...]:
         return tuple(Problem(line, text) for line, text in sorted(self._found, key=lambda key: key[0]))
+
+
+def _capped(problems: tuple[Problem, ...]) -> tuple[Problem, ...]:
+    if len(problems) <= MAX_PROBLEMS:
+        return problems
+    return problems[:MAX_PROBLEMS] + (Problem(0, _MORE),)
 
 
 def _lines(text: str) -> list[str]:
@@ -163,20 +187,36 @@ def _skip_indent(line: str) -> str:
     return line[count:]
 
 
+def _is_digit(char: str) -> bool:
+    return char.isascii() and char.isdecimal()
+
+
 def _opens_fence(line: str) -> bool:
-    """Whether a line is a fenced code block's fence, or opens one inside a quote or a list item."""
-    rest = line
-    for _ in range(_FENCE_NESTING + 1):
-        rest = _skip_indent(rest)
-        if rest.startswith(("```", "~~~")):
+    """Whether a line is a fence: after any run of quote and list markers, each with up to three spaces before it.
+
+    A quote marker is `>`; a list marker is `-`, `*` or `+`, or one to nine digits and `.` or `)`, followed by a space
+    or a tab. Every step moves the index forward, so a line of markers costs one pass.
+    """
+    index, size = 0, len(line)
+    while True:
+        spaces = 0
+        while spaces < 3 and index < size and line[index] == " ":
+            index += 1
+            spaces += 1
+        if line.startswith(("```", "~~~"), index):
             return True
-        if rest[:2] in ("> ", "- ", "* ", "+ "):
-            rest = rest[2:]
-        elif rest.startswith(">"):
-            rest = rest[1:]
+        if line.startswith(">", index):
+            index += 1
+        elif line[index:index + 1] in ("-", "*", "+") and line[index + 1:index + 2] in (" ", "\t"):
+            index += 2
         else:
-            return False
-    return False
+            digits = 0
+            while digits < 10 and _is_digit(line[index + digits:index + digits + 1]):
+                digits += 1
+            marker = index + digits
+            if not 1 <= digits <= 9 or line[marker:marker + 1] not in (".", ")") or line[marker + 1:marker + 2] not in (" ", "\t"):
+                return False
+            index = marker + 2
 
 
 def _is_underline(line: str) -> bool:
@@ -199,7 +239,21 @@ def _check_lines(lines: list[str], title_index: int | None, problems: _Problems)
 
 
 def _valid_title(title: str, limit: int) -> bool:
-    return 1 <= len(title) <= limit and title[0] not in _BLANK_CHARS
+    """A title of 1 to `limit` characters with no leading space and no closing run of `#` that a heading would hide."""
+    if not 1 <= len(title) <= limit or title[0] in _BLANK_CHARS:
+        return False
+    kept = title.rstrip("#")
+    return kept == title or (kept != "" and kept[-1] not in _BLANK_CHARS)
+
+
+def _hides_text(line: str) -> bool:
+    """Whether a line starts an HTML block or a link reference definition, which the rendered page does not show."""
+    body = _skip_indent(line)
+    if body.startswith("<"):
+        following = body[1:2]
+        return following in ("/", "!", "?") or (following.isascii() and following.isalpha())
+    close = body.find("]") if body.startswith("[") else -1
+    return close != -1 and body[close + 1:close + 2] == ":"
 
 
 def _command(item: str) -> str | None:
@@ -314,18 +368,22 @@ class _StepReader:
             return ()
         named: list[str] = []
         known: set[str] = set()
+        valid = True
         for part in value.split(","):
             part = part.strip(" ")
             if STEP_ID.fullmatch(part) is None:
                 local.add(line, _DEPENDS)
+                valid = False
             elif part in known:
                 local.add(line, _DEPENDS_TWICE)
+                valid = False
             elif part not in self._earlier:
                 local.add(line, _DEPENDS_EARLIER)
+                valid = False
             else:
                 named.append(part)
             known.add(part)
-        return tuple(named) if not local else None
+        return tuple(named) if valid else None
 
     def _read_lists(self, start: int, begin: int, end: int, local: _Problems) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Rules 11 to 13: the two sub-headings and their list items; any other line is a problem."""
@@ -416,40 +474,68 @@ def _parse(text: str, epic: int | None) -> _Parsed:
     for index in range(body, overview_end):
         if _is_underline(lines[index]):
             problems.add(index + 1, _UNDERLINE)
+        if _hides_text(lines[index]):
+            problems.add(index + 1, _OVERVIEW_HIDDEN)
     reader = _StepReader(lines, problems)
     for position, start in enumerate(headings):
         reader.read(start, headings[position + 1] if position + 1 < len(headings) else len(lines))
     if not 1 <= reader.sections <= MAX_STEPS:
         problems.add(0, _STEP_COUNT)
     overview = "\n".join(lines[body:overview_end]).strip("\n") if overview_index is not None else ""
-    plan = Plan(title, number, overview, tuple(reader.steps), problems.result())
-    return _Parsed(plan, tuple(reader.heading_ids))
+    found = problems.result()
+    steps = () if found else tuple(reader.steps)
+    return _Parsed(Plan(title, number, overview, steps, _capped(found)), found, tuple(reader.heading_ids))
 
 
-def parse(text: str, *, epic: int | None = None) -> Plan:
-    """The plan in a text with every problem the rules of the format find; `epic` is the number the Epic line must name."""
-    return _parse(text, epic).plan
+def _unreadable(sentence: str) -> _Parsed:
+    return _Parsed(Plan("", None, "", (), (Problem(0, sentence),)), (Problem(0, sentence),), ())
 
 
-def _unreadable(sentence: str) -> Plan:
-    return Plan("", None, "", (), (Problem(0, sentence),))
+def _parse_text(text: str, epic: int | None) -> _Parsed:
+    """The rules of the file itself, then the rules of the format: at most `MAX_PLAN_BYTES` bytes in UTF-8 (a lone
+    surrogate counts three, as `surrogatepass` encodes it), and one leading byte order mark does not count as text."""
+    if len(text) > MAX_PLAN_BYTES or len(text.encode("utf-8", "surrogatepass")) > MAX_PLAN_BYTES:
+        return _unreadable(_TOO_BIG)
+    return _parse(text.removeprefix(_BYTE_ORDER_MARK), epic)
 
 
-def parse_bytes(data: bytes, *, epic: int | None = None) -> Plan:
-    """Parse a file's bytes: too many, or not UTF-8, is the plan's only problem; a leading byte order mark is dropped."""
+def _parse_data(data: bytes, epic: int | None) -> _Parsed:
+    """Like `_parse_text` on the bytes of a file: bytes that are not UTF-8 are one problem, and the size is the file's."""
     if len(data) > MAX_PLAN_BYTES:
         return _unreadable(_TOO_BIG)
     try:
-        text = (data[len(_BOM):] if data.startswith(_BOM) else data).decode("utf-8")
+        text = data.decode("utf-8")
     except UnicodeDecodeError:
         return _unreadable(_NOT_UTF8)
-    return parse(text, epic=epic)
+    return _parse_text(text, epic)
 
 
-def lint_change(text: str, *, epic: int, base: str | None) -> tuple[Problem, ...]:
-    """The problems of `parse`, then those of a change: against no base (a new file) gaps in the numbering, against a
-    base that parses a new identifier at or below the base's highest; a base that does not parse adds none."""
-    parsed = _parse(text, epic)
+def parse(text: str, *, epic: int | None = None) -> Plan:
+    """The plan in a text, with every problem the rules find (at most `MAX_PROBLEMS`, in line order).
+
+    The text is judged as the file it would be: over `MAX_PLAN_BYTES` bytes in UTF-8 is the one problem, and one leading
+    byte order mark is dropped, so `parse` of decoded bytes equals `parse_bytes` of them. `epic`, when given, is the
+    number the Epic line must name. `steps` is empty unless there is no problem at all: check `ok` first.
+    """
+    return _parse_text(text, epic).plan
+
+
+def parse_bytes(data: bytes, *, epic: int | None = None) -> Plan:
+    """The plan in a file's bytes: more than `MAX_PLAN_BYTES` bytes, or bytes that are not UTF-8, are the one problem;
+    otherwise as `parse` of the decoded text, whose `steps` are likewise empty unless the plan has no problem."""
+    return _parse_data(data, epic).plan
+
+
+def lint_change(data: bytes, *, epic: int, base: bytes | None) -> tuple[Problem, ...]:
+    """The problems of `parse_bytes` of a changed file, then those of the change, at most `MAX_PROBLEMS` of them.
+
+    Both the file and the base are read like `parse_bytes` reads a file, so the linter and the split cannot disagree
+    about what a file is. Against no base (a new file), a step number more than one above the one before it is a gap.
+    Against a base, a step number that the base's step headings lack and that is below their highest is a reuse. The
+    base's valid step headings count even when the base has other problems, since a person is asked to repair exactly
+    such a plan; a base with no readable step heading, or one that is not a readable file, adds no problem.
+    """
+    parsed = _parse_data(data, epic)
     problems = _Problems()
     if base is None:
         previous = 0
@@ -458,11 +544,10 @@ def lint_change(text: str, *, epic: int, base: str | None) -> tuple[Problem, ...
                 problems.add(line, _GAP.format(number=number))
             previous = number
     else:
-        before = _parse(base, None)
-        if before.plan.ok:
-            known = {number for _, number in before.heading_ids}
+        known = {number for _, number in _parse_data(base, None).heading_ids}
+        if known:
             highest = max(known)
             for line, number in parsed.heading_ids:
                 if number not in known and number < highest:
                     problems.add(line, _REUSED.format(number=number))
-    return parsed.plan.problems + problems.result()
+    return _capped(parsed.found + problems.result())

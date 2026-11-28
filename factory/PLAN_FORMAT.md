@@ -109,11 +109,20 @@ Two steps build saved searches from the inside out: S1 stores them, S2 shows the
 - Each step is one pull request that leaves `main` working: the app's checks pass after it merges.
 - After the Overview, nothing but step sections may appear at heading level 2, and a level-1
   heading appears only as the title on the first line.
-- No line is a code fence: three or more backticks or tildes, after up to three spaces, or after a
-  quote or list marker. No `<!--` appears anywhere, because an HTML comment hides text from the
-  rendered page that every reader of the file still sees.
-- No line holds a control character other than tab, a line or paragraph separator (U+2028, U+2029),
-  a bidirectional override or isolate (U+202A to U+202E, U+2066 to U+2069) or a lone surrogate.
+- No line is a code fence: three or more backticks or tildes, after up to three spaces, either at
+  the start of the line or after any run of quote and list markers (each marker with up to three
+  spaces before it). A quote marker is `>`; a list marker is `-`, `*` or `+`, or one to nine digits
+  and `.` or `)`, followed by a space or a tab. A fence in the middle of a line is plain text.
+- No `<!--` appears anywhere, because an HTML comment hides text from the rendered page that every
+  reader of the file still sees. For the same reason a line of the Overview does not start an HTML
+  block (after up to three spaces, `<` and a letter, `/`, `!` or `?`) and is not a link reference
+  definition (after up to three spaces, `[`, text, `]` and `:`). Inline HTML inside a list item, and
+  `a < b` or `[a link](https://example.com)` in a sentence, are allowed.
+- No line holds a lone surrogate, a line or paragraph separator (U+2028, U+2029), a bidirectional
+  override or isolate (U+202A to U+202E, U+2066 to U+2069), or a control character other than tab.
+- The file is at most 200,000 bytes and valid UTF-8. A leading byte order mark is dropped, once.
+  The linter reads the new file and the base file the same way, so a file that the split cannot
+  read is a file the linter refuses.
 
 ### How the parser reads what the rules leave open
 
@@ -127,6 +136,8 @@ Two steps build saved searches from the inside out: S1 stores them, S2 shows the
   place of a space, or an item with two spaces after its dash is not a list item.
 - A step heading is `## S<n>: <title>` with one space after the colon. In a field, one space follows
   the closing `**` and the value does not start with a space.
+- A title, the plan's and a step's, has no closing run of `#` after a space (`## S2: Title ##`),
+  which Markdown would hide from the rendered heading. A `#` inside a word, such as `C#`, is text.
 - The three fields are consecutive lines: a blank line between two of them is a problem. Blank lines
   may stand between the heading and the first field, and between sub-headings and list items.
 - A verification command has no space at either end of its backticks.
@@ -135,7 +146,10 @@ Two steps build saved searches from the inside out: S1 stores them, S2 shows the
 - A step's text, whose SHA-256 is its digest, is its section as the parser reads lines (LF line ends,
   no trailing spaces or tabs) up to the last line that is not blank. Any other change to a step, a
   blank line between its lines included, changes the digest.
-- A problem is one fixed sentence with a line number. It never quotes the plan.
+- A problem is one fixed sentence with a line number. It never quotes the plan. At most 100 problems
+  are reported, in line order, followed by one problem of line 0 that says more were left out.
+- A plan with any problem has no steps for a program to use: the parser gives the problems alone, so
+  a step is acted on only from a plan that passed every rule.
 
 ## Changing a plan
 
@@ -148,8 +162,19 @@ The linter also judges a change to a plan against the plan on the base branch:
 
 Every step of the base is taken to have an issue, since a plan on `main` is split on the next poll;
 that is how "an identifier never changes once its step has an issue" is checked without GitHub.
-The check has one blind spot: once the removal of the highest identifier has merged, the base no
-longer knows that identifier, so a later change can reuse it unseen. The split then finds the
-identifier's old issue, which it closed as not planned, and leaves it alone: the step shows as
-closed, and a step that depends on it waits with `step-blocked`. A plan on `main` may have gaps,
-which is why the gap rule applies only to a new plan.
+The base counts by its valid step headings, even when it has other problems: a plan that the
+`plan-invalid` notice asks a person to repair is still the plan the identifiers are judged against.
+A base that is not a readable file (too large or not UTF-8), or that has no valid step heading,
+gives no identifiers, and then only the problems of the new file are reported.
+
+The check cannot see these cases, and a person reviewing a plan change has to:
+
+- The removal of the highest identifier has merged: the base no longer knows it, so a later change
+  can reuse it unseen. The split then finds the identifier's old issue, which it closed as not
+  planned, and leaves it alone; the step shows as closed, and a step that depends on it waits with
+  `step-blocked`.
+- The base has no readable step heading, or is not a readable file, so every identifier looks new.
+- A step is renamed or has its text changed while keeping its number, which is allowed: the split
+  tells a person when a step already in progress changed.
+
+A plan on `main` may have gaps, which is why the gap rule applies only to a new plan.

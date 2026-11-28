@@ -70,6 +70,15 @@ def plan_of(numbers: list[int]) -> str:
     return "# Plan: Ids\n\nEpic: #12\n\n## Overview\n\nText.\n\n" + "\n".join(step_block(n) for n in numbers)
 
 
+def as_bytes(value: str | bytes) -> bytes:
+    return value if isinstance(value, bytes) else value.encode("utf-8", "surrogatepass")
+
+
+def lint(text: str | bytes, *, epic: int, base: str | bytes | None) -> tuple[plan.Problem, ...]:
+    """`plan.lint_change`, which takes the bytes of both files, for callers that hold text."""
+    return plan.lint_change(as_bytes(text), epic=epic, base=None if base is None else as_bytes(base))
+
+
 def example_from_format_file() -> str:
     """The plan in the fenced block under the heading `## Example` of PLAN_FORMAT.md."""
     text = PLAN_FORMAT.read_text(encoding="utf-8")
@@ -83,7 +92,24 @@ class ExampleTests(unittest.TestCase):
         result = plan.parse(example_from_format_file(), epic=None)
         self.assertEqual(result.problems, ())
         self.assertTrue(result.ok)
-        self.assertEqual(len(result.steps), 2)
+
+    def test_the_example_of_the_format_file_is_read_field_by_field(self) -> None:
+        result = plan.parse(example_from_format_file(), epic=12)
+        self.assertEqual((result.title, result.epic), ("Save searches", 12))
+        self.assertTrue(result.overview.startswith("Two steps build saved searches"))
+        first, second = result.steps
+        self.assertEqual(
+            (first.id, first.title, first.depends_on, first.risk, first.scope),
+            ("S1", "Store searches", (), "low", "apps/demo/src/store"),
+        )
+        self.assertEqual(len(first.criteria), 2)
+        self.assertEqual(first.verification, ("make check",))
+        self.assertEqual(
+            (second.id, second.title, second.depends_on, second.risk, second.scope),
+            ("S2", "Show searches", ("S1",), "medium", "apps/demo/src/ui"),
+        )
+        self.assertEqual(len(second.criteria), 2)
+        self.assertEqual(second.verification, ("make check", "make test"))
 
     def test_every_field_is_read(self) -> None:
         result = plan.parse(VALID, epic=12)
@@ -178,9 +204,22 @@ ROWS = [
     ("17 nul", lambda t: t.replace("An empty list", "An\x00empty list"), 32, "control character"),
     ("17 escape", lambda t: t.replace("Two steps", "Two\x1bsteps"), 7, "control character"),
     ("17 vertical tab", lambda t: t.replace("Two steps", "Two\x0bsteps"), 7, "control character"),
-    ("17 line separator", lambda t: t.replace("Two steps", "Two steps"), 7, "control character"),
-    ("17 bidirectional override", lambda t: t.replace("Two steps", "Two‮steps"), 7, "control character"),
+    ("17 line separator", lambda t: t.replace("Two steps", "Two\u2028steps"), 7, "control character"),
+    ("17 bidirectional override", lambda t: t.replace("Two steps", "Two\u202esteps"), 7, "control character"),
     ("17 lone surrogate", lambda t: t.replace("Two steps", "Two\ud800steps"), 7, "control character"),
+    ("20 html block", lambda t: t.replace("Two steps build the search.", "<details>"), 7, "HTML block"),
+    ("20 closing tag", lambda t: t.replace("Two steps build the search.", "  </div>"), 7, "HTML block"),
+    ("20 declaration", lambda t: t.replace("Two steps build the search.", "<!DOCTYPE html>"), 7, "HTML block"),
+    ("20 processing instruction", lambda t: t.replace("Two steps build the search.", "<?php"), 7, "HTML block"),
+    ("20 link reference definition", lambda t: t.replace("Two steps build the search.", "[//]: # (hidden)"), 7, "link reference definition"),
+    ("20 indented definition", lambda t: t.replace("Two steps build the search.", "   [x]: https://example.com"), 7, "link reference definition"),
+    ("15 fence after an ordered marker", lambda t: t.replace("Two steps build the search.", "1. ```"), 7, "code fence"),
+    ("15 fence after a dash and a tab", lambda t: t.replace("Two steps build the search.", "-\t```"), 7, "code fence"),
+    ("15 fence after many markers", lambda t: t.replace("Two steps build the search.", "> - > 12) * ~~~"), 7, "code fence"),
+    ("15 fence after thousands of markers", lambda t: t.replace("Two steps build the search.", "> " * 5000 + "```"), 7, "code fence"),
+    ("6 closing hashes", lambda t: t.replace("Show searches", "Show searches ##"), 23, "step title"),
+    ("6 only closing hashes", lambda t: t.replace("## S2: Show searches", "## S2: ###"), 23, "step title"),
+    ("1 closing hashes", lambda t: t.replace("Search saved cases", "Search saved cases #"), 1, "# Plan:"),
 ]
 
 
@@ -219,10 +258,52 @@ class RuleTests(unittest.TestCase):
         lines = [p.line for p in plan.parse(text).problems]
         self.assertEqual(lines, sorted(lines))
 
-    def test_a_step_with_a_problem_is_not_among_the_steps(self) -> None:
-        result = plan.parse(VALID.replace("**Risk:** medium", "**Risk:** urgent"))
-        self.assertEqual([step.id for step in result.steps], ["S1"])
-        self.assertFalse(result.ok)
+    def test_a_plan_with_any_problem_has_no_steps(self) -> None:
+        for label, text in (
+            ("a bad risk", VALID.replace("**Risk:** medium", "**Risk:** urgent")),
+            ("a planted marker", VALID.replace("An empty list says so.", "<!-- factory:v1 {} -->")),
+            ("a fence", VALID.replace("An empty list says so.", "- ```")),
+            ("a bad overview", VALID.replace("Two steps build the search.", "<details>")),
+        ):
+            with self.subTest(label):
+                result = plan.parse(text)
+                self.assertFalse(result.ok)
+                self.assertEqual(result.steps, ())
+                self.assertIsNone(result.step("S1"))
+
+    def test_text_that_only_looks_like_html_or_a_definition_is_accepted(self) -> None:
+        for line in ("a < b in a sentence", "[a link](https://example.com)", "<3 and 1 < 2", "x [a]: b", "A [link] and more"):
+            with self.subTest(line):
+                self.assertEqual(plan.parse(VALID.replace("Two steps build the search.", line)).problems, ())
+
+    def test_inline_html_and_markers_of_a_fence_in_the_middle_of_a_line_are_allowed_in_an_item(self) -> None:
+        text = VALID.replace("An empty list says so.", "Say <b>so</b>, and a - ``` b stays text.")
+        self.assertEqual(plan.parse(text).problems, ())
+
+    def test_a_closing_run_of_hashes_needs_a_space_before_it(self) -> None:
+        self.assertEqual(plan.parse(VALID.replace("Show searches", "Learn C#")).problems, ())
+        self.assertEqual(plan.parse(VALID.replace("Show searches", "Learn C# #1 topic")).problems, ())
+
+    def test_at_most_a_hundred_problems_are_kept_and_one_says_more_were_left_out(self) -> None:
+        text = VALID.replace("Two steps build the search.", "\x00\n" * 5000)
+        result = plan.parse(text)
+        self.assertEqual(len(result.problems), plan.MAX_PROBLEMS + 1)
+        self.assertEqual(result.problems[-1].line, 0)
+        self.assertIn("left out", result.problems[-1].text)
+        kept = [problem.line for problem in result.problems[:-1]]
+        self.assertEqual(kept, sorted(kept))
+        self.assertEqual(kept[0], 7)
+        self.assertEqual(len(lint(text, epic=12, base=None)), plan.MAX_PROBLEMS + 1)
+
+    def test_exactly_the_limit_of_problems_has_no_mark(self) -> None:
+        text = VALID.replace("Two steps build the search.", "\x00\n" * plan.MAX_PROBLEMS)
+        self.assertEqual(len(plan.parse(text).problems), plan.MAX_PROBLEMS)
+
+    def test_the_closing_mark_comes_after_the_problems_of_a_change(self) -> None:
+        text = plan_of([1, 3]).replace("Text.", "\x00\n" * 300)
+        problems = lint(text, epic=12, base=None)
+        self.assertEqual(len(problems), plan.MAX_PROBLEMS + 1)
+        self.assertEqual(problems[-1].line, 0)
 
     def test_problem_prints_its_line_or_only_its_text(self) -> None:
         self.assertEqual(str(plan.Problem(7, "a sentence")), "line 7: a sentence")
@@ -250,17 +331,30 @@ class HostilePlanTests(unittest.TestCase):
                 self.assertFalse(plan.parse(change(VALID)).ok)
 
     def test_no_problem_text_holds_a_word_of_the_plan(self) -> None:
-        lines = [
-            "# Plan ZEBRAWORD", "", "Epic ZEBRAWORD", "", "## Overview ZEBRAWORD", "ZEBRAWORD <!-- ZEBRAWORD -->", "```ZEBRAWORD",
-            "# ZEBRAWORD", "## S01: ZEBRAWORD", "- **Depends on:** ZEBRAWORD", "- **Risk:** ZEBRAWORD", "- **Scope:** ZEBRAWORD",
-            "ZEBRAWORD\x00", "#### ZEBRAWORD", "- ZEBRAWORD", "### Acceptance criteria", "- ZEBRAWORD",
-            "### Verification", "- ZEBRAWORD", "## S1: ZEBRAWORD", "- **Depends on:** ZEBRAWORD, S1, S1", "## ZEBRAWORD",
-        ]
-        problems = plan.parse("\n".join(lines), epic=5).problems
-        self.assertGreater(len(problems), 10)
-        for problem in problems:
-            self.assertNotIn("ZEBRAWORD", problem.text)
-            self.assertNotIn("ZEBRA", str(problem))
+        broken_everywhere = "\n".join([
+            "ZEBRA title", "", "Epic ZEBRA", "", "ZEBRA not the overview", "---", "<div>ZEBRA", "[ZEBRA]: https://example.com",
+            "```ZEBRA", "<!-- ZEBRA", "ZEBRA\x00", "# ZEBRA", "", "## ZEBRA", "",
+            "## S01: ZEBRA", "",
+            "## S3: ZEBRA", "", "- **Depends on:** ZEBRA", "- **Risk:** ZEBRA", "- **Scope:** ZEBRA", "",
+            "### Acceptance criteria", "", "- ZEBRA", "", "### Verification", "", "- ZEBRA", "ZEBRA free text", "#### ZEBRA", "",
+            "## S2: ZEBRA", "", "- **Depends on:** S3, S3, S9", "- **Risk:** low", "- **Scope:** ZEBRA", "",
+            "### Acceptance criteria", "",
+            "## S5:", "",
+            "## S6: ZEBRA ##", "", "- **Depends on:** none", "- **Risk:** low", "- **Scope:** ZEBRA", "",
+            "### Acceptance criteria", "", "- " + "ZEBRA" * 5000, "", "### Verification", "", "- `ZEBRA`",
+        ])
+        wrong_epic_and_empty = "# Plan: ZEBRA\n\nEpic: #99\n\n## Overview\n"
+        seen = set()
+        for text in (broken_everywhere, wrong_epic_and_empty):
+            problems = plan.parse(text, epic=5).problems
+            self.assertGreater(len(problems), 2)
+            for problem in problems:
+                self.assertNotIn("ZEBRA", str(problem))
+                seen.add(problem.text)
+        self.assertEqual(seen, set(plan.PARSE_SENTENCES))
+
+    def test_every_sentence_is_one_the_module_defines(self) -> None:
+        self.assertEqual(len(set(plan.PARSE_SENTENCES)), len(plan.PARSE_SENTENCES))
 
 
 class ByteTests(unittest.TestCase):
@@ -286,6 +380,61 @@ class ByteTests(unittest.TestCase):
 
     def test_empty_bytes_are_a_plan_with_problems(self) -> None:
         self.assertFalse(plan.parse_bytes(b"").ok)
+
+
+class OneDecodingPathTests(unittest.TestCase):
+    """The rules of the file itself apply the same way to text, to bytes and to both files of a change."""
+
+    BIG_OVERVIEW = VALID.replace("Two steps build the search.", "word " * 50_000)
+
+    def test_text_over_the_limit_in_utf8_is_one_problem(self) -> None:
+        for label, text in (("ascii", "x" * (plan.MAX_PLAN_BYTES + 1)), ("two bytes each", "\u00e9" * (plan.MAX_PLAN_BYTES // 2 + 1)),
+                            ("a big overview", self.BIG_OVERVIEW), ("surrogates", "\ud800" * (plan.MAX_PLAN_BYTES // 3 + 1))):
+            with self.subTest(label):
+                result = plan.parse(text)
+                self.assertEqual(len(result.problems), 1)
+                self.assertIn("bytes", result.problems[0].text)
+
+    def test_text_at_the_limit_in_bytes_is_read(self) -> None:
+        self.assertGreater(len(plan.parse("\u00e9" * (plan.MAX_PLAN_BYTES // 2)).problems), 1)
+
+    def test_one_leading_byte_order_mark_is_dropped_from_text_too(self) -> None:
+        self.assertEqual(plan.parse("\ufeff" + VALID).problems, ())
+        self.assertFalse(plan.parse("\ufeff\ufeff" + VALID).ok)
+
+    def test_lint_change_refuses_what_parse_bytes_refuses(self) -> None:
+        big = self.BIG_OVERVIEW.encode()
+        self.assertEqual([p.text for p in plan.lint_change(big, epic=12, base=None)], [p.text for p in plan.parse_bytes(big).problems])
+        self.assertEqual(len(plan.lint_change(big, epic=12, base=None)), 1)
+        self.assertEqual(len(plan.lint_change(b"\xff" + VALID.encode(), epic=12, base=None)), 1)
+
+    def test_lint_change_takes_the_bytes_of_the_base_through_the_same_decoding(self) -> None:
+        base = b"\xef\xbb\xbf" + plan_of([1, 3]).encode()
+        problems = plan.lint_change(plan_of([1, 2, 3]).encode(), epic=12, base=base)
+        self.assertEqual([p.line for p in problems], [line_of(plan_of([1, 2, 3]), "## S2: Step 2")])
+
+    def test_an_unreadable_base_adds_no_problem(self) -> None:
+        text = plan_of([1, 2]).encode()
+        for base in (b"\xff\xfe", b"x" * (plan.MAX_PLAN_BYTES + 1), plan_of([1, 3]).encode() + b"\xc3"):
+            with self.subTest(base=base[:3]):
+                self.assertEqual(plan.lint_change(text, epic=12, base=base), plan.parse_bytes(text, epic=12).problems)
+
+    def test_a_huge_file_is_refused_before_it_is_read(self) -> None:
+        start = time.perf_counter()
+        problems = plan.lint_change(b"\x00\n" * 5_000_000, epic=12, base=None)
+        self.assertEqual(len(problems), 1)
+        self.assertLess(time.perf_counter() - start, 2.0)
+
+    def test_bytes_and_decoded_text_give_equal_plans(self) -> None:
+        rng = random.Random(99)
+        for _ in range(500):
+            text = _fuzz_text(rng).replace("\ud800", "x").replace("\udfff", "y")
+            if rng.random() < 0.3:
+                text = "\ufeff" + text
+            if rng.random() < 0.05:
+                text += "word " * 50_000
+            for epic in (None, 12):
+                self.assertEqual(plan.parse_bytes(text.encode("utf-8"), epic=epic), plan.parse(text, epic=epic))
 
 
 class DigestTests(unittest.TestCase):
@@ -322,12 +471,12 @@ class DigestTests(unittest.TestCase):
         for old, new in (
             ("Show searches", "Show lists"), ("**Risk:** medium", "**Risk:** high"), ("src/ui", "src/view"),
             ("**Depends on:** S1", "**Depends on:** none"), ("- `make test`", "- `make lint`"),
-            ("- **Risk:** medium\n", "- **Risk:** medium  \n"), ("### Verification\n\n- `make check`\n- `make test`", "### Verification\n\n\n- `make check`\n- `make test`"),
+            ("are listed.", "are listed.\u00a0"), ("### Verification\n\n- `make check`\n- `make test`", "### Verification\n\n\n- `make check`\n- `make test`"),
         ):
             with self.subTest(new):
                 changed = plan.parse(VALID.replace(old, new)).step("S2")
-                if changed is not None:
-                    self.assertNotEqual(changed.digest, original)
+                self.assertIsNotNone(changed)
+                self.assertNotEqual(changed.digest, original)
 
     def test_removed_is_the_digest_of_empty_text(self) -> None:
         self.assertEqual(plan.REMOVED, hashlib.sha256(b"").hexdigest())
@@ -336,63 +485,81 @@ class DigestTests(unittest.TestCase):
 class ChangeTests(unittest.TestCase):
     def test_the_problems_of_parse_come_first(self) -> None:
         text = VALID.replace("**Risk:** low", "**Risk:** urgent")
-        self.assertEqual(plan.lint_change(text, epic=12, base=None), plan.parse(text, epic=12).problems)
+        self.assertEqual(lint(text, epic=12, base=None), plan.parse(text, epic=12).problems)
 
     def test_epic_must_match(self) -> None:
-        self.assertTrue(plan.lint_change(VALID, epic=13, base=None))
-        self.assertEqual(plan.lint_change(VALID, epic=12, base=None), ())
+        self.assertTrue(lint(VALID, epic=13, base=None))
+        self.assertEqual(lint(VALID, epic=12, base=None), ())
 
     def test_a_new_plan_has_no_gaps(self) -> None:
-        self.assertEqual(plan.lint_change(plan_of([1, 2, 3]), epic=12, base=None), ())
-        problems = plan.lint_change(plan_of([1, 3, 4]), epic=12, base=None)
+        self.assertEqual(lint(plan_of([1, 2, 3]), epic=12, base=None), ())
+        problems = lint(plan_of([1, 3, 4]), epic=12, base=None)
         self.assertEqual([p.line for p in problems], [line_of(plan_of([1, 3, 4]), "## S3: Step 3")])
         self.assertIn("S3", problems[0].text)
-        self.assertTrue(plan.lint_change(plan_of([2, 3]), epic=12, base=None))
+        self.assertTrue(lint(plan_of([2, 3]), epic=12, base=None))
 
     def test_a_plan_on_main_may_have_gaps(self) -> None:
         self.assertEqual(plan.parse(plan_of([1, 3, 7]), epic=12).problems, ())
 
     def test_an_added_step_takes_the_next_unused_number(self) -> None:
         base = plan_of([1, 2, 3])
-        self.assertEqual(plan.lint_change(plan_of([1, 2, 3, 4]), epic=12, base=base), ())
-        self.assertEqual(plan.lint_change(plan_of([1, 2, 3, 7]), epic=12, base=base), ())
+        self.assertEqual(lint(plan_of([1, 2, 3, 4]), epic=12, base=base), ())
+        self.assertEqual(lint(plan_of([1, 2, 3, 7]), epic=12, base=base), ())
 
     def test_a_number_below_the_highest_of_the_base_is_refused(self) -> None:
         base = plan_of([1, 3])
-        problems = plan.lint_change(plan_of([1, 2, 3]), epic=12, base=base)
+        problems = lint(plan_of([1, 2, 3]), epic=12, base=base)
         self.assertEqual([p.line for p in problems], [line_of(plan_of([1, 2, 3]), "## S2: Step 2")])
         self.assertIn("S2", problems[0].text)
 
     def test_a_removed_number_is_not_reused_while_the_base_has_a_higher_one(self) -> None:
-        self.assertTrue(plan.lint_change(plan_of([1, 2, 5]), epic=12, base=plan_of([1, 3, 4])))
+        self.assertTrue(lint(plan_of([1, 2, 5]), epic=12, base=plan_of([1, 3, 4])))
 
     def test_removing_a_step_is_accepted(self) -> None:
-        self.assertEqual(plan.lint_change(plan_of([1, 3]), epic=12, base=plan_of([1, 2, 3])), ())
+        self.assertEqual(lint(plan_of([1, 3]), epic=12, base=plan_of([1, 2, 3])), ())
 
     def test_steps_of_the_base_may_stay_in_place_or_change(self) -> None:
         base = plan_of([1, 2, 3])
-        self.assertEqual(plan.lint_change(base.replace("It works.", "It works well."), epic=12, base=base), ())
+        self.assertEqual(lint(base.replace("It works.", "It works well."), epic=12, base=base), ())
 
     def test_steps_in_the_wrong_order_are_refused(self) -> None:
-        self.assertTrue(plan.lint_change(plan_of([1, 3, 2]), epic=12, base=plan_of([1, 2, 3])))
+        self.assertTrue(lint(plan_of([1, 3, 2]), epic=12, base=plan_of([1, 2, 3])))
 
     def test_a_base_that_does_not_parse_adds_no_problem(self) -> None:
         text = plan_of([1, 2])
-        for base in ("", "not a plan", plan_of([1, 2]).replace("Epic: #12", "Epic: x"), VALID.replace("**Risk:** low", "**Risk:** urgent")):
+        for base in ("", "not a plan", "# Plan: x\n\nEpic: #1\n\n## Overview\n\nNo steps here.\n"):
             with self.subTest(base=base[:10]):
-                self.assertEqual(plan.lint_change(text, epic=12, base=base), plan.parse(text, epic=12).problems)
+                self.assertEqual(lint(text, epic=12, base=base), plan.parse(text, epic=12).problems)
+
+    def test_a_base_with_problems_still_counts_by_its_step_headings(self) -> None:
+        base = plan_of([1, 2, 3]).replace("## S2: Step 2\n\n- **Depends on:** none\n- **Risk:** low", "## S2: Step 2\n\n- **Depends on:** none\n- **Risk:** urgent")
+        self.assertFalse(plan.parse(base).ok)
+        self.assertEqual(lint(plan_of([1, 2, 3, 4]), epic=12, base=base), ())
+        self.assertEqual(lint(plan_of([1, 3, 4]), epic=12, base=base), ())
+
+    def test_a_removed_step_cannot_come_back_against_a_base_with_a_bad_step(self) -> None:
+        base = plan_of([1, 3]).replace("## S3: Step 3\n\n- **Depends on:** none\n- **Risk:** low", "## S3: Step 3\n\n- **Depends on:** none\n- **Risk:** urgent")
+        self.assertFalse(plan.parse(base).ok)
+        problems = lint(plan_of([1, 2, 3]), epic=12, base=base)
+        self.assertEqual([p.line for p in problems], [line_of(plan_of([1, 2, 3]), "## S2: Step 2")])
+        self.assertEqual(lint(plan_of([1, 3, 4]), epic=12, base=base), ())
+
+    def test_a_base_with_a_broken_step_heading_counts_only_its_valid_headings(self) -> None:
+        base = plan_of([1, 2, 3]).replace("## S3: Step 3", "## S03: Step 3")
+        problems = lint(plan_of([1, 2, 3]), epic=12, base=base)
+        self.assertEqual(problems, ())
 
     def test_a_base_with_another_epic_number_still_counts(self) -> None:
         base = plan_of([1, 3]).replace("Epic: #12", "Epic: #99")
-        self.assertTrue(plan.lint_change(plan_of([1, 2, 3]), epic=12, base=base))
+        self.assertTrue(lint(plan_of([1, 2, 3]), epic=12, base=base))
 
     def test_too_many_steps_are_refused(self) -> None:
         self.assertEqual(len(plan.parse(plan_of(list(range(1, plan.MAX_STEPS + 1)))).steps), plan.MAX_STEPS)
-        self.assertTrue(plan.lint_change(plan_of(list(range(1, plan.MAX_STEPS + 2))), epic=12, base=None))
+        self.assertTrue(lint(plan_of(list(range(1, plan.MAX_STEPS + 2))), epic=12, base=None))
 
 
 def _junk(rng: random.Random) -> str:
-    pieces = ["\x00", "\x1b", "\ud800", "\udfff", "\r", " ", "`", "#", "<!--", "-->", "-", " ", "\t", "\x0b", "**", ":", "S", "9", "é", "\U0001f600"]
+    pieces = ["\x00", "\x1b", "\ud800", "\udfff", "\r", "\u2028", "`", "#", "<!--", "-->", "-", " ", "\t", "\x0b", "**", ":", "S", "9", "\u00e9", "\U0001f600"]
     return "".join(rng.choice(pieces) for _ in range(rng.randint(1, 6)))
 
 
@@ -422,7 +589,7 @@ class TotalityTests(unittest.TestCase):
                 self.assertGreaterEqual(problem.line, 0)
             for step in result.steps:
                 self.assertRegex(step.digest, r"\A[0-9a-f]{64}\Z")
-        for problem in plan.lint_change(text, epic=12, base=base):
+        for problem in lint(text, epic=12, base=base):
             self.assertIsInstance(problem, plan.Problem)
 
     def test_nothing_raises_for_two_thousand_shuffled_and_damaged_plans(self) -> None:
@@ -445,7 +612,7 @@ class TotalityTests(unittest.TestCase):
 
     def test_lint_change_survives_a_hostile_base(self) -> None:
         for base in ("", "\x00", "\ud800" * 100, "x" * 100_000, VALID + "\x00"):
-            plan.lint_change(VALID, epic=12, base=base)
+            lint(VALID, epic=12, base=base)
 
     def test_bytes_of_every_value_do_not_raise(self) -> None:
         rng = random.Random(7)
@@ -462,7 +629,7 @@ class SpeedTests(unittest.TestCase):
         data = text.encode("utf-8")[: plan.MAX_PLAN_BYTES]
         start = time.perf_counter()
         plan.parse_bytes(data, epic=12)
-        plan.lint_change(data.decode("utf-8", "ignore"), epic=12, base=VALID)
+        lint(data, epic=12, base=VALID)
         self.assertLess(time.perf_counter() - start, self.LIMIT_SECONDS)
 
     def test_one_long_line_of_each_kind(self) -> None:
@@ -479,6 +646,14 @@ class SpeedTests(unittest.TestCase):
         self.assert_fast("\n".join(step_block(n % 9999 + 1) for n in range(1500)))
         self.assert_fast(VALID.replace("**Depends on:** S1", "**Depends on:** " + "S1, " * 40_000))
         self.assert_fast(VALID + "- `x`\n" * 30_000)
+
+
+class SourceTests(unittest.TestCase):
+    def test_the_sources_hold_no_character_above_ascii(self) -> None:
+        """A raw bidirectional control or invisible character would hide itself from a reviewer: write escapes."""
+        for path in (Path(plan.__file__), Path(__file__)):
+            for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+                self.assertTrue(line.isascii(), f"{path.name}:{number}")
 
 
 if __name__ == "__main__":
