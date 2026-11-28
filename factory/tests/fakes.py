@@ -80,8 +80,9 @@ class FakeGitHub:
     """The public methods of `GitHub`, answering from `answers` and recording what is written.
 
     `answers` maps `(path, sorted params)` to what `get` returns and `get_all` lists, and `raises` maps such a key
-    to the exception that reading it raises instead. `responses` maps `(method, path)` to what a `post` or `patch`
-    returns. A request whose path, or whose `(method, path)`, is in `fail` raises GitHubError(502); one in
+    to the exception that reading it raises instead. `pages` maps such a key to the pages `get_all` lists, which
+    raises GitHubError when there are more than its `max_pages`, as the client does. `responses` maps
+    `(method, path)` to what a `post` or `patch` returns. A request whose path, or whose `(method, path)`, is in `fail` raises GitHubError(502); one in
     `fail_once` raises it on the first such request only, before it has any effect; and one in `missing` raises
     GitHubError(404).
 
@@ -99,6 +100,7 @@ class FakeGitHub:
         self.user = dict(user or {"login": "fake-bot[bot]", "id": 1})
         self.answers: dict[tuple[str, tuple[tuple[str, str], ...]], object] = {}
         self.raises: dict[tuple[str, tuple[tuple[str, str], ...]], Exception] = {}
+        self.pages: dict[tuple[str, tuple[tuple[str, str], ...]], list[list]] = {}
         self.responses: dict[tuple[str, str], object] = {}
         self.calls: list[tuple[str, str, Mapping | None]] = []
         self.fail: set[str | tuple[str, str]] = set()
@@ -126,6 +128,12 @@ class FakeGitHub:
         return [*answer, *created] if created else answer
 
     def get_all(self, path: str, params: Mapping[str, str] | None = None, *, max_pages: int = 10) -> list:
+        pages = self.pages.get((path, tuple(sorted((params or {}).items()))))
+        if pages is not None:
+            self._check("GET", path)
+            if len(pages) > max_pages:  # as the client does when GitHub names a page after the last one it may read
+                raise GitHubError(0, f"GET {path} has more than {max_pages} pages")
+            return [item for page in pages for item in page]
         answer = self.get(path, params)
         if not isinstance(answer, list):
             raise AssertionError(f"the answer for GET {path} is not a list")

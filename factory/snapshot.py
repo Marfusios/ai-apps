@@ -17,6 +17,7 @@ _WORK_BRANCH = re.compile(r"factory/(fix|design|plan|step)-([1-9][0-9]*)")  # ex
 HALT_LABEL = "factory:halt"
 DONE_STATUS = "status:done"
 CLOSED_ISSUES_SEEN = 30
+BRANCH_PULLS_PER_PAGE = 100  # an epic's design and plan branches: one page, and a full one is not trusted
 REVIEW_TEXT_LIMIT = 20_000
 VERDICTS = frozenset({"pass", "fail", "unavailable"})
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -116,8 +117,9 @@ class EpicDocuments:
 
 @dataclass(frozen=True)
 class EpicState:
-    """An epic's design and plan pull requests (the merged one of the branch when there is one, else the newest)
-    and the numbers of its step issues in the order GitHub lists its sub-issues. `documents` None means not read."""
+    """An epic's design and plan pull requests (the first merged one of the branch when there is one, else the
+    newest) and the numbers of its step issues in the order GitHub lists its sub-issues. `documents` None means not
+    read or not visible."""
 
     design: PullRequest | None
     plan: PullRequest | None
@@ -272,10 +274,20 @@ def _exact(pattern: re.Pattern[str], value: object) -> str:
     return value if isinstance(value, str) and pattern.fullmatch(value) else ""
 
 
+def _first_merge_order(pull: dict) -> tuple[int, str, int]:
+    """Sorts the merged pull requests of a branch by when the work began: the earliest exact time, then the number."""
+    merged_at = _exact(_TIMESTAMP, pull.get("merged_at"))
+    return (0 if merged_at else 1, merged_at, pull["number"])
+
+
 def _pull_request(
     candidates: object, branch: str, repository: str, *, merged_wins: bool = False
 ) -> PullRequest | None:
-    """The newest pull request from the branch, or with `merged_wins` the newest merged one when any is merged."""
+    """The newest pull request from the branch; with `merged_wins`, when any is merged, the first one merged.
+
+    The first merge is where a phase began, so a later one cannot move the phase's start. Merge times that tie or
+    are not in the exact form give way to the lowest number.
+    """
     pulls = [
         pull for pull in _objects(candidates)
         if _integer(pull.get("number")) > 0 and _on_branch(pull, branch, repository)
@@ -283,7 +295,7 @@ def _pull_request(
     if not pulls:
         return None
     merged = [pull for pull in pulls if pull.get("merged_at") is not None] if merged_wins else []
-    latest = max(merged or pulls, key=lambda pull: pull["number"])
+    latest = min(merged, key=_first_merge_order) if merged else max(pulls, key=lambda pull: pull["number"])
     head = latest.get("head")
     is_merged = latest.get("merged_at") is not None
     return PullRequest(
@@ -435,11 +447,21 @@ def _issue(
 def _pull_request_of(
     github: GitHub, number: int, kind: str = "fix", *, merged_wins: bool = False
 ) -> PullRequest | None:
-    """The pull request of one kind of unit of work of an issue (at most ten listed, newest wins)."""
+    """The pull request of one kind of unit of work of an issue.
+
+    Ten are listed and the newest wins, except with `merged_wins` (an epic's design or plan branch): there a page of
+    100 is listed and the first merged one wins. A phase never goes back, so a full page without a merged pull
+    request raises GitHubError: a merged one may lie beyond the page, and the epic is unreadable for this poll.
+    """
     owner = github.repo.removeprefix("/repos/").split("/")[0]
     branch = branch_for(number, kind)
-    pulls = github.get(f"{github.repo}/pulls", {"head": f"{owner}:{branch}", "state": "all", "per_page": "10"})
-    return _pull_request(pulls, branch, github.repo.removeprefix("/repos/"), merged_wins=merged_wins)
+    per_page = BRANCH_PULLS_PER_PAGE if merged_wins else 10
+    pulls = github.get(f"{github.repo}/pulls", {"head": f"{owner}:{branch}", "state": "all", "per_page": str(per_page)})
+    found = _pull_request(pulls, branch, github.repo.removeprefix("/repos/"), merged_wins=merged_wins)
+    full = isinstance(pulls, list) and len(pulls) >= per_page
+    if merged_wins and full and (found is None or not found.merged):
+        raise GitHubError(0, f"GET {github.repo}/pulls listed a full page and none of it merged")
+    return found
 
 
 def _open_pull_details(
@@ -495,24 +517,27 @@ class _SubIssue:
     pull_request: PullRequest | None = None
 
 
-def _is_step(entry: dict, bot: Bot) -> bool:
-    """True for an issue that is a step issue whatever else it carries: it is never an epic or a small change."""
+def _step_reading(entry: dict, bot: Bot) -> tuple[bool, StepLink | None]:
+    """Whether an issue is a step issue whatever else it carries (never an epic or a small change), and its link.
+
+    This is the one rule for it: the step label, or a body the bot wrote as a step body.
+    """
     link = step_link(_text(entry.get("body")), _author_id(entry), bot)
-    return STEP_LABEL in _labels(entry) or link is not None
+    return STEP_LABEL in _labels(entry) or link is not None, link
 
 
-def _sub_issues(github: GitHub, epic: int, bot: Bot, claimed: set[int]) -> list[_SubIssue]:
-    """The step issues among the epic's sub-issues, one page of 100, each number once across all epics.
+def _sub_issues(github: GitHub, epic: int, bot: Bot) -> list[_SubIssue]:
+    """The step issues among the epic's sub-issues, one page of 100, each number once.
 
     A listing longer than one page raises GitHubError, which makes the epic unreadable: an epic holds at most 30
-    steps, so a longer listing was not made by the factory. An issue GitHub lists under two epics stays with the
-    first, which can only stall a step and never gives one a trigger: the trigger is decided per epic below.
+    steps, so a longer listing was not made by the factory. Which entry is the epic's own is decided here, and only
+    by the bot's link naming this epic; `fetch` then gives an issue listed under two epics to the one that counts.
     """
     listing = github.get_all(f"{github.repo}/issues/{epic}/sub_issues", {"per_page": "100"}, max_pages=1)
     found = []
-    for entry in _first_of_each(_issue_entries(listing), set(claimed)):
-        link = step_link(_text(entry.get("body")), _author_id(entry), bot)
-        if STEP_LABEL in _labels(entry) or link is not None:
+    for entry in _first_of_each(_issue_entries(listing), set()):
+        is_step, link = _step_reading(entry, bot)
+        if is_step:
             found.append(_SubIssue(entry, link, link is not None and link.epic == epic))
     return found
 
@@ -535,7 +560,7 @@ def _current_pull_request(design: PullRequest | None, plan_pull: PullRequest | N
     return None if plan_pull is not None and plan_pull.merged else plan_pull
 
 
-def _step_issue(github: GitHub, epic: int, epic_actor: str | None, sub: _SubIssue, config: Config) -> Issue:
+def _step_issue(github: GitHub, epic_actor: str | None, sub: _SubIssue, config: Config) -> Issue:
     """A step issue, read in full only when it is the epic's own; any other costs no request and gets no trigger."""
     entry, link = sub.entry, sub.link
     is_open = entry.get("state") == "open"
@@ -557,13 +582,23 @@ def _step_issue(github: GitHub, epic: int, epic_actor: str | None, sub: _SubIssu
     return _issue(entry, True, actor, comments, pull_request, kind="step", step=link)
 
 
-def _open_epic(github: GitHub, entry: dict, config: Config, bot: Bot, claimed: set[int]) -> list[Issue]:
-    """An open epic followed by its step issues, or the epic alone and unreadable when GitHub refuses any request.
+@dataclass(frozen=True)
+class _EpicRead:
+    """An open epic as read from GitHub, and the step issues its sub-issue listing named, not yet turned into issues."""
+
+    epic: Issue
+    actor: str | None
+    subs: list[_SubIssue]
+
+
+def _open_epic(github: GitHub, entry: dict, config: Config, bot: Bot) -> _EpicRead:
+    """An open epic with its step issues' entries, or the epic alone and unreadable when GitHub refuses any request.
 
     Everything read for the epic itself (its history, its two branches' pull requests, the merge commit, the
     sub-issues and each step's pull requests) makes the epic unreadable when it fails, with no step listed: a half
     read listing would let the split act on steps it cannot see. A step issue's own comments and pull request
-    details fail on their own, in `_step_issue`.
+    details fail on their own, in `_step_issue`. The sub-issues are read only in the steps phase, when the design
+    and the plan are both merged: the phases are sequential.
     """
     number = entry["number"]
     try:
@@ -580,20 +615,33 @@ def _open_epic(github: GitHub, entry: dict, config: Config, bot: Bot, claimed: s
             design, plan_pull = (detailed, plan_pull) if current is design else (design, detailed)
             current = detailed
         subs: list[_SubIssue] = []
-        if plan_pull is not None and plan_pull.merged:
-            subs = _sub_issues(github, number, bot, claimed)
+        if design is not None and design.merged and plan_pull is not None and plan_pull.merged:
+            subs = _sub_issues(github, number, bot)
             subs = [replace(sub, pull_request=_pull_request_of(github, sub.entry["number"], "step"))
                     if sub.trusted else sub for sub in subs]
     except RateLimited:
         raise
     except GitHubError:
-        return [_issue(entry, True, None, (), None, unreadable=True, kind="epic")]
-    claimed.update(sub.entry["number"] for sub in subs)
+        return _EpicRead(_issue(entry, True, None, (), None, unreadable=True, kind="epic"), None, [])
     actor = _trigger_actor(events, EPIC_LABEL)
     state = EpicState(design, plan_pull, tuple(sub.entry["number"] for sub in subs if sub.trusted))
     comments = _merged(_sorted_comments(raw_comments), pull_comments)
-    epic = _issue(entry, True, actor, comments, current, kind="epic", epic=state)
-    return [epic, *(_step_issue(github, number, actor, sub, config) for sub in subs)]
+    return _EpicRead(_issue(entry, True, actor, comments, current, kind="epic", epic=state), actor, subs)
+
+
+def _epic_issues(github: GitHub, read: _EpicRead, shown: set[int], config: Config) -> list[Issue]:
+    """The epic followed by its step issues, each number once across all epics.
+
+    A step issue is the epic's own only through the bot's link naming that epic, so a number listed under two epics
+    is the named one's whichever epic was read first, and `shown` holds the numbers already in the snapshot.
+    """
+    issues = [read.epic]
+    for sub in read.subs:
+        number = sub.entry["number"]
+        if sub.trusted or number not in shown:
+            shown.add(number)
+            issues.append(_step_issue(github, read.actor, sub, config))
+    return issues
 
 
 def _main_sha(github: GitHub) -> str:
@@ -622,7 +670,7 @@ def _apps(github: GitHub) -> tuple[str, ...]:
 def _open_list(github: GitHub, label: str, bot: Bot) -> list[dict]:
     """The open issues with the label, a step issue never among them."""
     entries = github.get_all(f"{github.repo}/issues", {"state": "open", "labels": label, "per_page": "100"})
-    return [entry for entry in _issue_entries(entries) if not _is_step(entry, bot)]
+    return [entry for entry in _issue_entries(entries) if not _step_reading(entry, bot)[0]]
 
 
 def _closed_list(github: GitHub, label: str, bot: Bot) -> list[dict]:
@@ -634,7 +682,7 @@ def _closed_list(github: GitHub, label: str, bot: Bot) -> list[dict]:
             "per_page": str(CLOSED_ISSUES_SEEN),
         },
     )
-    return [entry for entry in _issue_entries(entries) if not _is_step(entry, bot)]
+    return [entry for entry in _issue_entries(entries) if not _step_reading(entry, bot)[0]]
 
 
 def fetch(github: GitHub, config: Config, bot: Bot) -> Snapshot:
@@ -646,7 +694,8 @@ def fetch(github: GitHub, config: Config, bot: Bot) -> Snapshot:
     review bot's verdict. A closed epic or small change is kept while it carries a status other than `status:done`.
 
     A step issue counts (gets a trigger actor) only through its epic's sub-issue listing, written by `bot` for
-    that epic, and labelled; see `_step_issue`. A step issue is never read as an epic or a small change.
+    that epic, labelled, and open (a closed one keeps its pull request but gets no comments and no trigger); see
+    `_step_issue`. A step issue is never read as an epic or a small change.
 
     A GitHubError from a list, or a rate limit anywhere, ends the poll without a snapshot; any other GitHubError
     while reading one open issue's history makes that issue unreadable instead, and one while reading an open
@@ -660,10 +709,11 @@ def fetch(github: GitHub, config: Config, bot: Bot) -> Snapshot:
     closed_epics = _first_of_each(_closed_list(github, EPIC_LABEL, bot), seen)
     open_entries = _first_of_each(_open_list(github, FIX_LABEL, bot), seen)
     closed_entries = _first_of_each(_closed_list(github, FIX_LABEL, bot), seen)
-    claimed: set[int] = set()
+    reads = [_open_epic(github, entry, config, bot) for entry in open_epics]
+    shown = {sub.entry["number"] for read in reads for sub in read.subs if sub.trusted}
     issues: list[Issue] = []
-    for entry in open_epics:
-        issues += _open_epic(github, entry, config, bot, claimed)
+    for read in reads:
+        issues += _epic_issues(github, read, shown, config)
     issues += [
         _issue(entry, False, None, (), None, kind="epic", epic=EpicState(None, None))
         for entry in closed_epics

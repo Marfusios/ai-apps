@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 
 from factory import config as factory_config
-from factory import markers, snapshot
+from factory import compose, markers, plan, snapshot
 from factory.github_api import GitHubError, RateLimited
 from factory.snapshot import Bot
 from factory.tests.fakes import FakeGitHub
@@ -764,9 +764,18 @@ EPIC_USER = {"login": "Marfusios", "id": 5}
 STRANGER = 99
 
 
-def step_marker(epic: int, step: str = "S1", digest: str = DIGEST) -> str:
-    # Written with markers.encode: compose.step_body, which production writes the marker with, is built in another
-    # change. A later task can switch these fixtures to it.
+def plan_step(step: str = "S1", digest: str = DIGEST) -> plan.Step:
+    return plan.Step(step, int(step[1:]), "A step", (), "low", "one module", ("it works",), ("true",), "text", digest, 1)
+
+
+def step_body(epic: int, step: str = "S1", digest: str = DIGEST) -> str:
+    """A step issue's body as production writes it, marker included."""
+    path = f"apps/demo/docs/epics/{epic}-search/PLAN.md"
+    return compose.step_body(plan_step(step, digest), epic=epic, repository="owner/name", plan_path=path)
+
+
+def copied_marker(epic: int, step: str = "S1", digest: str = DIGEST) -> str:
+    """A bare step marker, as a person could copy it into an issue of their own."""
     return markers.encode({"kind": "step", "epic": epic, "step": step, "digest": digest})
 
 
@@ -778,7 +787,7 @@ def step_json(
     number: int, epic: int, *, step: str = "S1", user_id: int = BOT.user_id, labels: tuple = ("factory:step",),
     state: str = "open", body: str | None = None, **extra,
 ) -> dict:
-    text = body if body is not None else f"This issue mirrors a step.\n\n{step_marker(epic, step)}"
+    text = body if body is not None else step_body(epic, step)
     user = {"login": BOT.login, "id": user_id}
     return issue_json(number, labels=labels, state=state, body=text, user=user, id=number * 10 + 7, **extra)
 
@@ -800,7 +809,9 @@ def merged(pull: dict, **extra) -> dict:
 
 
 def pulls_key(github: FakeGitHub, branch: str) -> tuple:
-    return key(f"{github.repo}/pulls", {"head": f"owner:{branch}", "state": "all", "per_page": "10"})
+    """The request for a branch's pull requests: a step's page holds 10, an epic's design and plan branches 100."""
+    per_page = "10" if branch.startswith("factory/step-") else "100"
+    return key(f"{github.repo}/pulls", {"head": f"owner:{branch}", "state": "all", "per_page": per_page})
 
 
 def add_epic_history(
@@ -926,12 +937,17 @@ class EpicFetchTest(unittest.TestCase):
                          ((snapshot.Check("repository", "passed", 1),), 1))
         self.assertEqual(epic.epic.design, epic.pull_request)
 
-    def test_the_merged_pull_request_of_a_branch_wins_over_a_newer_one(self) -> None:
+    def test_the_first_merged_pull_request_of_a_branch_wins_over_a_newer_one(self) -> None:
         cases = {
             "merged older than a closed one": ([merged(design_pull(40)), design_pull(41, state="closed")], 40, True),
             "two closed": ([design_pull(40, state="closed"), design_pull(41, state="closed")], 41, False),
             "closed then open": ([design_pull(40, state="closed"), design_pull(41)], 41, False),
-            "two merged": ([merged(design_pull(40)), merged(design_pull(42))], 42, True),
+            "two merged: the first merge wins": (
+                [merged(design_pull(40), merged_at="2026-01-06T10:00:00Z"), merged(design_pull(41)),
+                 merged(design_pull(42), merged_at="2026-01-07T10:00:00Z")], 41, True),
+            "two merged at one time: the lowest number": ([merged(design_pull(42)), merged(design_pull(40))], 40, True),
+            "two merged at odd times: the lowest number": (
+                [merged(design_pull(42), merged_at="soon"), merged(design_pull(40), merged_at=7)], 40, True),
         }
         for name, (pulls, number, is_merged) in cases.items():
             with self.subTest(name):
@@ -951,6 +967,56 @@ class EpicFetchTest(unittest.TestCase):
                 (epic,) = snapshot.fetch(github, CONFIG, BOT).issues  # a sub-issue request fails the fake
 
                 self.assertEqual(epic.epic.steps, ())
+
+    def test_no_sub_issues_are_read_unless_the_design_and_the_plan_are_both_merged(self) -> None:
+        designs = {"design closed unmerged": [design_pull(40, state="closed")], "no design": []}
+        for name, design in designs.items():
+            with self.subTest(name):
+                github = github_with([], epics=[epic_json(12)])
+                add_epic_history(github, 12, design=design, plan=[merged(plan_pull(41), merge_commit_sha=MERGE_SHA)])
+                add_sub_issues(github, 12, [step_json(101, 12)])
+                add_step_history(github, 101)
+                recording = Recording(github.answers)
+
+                issues = snapshot.fetch(recording, CONFIG, BOT).issues
+
+                self.assertEqual([(issue.number, issue.kind, issue.trigger_actor) for issue in issues],
+                                 [(12, "epic", "Marfusios")])
+                self.assertEqual(issues[0].epic.steps, ())
+                self.assertNotIn(key(f"{github.repo}/issues/12/sub_issues", {"per_page": "100"}), recording.reads)
+
+    def test_a_merged_pull_request_among_eleven_from_the_branch_is_still_found(self) -> None:
+        later = [design_pull(number, state="closed") for number in range(41, 51)]
+        github = github_with([], epics=[epic_json(12)])
+        add_epic_history(github, 12, design=[merged(design_pull(40)), *later])
+
+        (epic,) = snapshot.fetch(github, CONFIG, BOT).issues
+
+        self.assertEqual((epic.epic.design.number, epic.epic.design.merged), (40, True))
+
+    def test_a_full_page_of_a_branch_without_a_merged_pull_request_makes_the_epic_unreadable(self) -> None:
+        full = [design_pull(number, state="closed") for number in range(41, 141)]
+        for branch in ("design", "plan"):
+            with self.subTest(branch):
+                github = steps_phase(fix=(issue_json(13),))
+                github.answers[pulls_key(github, f"factory/{branch}-12")] = [
+                    {**pull, "head": {**pull["head"], "ref": f"factory/{branch}-12"}} for pull in full
+                ]
+                recording = Recording(github.answers)
+
+                issues = snapshot.fetch(recording, CONFIG, BOT).issues
+
+                self.assertEqual([(issue.number, issue.unreadable) for issue in issues], [(12, True), (13, False)])
+                self.assertNotIn(key(f"{github.repo}/issues/12/sub_issues", {"per_page": "100"}), recording.reads)
+
+    def test_a_full_page_that_holds_a_merged_pull_request_is_read(self) -> None:
+        full = [merged(design_pull(40)), *(design_pull(number, state="closed") for number in range(41, 140))]
+        github = github_with([], epics=[epic_json(12)])
+        add_epic_history(github, 12, design=full)
+
+        (epic,) = snapshot.fetch(github, CONFIG, BOT).issues
+
+        self.assertEqual((epic.unreadable, epic.epic.design.number), (False, 40))
 
     def test_a_merged_plan_gives_the_steps_their_issues_in_listing_order(self) -> None:
         github = steps_phase(extra=(issue_json(105, labels=()), step_json(106, 12, labels=())))
@@ -1035,7 +1101,7 @@ class EpicFetchTest(unittest.TestCase):
         self.assertEqual([issue.kind for issue in snapshot.fetch(github, CONFIG, BOT).issues if issue.number == 101], ["step"])
 
     def test_a_person_who_copies_a_marker_into_a_small_change_still_has_a_small_change(self) -> None:
-        copy = issue_json(30, body=step_marker(12), user={"login": "Marfusios", "id": 5})
+        copy = issue_json(30, body=copied_marker(12), user={"login": "Marfusios", "id": 5})
         github = github_with([copy])
 
         (issue,) = snapshot.fetch(github, CONFIG, BOT).issues
@@ -1133,7 +1199,7 @@ class EpicFetchTest(unittest.TestCase):
             "space instead of T": ("2026-01-05 10:00:00", "B" * 40, "", ""),
             "offset": ("2026-01-05T10:00:00+00:00", "b" * 39, "", ""),
             "trailing newline": (MERGED + "\n", "b" * 41, "", ""),
-            "other digits": ("2026-01-05T١٠:00:00Z", 7, "", ""),
+            "other digits": ("2026-01-05T\u0661\u0660:00:00Z", 7, "", ""),
             "a number": (5, None, "", ""),
             "a list": (["x"], ["b" * 40], "", ""),
         }
@@ -1161,24 +1227,113 @@ class EpicFetchTest(unittest.TestCase):
 
         self.assertEqual(numbers.count(101), 1)
 
-    def test_a_step_issue_listed_under_two_epics_is_the_first_epics_only(self) -> None:
-        github = steps_phase()
-        github.answers[key(f"{github.repo}/issues", EPIC_OPEN_LIST)] = [epic_json(12), epic_json(13)]
-        add_epic_history(github, 13, design=[merged(design_pull(42, 13))],
-                         plan=[merged(plan_pull(43, 13), merge_commit_sha=MERGE_SHA)])
-        add_sub_issues(github, 13, [step_json(101, 12)])  # GitHub allows one parent; were it two, the first epic keeps it
+    def test_a_step_issue_listed_under_two_epics_goes_to_the_epic_its_link_names_whichever_is_read_first(self) -> None:
+        results = {}
+        for order in ((12, 13), (13, 12)):
+            github = steps_phase()
+            github.answers[key(f"{github.repo}/issues", EPIC_OPEN_LIST)] = [epic_json(number) for number in order]
+            add_epic_history(github, 13, events=[labeled("someone-else", "factory:epic")],
+                             design=[merged(design_pull(42, 13))],
+                             plan=[merged(plan_pull(43, 13), merge_commit_sha=MERGE_SHA)])
+            add_sub_issues(github, 13, [step_json(101, 12)])  # GitHub allows one parent; were it two, the link decides
 
-        issues = snapshot.fetch(github, CONFIG, BOT).issues
+            issues = snapshot.fetch(github, CONFIG, BOT).issues
 
-        self.assertEqual([issue.number for issue in issues].count(101), 1)
-        found = {issue.number: issue for issue in issues}
-        self.assertEqual((found[12].epic.steps, found[13].epic.steps), ((101, 102), ()))
-        self.assertEqual(found[101].trigger_actor, "Marfusios")
+            self.assertEqual([issue.number for issue in issues].count(101), 1)
+            found = {issue.number: issue for issue in issues}
+            self.assertEqual((found[12].epic.steps, found[13].epic.steps), ((101, 102), ()))
+            self.assertEqual(found[101].trigger_actor, "Marfusios")
+            results[order] = found
+        self.assertEqual(results[(12, 13)], results[(13, 12)])
 
     def test_the_snapshot_names_the_repository_and_main(self) -> None:
         result = snapshot.fetch(github_with([]), CONFIG, BOT)
 
         self.assertEqual((result.repository, result.main_sha), ("owner/name", MAIN))
+
+
+class StepTrustTest(unittest.TestCase):
+    """What `fetch` makes of listings that a person or a broken client could shape."""
+
+    def test_a_sub_issue_listing_longer_than_one_page_makes_the_epic_unreadable(self) -> None:
+        github = steps_phase(fix=(issue_json(13),))
+        listing = key(f"{github.repo}/issues/12/sub_issues", {"per_page": "100"})
+        github.pages[listing] = [[step_json(101, 12)], [step_json(102, 12, step="S2")]]
+
+        issues = snapshot.fetch(github, CONFIG, BOT).issues
+
+        self.assertEqual([(issue.number, issue.unreadable) for issue in issues], [(12, True), (13, False)])
+
+    def test_a_sub_issue_listing_of_one_page_is_read(self) -> None:
+        github = steps_phase()
+        github.pages[key(f"{github.repo}/issues/12/sub_issues", {"per_page": "100"})] = [[step_json(101, 12)]]
+
+        self.assertEqual(by_number(github)[12].epic.steps, (101,))
+
+    def test_labels_given_as_strings_leave_a_linked_step_taken_over(self) -> None:
+        github = steps_phase(extra=({**step_json(106, 12), "labels": ["factory:step"]},))
+        add_step_history(github, 106)
+
+        found = by_number(github)
+
+        self.assertEqual((found[106].trigger_actor, found[106].step), (None, snapshot.StepLink(12, "S1", DIGEST)))
+        self.assertEqual((found[106].labels, found[12].epic.steps), ((), (101, 102, 106)))
+
+    def test_a_user_id_that_is_not_an_integer_gives_no_link_and_no_trigger(self) -> None:
+        for user_id in ("4242", True, 4242.0):
+            with self.subTest(user_id=user_id):
+                odd = {**step_json(106, 12), "user": {"login": BOT.login, "id": user_id}}
+                github = steps_phase(extra=(odd,))  # no history of 106 is registered: a request for it fails the fake
+
+                found = by_number(github)
+
+                self.assertEqual((found[106].kind, found[106].step, found[106].trigger_actor), ("step", None, None))
+                self.assertEqual(found[12].epic.steps, (101, 102))
+
+    def test_an_epic_that_lists_itself_as_a_sub_issue_is_not_its_own_step(self) -> None:
+        found = by_number(steps_phase(extra=(epic_json(12),)))
+
+        self.assertEqual(found[12].epic.steps, (101, 102))
+        self.assertEqual(found[12].kind, "epic")
+
+    def test_an_epic_attached_under_another_epic_is_still_an_epic(self) -> None:
+        github = steps_phase(extra=(epic_json(14),))
+        github.answers[key(f"{github.repo}/issues", EPIC_OPEN_LIST)] = [epic_json(12), epic_json(14)]
+        add_epic_history(github, 14)
+
+        issues = snapshot.fetch(github, CONFIG, BOT).issues
+
+        self.assertEqual([(issue.number, issue.kind) for issue in issues if issue.number == 14], [(14, "epic")])
+        self.assertEqual({issue.number: issue for issue in issues}[12].epic.steps, (101, 102))
+
+    def test_an_issue_with_the_epic_and_the_step_label_under_another_epic_is_a_step_and_not_an_epic(self) -> None:
+        both = ("factory:epic", "factory:step")
+        by_bot = step_json(106, 12, labels=both)
+        by_person = issue_json(107, labels=both, user=EPIC_USER, body=copied_marker(12))
+        github = steps_phase(extra=(by_bot, by_person))
+        github.answers[key(f"{github.repo}/issues", EPIC_OPEN_LIST)] = [epic_json(12), by_bot, by_person]
+        add_step_history(github, 106)  # no history of 107 is registered, and no epic history of either
+
+        issues = snapshot.fetch(github, CONFIG, BOT).issues
+
+        found = {issue.number: issue for issue in issues}
+        self.assertEqual([issue.number for issue in issues].count(106), 1)
+        self.assertEqual((found[106].kind, found[106].trigger_actor), ("step", "Marfusios"))
+        self.assertEqual(found[12].epic.steps, (101, 102, 106))
+        self.assertEqual((found[107].kind, found[107].step, found[107].trigger_actor), ("step", None, None))
+
+    def test_a_closed_step_is_present_with_its_pull_request_and_none_of_its_comments_are_read(self) -> None:
+        github = steps_phase()
+        recording = Recording(github.answers)
+
+        found = {issue.number: issue for issue in snapshot.fetch(recording, CONFIG, BOT).issues}
+
+        closed = found[102]
+        self.assertEqual((closed.kind, closed.open, closed.trigger_actor, closed.comments), ("step", False, None, ()))
+        self.assertEqual(closed.pull_request.number, 61)
+        self.assertIn(pulls_key(github, "factory/step-102"), recording.reads)
+        self.assertNotIn(key(f"{github.repo}/issues/102/comments", {"per_page": "100"}), recording.reads)
+        self.assertIn(102, found[12].epic.steps)
 
 
 class EpicFailureTest(unittest.TestCase):
@@ -1417,7 +1572,7 @@ class StepLinkTest(unittest.TestCase):
         return snapshot.step_link(body, author_id, bot)
 
     def test_the_last_marker_of_the_bots_body_gives_the_link(self) -> None:
-        body = f"This issue mirrors a step.\n\n{markers.encode(self.GOOD)}"
+        body = step_body(12)
 
         self.assertEqual(self.link(body), snapshot.StepLink(12, "S1", DIGEST))
 
@@ -1444,7 +1599,7 @@ class StepLinkTest(unittest.TestCase):
         bad = {
             "kind": ["summary", None, 3, ["step"]],
             "epic": [0, -1, True, "12", 1.5, None, [12]],
-            "step": ["S0", "s1", "S01", "S12345", "", 1, None, "S1 ", "S١", "S1\n", ["S1"]],
+            "step": ["S0", "s1", "S01", "S12345", "", 1, None, "S1 ", "S\u0661", "S1\n", ["S1"]],
             "digest": ["d" * 63, "d" * 65, "D" * 64, "g" * 64, ["d" * 64], None, 5, ""],
         }
         for field, values in bad.items():
@@ -1488,7 +1643,7 @@ class SmallRecordsTest(unittest.TestCase):
 
     def test_a_name_that_is_no_work_branch_has_no_kind(self) -> None:
         for name in ("factory/fix-0", "factory/step-12x", "main", "", "factory/epic-12", "factory/fix-012",
-                     "factory/fix-12\n", "x/factory/fix-12", "factory/fix-١٢"):
+                     "factory/fix-12\n", "x/factory/fix-12", "factory/fix-\u0661\u0662"):
             with self.subTest(name=name):
                 self.assertIsNone(snapshot.branch_kind(name))
 
