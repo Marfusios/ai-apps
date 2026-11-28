@@ -40,8 +40,8 @@ Gaps (the epic leaves these to the design):
    page's own "(a search page, not the report)", so the fallback is never mistaken for the report.
    The report link's capture date is not part of the reference (the epic does not ask for it).
 8. **The Compare page when a case has not loaded.** Decided: nothing is copied unless every
-   compared case has loaded; the status says how many have not (Edge cases). A partial list would
-   be a silently incomplete handout.
+   compared case has loaded; the status names the reason and the count (Interfaces, "The
+   action"). A partial list would be a silently incomplete handout.
 9. **Order on Compare when the strips are sorted.** "The tray's order" is the order of `cases` in
    the URL (`readCompare`), which is the strips' "as added" order. Decided: references always
    follow it, whatever the Sort control shows.
@@ -90,8 +90,8 @@ Flow on the case page: `CasePage` already holds the loaded `CaseDetail`. It rend
 `writeText` and sets `copied` or `failed`; the status region announces it.
 
 Flow on Compare: `Compare` holds `list` (tray order) and `queries` (one per case, same order). A
-click checks that every query has data; if not, the status says how many have not loaded and
-nothing is written. Otherwise `caseReferences(details, origin)` joins one reference per case, in
+click checks that every query has data; if not, the status names the reason and the count
+(Interfaces, "The action") and nothing is written. Otherwise `caseReferences(details, origin)` joins one reference per case, in
 `list` order, and the hook copies it as above.
 
 ## Domain model and vocabulary
@@ -250,7 +250,7 @@ already loaded through `/api/cases/:ntsbNo`; no contract, table, index or fixtur
 
 ## Quality toolchain
 
-Unchanged; `factory.toml` stays as it is:
+`factory.toml` is unchanged; `.oxlintrc.json` gains one override for `reference.ts` (below):
 
 - format: none yet (a follow-up the app already records);
 - lint: `oxlint` with `.oxlintrc.json`, including `rules-of-hooks` for the new hook;
