@@ -7,14 +7,16 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from factory import compose, jobs
+from factory import compose, epics, jobs, plan, units
 from factory.config import load as load_config
+from factory.snapshot import Issue
 
 ROOT = Path(__file__).resolve().parents[2]
 CLAUDE = ROOT / ".claude"
 HOOKS = CLAUDE / "hooks"
 SETTINGS = CLAUDE / "settings.json"
 CONTRACT = ROOT / "factory" / "AGENT_CONTRACT.md"
+SKILLS = CLAUDE / "skills"
 READ_ONLY_AGENTS = {"design-critic", "step-reviewer"}
 READ_ONLY_TOOLS = {"Read", "Grep", "Glob"}
 HOOK_COMMAND = re.compile(r"""^sh "\$CLAUDE_PROJECT_DIR/\.claude/hooks/run" (\w+)$""")
@@ -65,6 +67,40 @@ def revise_headings() -> list[str]:
     sections = jobs.revise_sections([(stamp, "a review")], [thread], "an instruction", config)
     return [heading.replace(stamp, "<time>").replace("THREAD", "<id>").replace("PATH", "<path>")
             .replace(":7)", ":<line>)") for heading, _ in sections]
+
+
+def placeholders(text: str) -> str:
+    """A text of a step's lead with the placeholders the documents use for what varies."""
+    return (text.replace("S7", "S<n>").replace("#12", "#<epic>").replace("TITLE", "<title>")
+            .replace("PLANPATH", "<plan path>").replace("COMMIT", "<commit>"))
+
+
+def step_lead() -> list[str]:
+    """The blocks that open a step's context, as the dispatcher writes them, with placeholders."""
+    step = plan.Step("S7", 7, "TITLE", (), "low", "apps/x", ("works",), ("make check",), "## S7: TITLE", "0" * 64, 9)
+    blocks = jobs.step_lead(step, "OVERVIEW", epic=12, plan_path="PLANPATH", design_path="DESIGNPATH",
+                            commit="COMMIT")
+    return [placeholders(block) for block in blocks]
+
+
+def step_headings() -> list[str]:
+    """The headings of a step's context, in order: the lead's, then the comments'."""
+    return [block.partition("\n")[0] for block in step_lead() if block.startswith("#")] + ["## Comments"]
+
+
+def lead_lines(kind: str) -> list[str]:
+    """The lines the dispatcher writes at the top of a pull request of the kind, with placeholders."""
+    lead = compose.pull_request_lead(kind, 21, epic=12, step_id="S3")
+    issue = {"fix": "#<issue>", "step": "#<step issue>"}.get(kind, "#<epic>")
+    return lead.replace("#21", issue).replace("#12", "#<epic>").replace("S3", "S<n>").split("\n\n")
+
+
+def job_keys() -> list[str]:
+    """Every key of a `job.json` the dispatcher writes: those of `jobs.job_file` and `plan_base`."""
+    issue = Issue(1, "A title", "", "someone", True, (), None, (), None)
+    record = jobs.job_file(stage="fix_issue", app="demo", issue=issue, branch="factory/fix-1", base_sha="0" * 40,
+                           config=load_config(), epic=0, step_id="")
+    return list(units.with_plan_base(record, units.Unit("fix", "factory/fix-1", 0, ""), None, ""))
 
 
 def settings_commands(settings: dict) -> list[str]:
@@ -232,6 +268,52 @@ class SkillTests(unittest.TestCase):
                 with self.subTest(path=path.name, words=words):
                     self.assertIn(words, text)
 
+    def test_the_lead_of_a_steps_context_has_the_headings_the_documents_name(self) -> None:
+        self.assertEqual(step_headings(), [
+            "# Step S<n> of epic #<epic>: <title>", "## Step S<n> from <plan path> at <commit>", "## Plan overview",
+            "## Documents", "## Comments",
+        ])
+
+    def test_the_implement_skill_names_each_heading_of_a_steps_context(self) -> None:
+        text = flowing(SKILLS / "factory-implement" / "SKILL.md")
+        for heading in step_headings():
+            with self.subTest(heading=heading):
+                self.assertIn(f"`{heading}`", text)
+
+    def test_the_implement_skill_takes_the_quoted_step_as_the_task_and_leaves_closes_to_the_dispatcher(self) -> None:
+        text = flowing(SKILLS / "factory-implement" / "SKILL.md")
+        for words in (f"`{lead_lines('step')[0]}`", "the plan on `main` is the authority", "nothing beyond it",
+                      "do not build a different step"):
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+
+    def test_the_plan_skill_states_the_rules_of_the_format_a_writer_trips_on(self) -> None:
+        text = flowing(SKILLS / "factory-plan" / "SKILL.md")
+        for words in (f"at most {plan.MAX_STEPS} steps", f"at most {plan.MAX_TITLE_CHARS} characters",
+                      "one line per list item", "no code fence", "no HTML comment", "`---`",
+                      "link reference definition", "`S1`, `S2`", "never reused", "`--plan-base`",
+                      "only `PLAN.md`", "closing keyword"):
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+
+    def test_the_design_skill_names_the_epic_directory_and_what_a_design_may_change(self) -> None:
+        text = flowing(SKILLS / "factory-design" / "SKILL.md")
+        for words in ("`apps/<app>/docs/epics/<epic>-<slug>/`", f"at most {plan.MAX_EPIC_DIRECTORY_CHARS} characters",
+                      "the only directory of the epic", "`apps/README.md`", "`scripts/new_app.py`",
+                      "closing keyword", "return `needs_input`", *(f"`{name}`" for name in epics.DESIGN_FILES),
+                      *(f"`{suffix}`" for suffix in epics.DOCUMENT_SUFFIXES)):
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+
+    def test_the_fix_and_revise_skills_say_what_differs_on_a_design_or_plan_pull_request(self) -> None:
+        for name in ("factory-fix", "factory-revise"):
+            path = SKILLS / name / "SKILL.md"
+            part = " ".join(path.read_text(encoding="utf-8").partition("\n## On a design or plan pull request\n")[2]
+                            .partition("\n## ")[0].split())
+            for words in ("documents only", "closing keyword", "`--plan-base`", "`plan_base`"):
+                with self.subTest(skill=name, words=words):
+                    self.assertIn(words, part)
+
 
 class ContractTests(unittest.TestCase):
     def test_a_reply_needs_text_and_the_contract_does_not_describe_the_old_refusal(self) -> None:
@@ -239,8 +321,47 @@ class ContractTests(unittest.TestCase):
         self.assertIn("A reply needs text", text)
         self.assertNotIn("white space", flowing(CLAUDE / "skills" / "factory-revise" / "SKILL.md"))
 
-    def test_the_contract_points_from_the_stage_table_to_the_stages_that_run_today(self) -> None:
-        self.assertIn("The stages that run today are listed under", flowing(CONTRACT))
+    def test_the_stage_table_names_each_stage_with_its_skill_and_every_stage_runs(self) -> None:
+        text = CONTRACT.read_text(encoding="utf-8")
+        (row,) = [line for line in text.splitlines() if line.startswith("| `FACTORY_STAGE` |")]
+        for stage, skill in jobs.SKILLS.items():
+            with self.subTest(stage=stage):
+                self.assertIn(f"`{stage}`", row)
+                self.assertIn(f"`{skill}`", row)
+        runner = " ".join(text.partition("\n## For the runner and the dispatcher\n")[2].split())
+        self.assertIn("The dispatcher starts runs of all six stages", runner)
+        self.assertIn("first live run", runner)
+        self.assertNotIn("not built yet", text)
+
+    def test_the_contract_names_every_key_of_the_job_file(self) -> None:
+        text = CONTRACT.read_text(encoding="utf-8")
+        for key in job_keys():
+            with self.subTest(key=key):
+                self.assertIn(f"\n| `{key}` |", text)
+
+    def test_the_contract_shows_the_lead_of_a_steps_context_and_the_merged_design_section(self) -> None:
+        text = flowing(CONTRACT)
+        lead = step_lead()
+        for words in (lead[1], *(f"`{heading}`" for heading in step_headings()), f"`{units.NO_STEP_LINE}`",
+                      "`## Merged design`", f"`{jobs.design_section('<design path>', '<commit>')[1]}`",
+                      f"`{jobs.design_section('', '<commit>')[1]}`"):
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+
+    def test_the_contract_names_the_lead_of_each_kind_of_pull_request(self) -> None:
+        text = flowing(CONTRACT)
+        for kind in ("fix", "design", "plan", "step"):
+            for line in lead_lines(kind):
+                with self.subTest(kind=kind, line=line):
+                    self.assertIn(f"`{line}`", text)
+
+    def test_the_contract_states_the_scope_of_a_design_and_a_plan_branch(self) -> None:
+        text = flowing(CONTRACT)
+        for words in ("`--plan-base`", "closing keyword", "every commit", "`apps/README.md`",
+                      *(f"`{name}`" for name in epics.DESIGN_FILES),
+                      *(f"`{suffix}`" for suffix in epics.DOCUMENT_SUFFIXES)):
+            with self.subTest(words=words):
+                self.assertIn(words, text)
 
     def test_the_contract_names_each_section_of_a_fix_and_a_revise_runs_context(self) -> None:
         text = flowing(CONTRACT)

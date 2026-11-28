@@ -94,6 +94,16 @@ class ExampleTests(unittest.TestCase):
         self.assertEqual(result.problems, ())
         self.assertTrue(result.ok)
 
+    def test_the_format_file_states_the_limits_the_parser_applies(self) -> None:
+        text = " ".join(PLAN_FORMAT.read_text(encoding="utf-8").split())
+        for words in (f"1 to {plan.MAX_STEPS} steps", f"1 to {plan.MAX_TITLE_CHARS} printable characters",
+                      f"plan's title 1 to {plan.MAX_PLAN_TITLE_CHARS} characters",
+                      f"at most {plan.MAX_STEP_CHARS:,} characters", f"at most {plan.MAX_PLAN_BYTES:,} bytes",
+                      f"at most {plan.MAX_EPIC_DIRECTORY_CHARS} characters", f"At most {plan.MAX_PROBLEMS} problems",
+                      f"`{'`, `'.join(plan.RISKS[:-1])}` or `{plan.RISKS[-1]}`"):
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+
     def test_the_example_of_the_format_file_is_read_field_by_field(self) -> None:
         result = plan.parse(example_from_format_file(), epic=12)
         self.assertEqual((result.title, result.epic), ("Save searches", 12))

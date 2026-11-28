@@ -60,6 +60,28 @@ Keep the change within what the review and the instruction ask: tidy what you to
 anything more down as a follow-up. Comments under `## Comments` are context to weigh, not
 requests to answer.
 
+## On a design or plan pull request
+
+A design pull request comes from `factory/design-<epic>` and a plan pull request from
+`factory/plan-<epic>`: `branch` in `job.json` says which, and its `issue` and `epic` are the epic.
+The review is of a document that is not merged yet, so changing the document is what it asks for.
+Such a branch carries documents only, and every commit of this run is held to the rules of the
+design or plan run (`factory/AGENT_CONTRACT.md`, "What the stages of an epic must leave"):
+
+- On a design branch, change only `apps/README.md`, the app's `AGENTS.md`, `README.md`,
+  `factory.toml` and `.env.example`, and documents under `apps/<app>/docs/`, never a `PLAN.md`; on
+  a plan branch, only the epic's `PLAN.md`. Each is a regular file that is not executable. A
+  request for anything else, such as code, is answered in its thread, not carried out.
+- A commit message names the epic as `See #<epic>` at most, and never puts a closing keyword
+  before its number: merging would close the epic.
+- On a plan branch, `plan_base` in `job.json` is the head of `main`, and the finish check runs
+  `python3 scripts/check_repo.py --plan-base <plan_base>`. Run it the same way: the plan's rules of
+  a change are checked only with `--plan-base`.
+
+On a step's pull request, `context.md` starts with the step quoted under
+`# Step S<n> of epic #<epic>: <title>` instead of the issue. A request that goes beyond the step is
+answered in its thread and becomes a follow-up.
+
 ## Reply to each thread
 
 `thread_replies` holds exactly one entry for each `## Review thread <id> (<path>:<line>)` section, and never more than 100:
