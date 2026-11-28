@@ -2513,6 +2513,8 @@ class StepActionsTest(unittest.TestCase):
     def test_describe_is_one_plain_line(self):
         sync = SyncSteps(12, DIGEST, (Write("create", "S1"), Write("checklist")))
         self.assertEqual(sync.describe(), "issue #12: sync the step issues with the plan (2 writes)")
+        one = SyncSteps(12, DIGEST, (Write("checklist"),))
+        self.assertEqual(one.describe(), "issue #12: sync the step issues with the plan (1 write)")
         finish = FinishEpic(12, (compose.SummaryEntry("S1", "@someone\nTitle", 21, 40, True),))
         self.assertEqual(finish.describe(), "issue #12: post the epic's summary")
         notice = PostNotice(21, "step-changed", DIGEST)

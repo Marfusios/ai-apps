@@ -114,7 +114,8 @@ class SyncSteps:
     writes: tuple[epics.Write, ...]
 
     def describe(self) -> str:
-        return f"issue #{self.issue}: sync the step issues with the plan ({len(self.writes)} writes)"
+        count = len(self.writes)
+        return f"issue #{self.issue}: sync the step issues with the plan ({count} write{'' if count == 1 else 's'})"
 
 
 @dataclass(frozen=True)
