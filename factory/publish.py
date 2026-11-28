@@ -12,18 +12,19 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from factory import bundle_check, compose, gitops, hygiene, jobs, result, snapshot, spool
+from factory import bundle_check, compose, epics, gitops, hygiene, jobs, result, snapshot, spool
 from factory.bundle_check import Verdict
 from factory.config import Config, is_trusted
-from factory.decide import BUILDING, NEEDS_HUMAN, QUEUED, STATUS_PREFIX
+from factory.decide import BUILDING, DESIGN_STATUS, NEEDS_HUMAN, PLAN_STATUS, QUEUED, STATUS_PREFIX
 from factory.github_api import GitHub, GitHubError, GraphQLRefused
 from factory.result import MAX_THREAD_REPLIES, PULL_REQUEST_STAGES
-from factory.snapshot import Bot, Issue, branch_for
+from factory.snapshot import STAGE_KINDS, Bot, Issue, branch_for, branch_kind, work_branches
 from factory.spool import Spool, SpoolError, SpoolMissing
 
 RESULT_FILE = "result.json"
 BUNDLE_FILE = "commits.bundle"
 SETTLED_FILE = "settled.json"
+JOB_FILE = "job.json"
 THREADS_FILE = "threads.json"
 MAX_THREADS_BYTES = 1_000_000
 # The bound rests on the per-field character limits of `factory.result.validate`: a summary of 4,000, twenty
@@ -33,9 +34,14 @@ MAX_THREADS_BYTES = 1_000_000
 # added for them and 400 more for each reply's keys.
 MAX_SETTLED_CHARACTERS = 4_000 + 20 * 2_000 + 4_000 + 10 * (120 + 1_000) + 120 + 20_000 + MAX_THREAD_REPLIES * 4_000
 MAX_SETTLED_BYTES = 12 * MAX_SETTLED_CHARACTERS + 100_000 + MAX_THREAD_REPLIES * 400
-PULL_REQUEST_NOTICES = ("fix-rounds-exhausted",)  # the notices that go on the open pull request, not the issue
+# the notices that go on the open pull request, not the issue
+PULL_REQUEST_NOTICES = ("fix-rounds-exhausted", "step-changed")
+CLOSED_NOTICE = "pr-closed"
 BASE_BRANCH = "main"
-STAGE_LABEL = "stage:fix"
+STAGE_LABELS = {"fix": "stage:fix", "design": "stage:design", "plan": "stage:plan", "step": "stage:step"}
+# what a unit of each kind shows while its work goes on: the status a done run leaves
+WORKING = {"fix": BUILDING, "step": BUILDING, "design": DESIGN_STATUS, "plan": PLAN_STATUS}
+BRANCH_PULLS = {"state": "all", "per_page": "100"}  # every pull request of a design or plan branch
 NOT_FOUND = 404
 # A reset time reported more than six hours ahead is not believed: a process in the container can forge the event
 # that reports it, and this bounds how long one forgery holds the factory back.
@@ -44,7 +50,10 @@ TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 NOT_KEPT = "the work so far was not kept"
 REFUSED_PUSH = "GitHub refused the push of the checked commits"
 BRANCH_MOVED = "the work branch changed on GitHub while the run was going"
-STATUS_AFTER = {"done": BUILDING, "usage_limit": QUEUED}  # every other outcome waits for a person
+# The sentences a run comment carries when the unit's pull request or phase was over before the run was published
+# and its commits were therefore not pushed.
+DOCUMENT_ALREADY_MERGED = "the document was already merged, so the run's commits were not published"
+PULL_REQUEST_NOT_OPEN = "the pull request is no longer open, so the run's commits were not published"
 # What GitHub answers to a review request it cannot take (the person is the author, or no collaborator), and to a
 # reply whose comment or thread is gone: neither stops the publish.
 REVIEW_REQUEST_REFUSED = (422,)
@@ -175,6 +184,39 @@ def _is_for_branch(pull: object, branch: str) -> bool:
     return _is_number(pull.get("number")) and isinstance(head, dict) and head.get("ref") == branch
 
 
+def _is_merged(pull: Mapping) -> bool:
+    return pull.get("merged_at") is not None or pull.get("merged") is True
+
+
+def _is_closed(pull: Mapping) -> bool:
+    """Whether GitHub shows the pull request as closed, merged or not; an answer that says nothing is not closed."""
+    return pull.get("state") == "closed" or _is_merged(pull)
+
+
+def _kind(branch: str) -> str:
+    """The kind of unit a work branch belongs to; the request check has made sure the branch is one."""
+    found = branch_kind(branch)
+    if found is None:
+        raise SpoolError("request.json names no work branch")
+    return found[0]
+
+
+def _status_after(kind: str, outcome: str) -> str:
+    """A done run leaves its kind's working status, a usage limit waits in the queue, any other outcome needs a person."""
+    if outcome == "done":
+        return WORKING[kind]
+    return QUEUED if outcome == "usage_limit" else NEEDS_HUMAN
+
+
+@dataclass(frozen=True)
+class _MovedOn:
+    """Whether the unit a run worked for was over when the run was published: the fixed sentence that says so, or
+    empty, and for a fix or revise run the pull request as GitHub showed it."""
+
+    why: str = ""
+    pull: object = None
+
+
 @dataclass(frozen=True)
 class Publisher:
     """Shows on GitHub what finished runs came to, as the factory's bot.
@@ -202,10 +244,17 @@ class Publisher:
         leaves the job finished, so the next poll repeats the call from the stored outcome, and each write is
         skipped, or has the same effect again, when it was already made.
 
-        The stage, the round and the pull request come from the request, never from the result. A `fix_issue` run
-        opens the issue's pull request and comments on the issue. A `fix` or `revise` run works on the pull request
-        the request names: it opens and closes none, replaces its text when the result holds new text, comments on
-        it, and may be done without a commit. The issue's status label is set on the issue in every case.
+        The stage, the round, the pull request and the work branch come from the request, never from the result. A
+        `fix_issue`, `design`, `plan` or `step` run opens its own pull request, on the branch of its kind, with the
+        lead of that kind, and comments on its issue. A `fix` or `revise` run works on the pull request the request
+        names: it opens and closes none, replaces its text when the result holds new text, comments on it, and may
+        be done without a commit. The issue's status label is set on the issue in every case: the working status of
+        the branch's kind after a done run, so a fix run on a design pull request keeps `status:design`.
+
+        A run whose unit moved on before it was published pushes nothing and sets no status label: a `design` or
+        `plan` run whose branch already has a merged pull request opens no second one, and a `fix` or `revise` run
+        whose pull request GitHub no longer shows open (merged or closed) leaves it alone. Its commits are dropped,
+        and its comment says so in a fixed sentence; the epic's next poll sets its status.
 
         Commits are pushed only while the work branch on GitHub is still where the run started, or already at the
         checked head. When it is elsewhere, or GitHub refuses the push, the run is stored again as rejected, and that
@@ -216,12 +265,14 @@ class Publisher:
         """
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("now must be a timezone-aware datetime")
-        branch = branch_for(issue.number)
-        request = self._request(job_id, branch, issue.number)
+        request = self._request(job_id, issue.number)
+        branch = request["branch"]
         settled, pull_request_text = self._settled(job_id, request, issue, branch, now)
+        moved_on = self._moved_on(request, branch)
+        settled = self._without_commits(job_id, settled, moved_on.why)
         if settled.head_sha is not None:
             settled = self._push(job_id, request, branch, settled)
-        self._show(job_id, request, issue, branch, settled, pull_request_text if settled.outcome == "done" else None)
+        self._show(job_id, request, issue, settled, pull_request_text if settled.outcome == "done" else None, moved_on)
         self._close(job_id, settled)
         return settled.outcome
 
@@ -234,38 +285,60 @@ class Publisher:
         """
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("now must be a timezone-aware datetime")
-        branch = branch_for(issue.number)
-        request = self._request(job_id, branch, issue.number)
+        request = self._request(job_id, issue.number)
         _, loaded = self._stored(job_id, request["stage"])
         settled = self._store(job_id, loaded.failed_internally() if loaded is not None
                               else _Settled("crashed", 0, "", reason="internal"))
-        self._show(job_id, request, issue, branch, settled, None)
+        self._show(job_id, request, issue, settled, None, _MovedOn())
         self._close(job_id, settled)
         return settled.outcome
 
-    def post_notice(self, issue: Issue, key: str) -> None:
-        """Post the fixed notice `key`, unless GitHub now lists that notice last with no trusted comment after it.
+    def post_notice(self, issue: Issue, key: str, digest: str = "") -> None:
+        """Post the fixed notice `key`, unless it already stands in the fresh comments.
 
         The comments are read the way `decide` reads them: the issue's and, when the issue has an open pull request,
         that pull request's, listed fresh (the poll's may lag behind a notice just posted) and merged by id. A
-        trusted comment after the notice, on either side, is an answer that did not settle it, such as a second
-        `app:` line that names no app either or a `/factory retry` that failed again, and gets the notice again.
-        The notice of exhausted fix rounds goes on the open pull request, where the fix runs commented; every other
-        notice goes on the issue.
+        notice without a digest stands when GitHub lists it last with no trusted comment after it: a trusted
+        comment after it, on either side, is an answer that did not settle it, such as a second `app:` line that
+        names no app either or a `/factory retry` that failed again, and gets the notice again. A notice with a
+        digest (`step-changed`) stands when the stream holds that notice with that digest anywhere: it is said once
+        per new text of the step, whatever came after it.
+        The notices of exhausted fix rounds and of a changed step go on the open pull request, where the runs
+        commented, when there is one; every other notice goes on the issue. `pr-closed` is posted only when GitHub
+        now shows its pull request closed without a merge: a notice written after a merge would land in the next
+        phase's view.
         """
-        body = compose.notice(key)
+        body = compose.notice(key, digest=digest)
         pull = issue.pull_request
+        if key == CLOSED_NOTICE and pull is not None and not self._is_over_unmerged(pull.number):
+            return
         pull_number = pull.number if pull is not None and pull.open else None
-        found = self._stream(issue, pull_number)
-        markers_found = found.markers(self.bot)
-        last = markers_found[-1] if markers_found else None
-        if last is not None and last.data.get("kind") == "notice" and last.data.get("key") == key:
-            answered = any(comment.id > last.comment_id and comment.author != self.bot.login
-                           and is_trusted(comment.author, self.config) for comment in found.comments)
-            if not answered:
-                return
+        if self._notice_stands(self._stream(issue, pull_number), key, digest):
+            return
         target = pull_number if key in PULL_REQUEST_NOTICES and pull_number is not None else issue.number
         self.github.post(f"{self.github.repo}/issues/{target}/comments", {"body": body})
+
+    def _notice_stands(self, found: Issue, key: str, digest: str) -> bool:
+        """Whether the bot's markers in the stream already hold the notice, as `post_notice` reads them."""
+        stated = [marker for marker in found.markers(self.bot)
+                  if marker.data.get("kind") == "notice" and marker.data.get("key") == key]
+        if digest:
+            return any(marker.data.get("digest") == digest for marker in stated)
+        last = found.markers(self.bot)[-1:]
+        if not stated or last[0] != stated[-1]:
+            return False
+        return not any(comment.id > last[0].comment_id and comment.author != self.bot.login
+                       and is_trusted(comment.author, self.config) for comment in found.comments)
+
+    def _is_over_unmerged(self, number: int) -> bool:
+        """Whether GitHub now shows the pull request closed and not merged."""
+        pull = self._fresh_pull(number)
+        if not isinstance(pull, dict):
+            raise GitHubError(0, "GET /pulls did not answer with a pull request")  # never post on a guess
+        return _is_closed(pull) and not _is_merged(pull)
+
+    def _fresh_pull(self, number: int) -> object:
+        return self.github.get(f"{self.github.repo}/pulls/{number}")
 
     def hand_off(self, issue: Issue) -> None:
         """Hand the issue's pull request to a person: mark it ready, ask for their review, and say so.
@@ -321,16 +394,22 @@ class Publisher:
     def _repository(self) -> str:
         return self.github.repo.removeprefix("/repos/")
 
-    def _request(self, job_id: str, branch: str, issue_number: int) -> dict:
-        """The dispatcher's own request for the job, which must still be what it wrote, for this job and issue."""
+    def _request(self, job_id: str, issue_number: int) -> dict:
+        """The dispatcher's own request for the job, which must still be what it wrote, for this job and issue.
+
+        Its branch must be one of the issue's work branches and, for a stage that opens its own pull request, the
+        branch of that stage's kind.
+        """
         request = self.spool.request(job_id)
         problems = jobs.validate_request(request)
         if problems:
             raise SpoolError(f"request.json: {'; '.join(problems)}")
         if request["job_id"] != job_id:
             raise SpoolError("request.json is the request of another job")
-        if request["branch"] != branch:
-            raise SpoolError(f"request.json names another branch than the one of issue #{issue_number}")
+        kind = STAGE_KINDS.get(request["stage"])
+        if request["branch"] not in work_branches(issue_number) or (
+                kind is not None and request["branch"] != branch_for(issue_number, kind)):
+            raise SpoolError(f"request.json names a branch that is not the work branch of issue #{issue_number}")
         if request["stage"] in PULL_REQUEST_STAGES and request["pull_request"] == 0:
             raise SpoolError("request.json names no pull request for a stage that works on one")
         return request
@@ -401,7 +480,7 @@ class Publisher:
         texts = _texts(data)
         if data["outcome"] == "failed":
             return _Settled("failed", **timing, **texts)
-        verdict = self._check_bundle(job_id, request["base_sha"], branch)
+        verdict = self._check_bundle(job_id, request["base_sha"], branch, self._documents(job_id, request))
         kept = {"head_sha": verdict.head_sha, "commits": verdict.commits} if verdict is not None and verdict.ok else {}
         if data["outcome"] == "needs_input":
             problems = (NOT_KEPT, *verdict.problems) if verdict is not None and not verdict.ok else ()
@@ -457,7 +536,28 @@ class Publisher:
             return None
         return None if result.validate(data, stage) else data
 
-    def _check_bundle(self, job_id: str, base_sha: str, branch: str) -> Verdict | None:
+    def _documents(self, job_id: str, request: Mapping) -> bundle_check.Documents | None:
+        """What the branch is for when it is for an epic's documents: whatever the run's stage, a design or plan branch.
+
+        The kind and the epic come from the branch. A plan's rules of change are judged against the plan on `main`,
+        which the dispatcher resolved into the job's `job.json` as `plan_base` when it made the job.
+        """
+        kind, epic = branch_kind(request["branch"]) or ("", 0)
+        if kind not in epics.SCOPED_KINDS:
+            return None
+        return bundle_check.Documents(kind, request["app"], epic, self._plan_base(job_id) if kind == "plan" else "")
+
+    def _plan_base(self, job_id: str) -> str:
+        """The job's `plan_base` when it is a full commit id; else empty: a file that is missing or odd is not trusted."""
+        try:
+            record = self.spool.read_job_json(job_id, JOB_FILE)
+        except SpoolError:
+            return ""
+        found = record.get("plan_base") if record else None
+        return found if isinstance(found, str) and gitops.SHA.fullmatch(found) else ""
+
+    def _check_bundle(self, job_id: str, base_sha: str, branch: str,
+                      documents: bundle_check.Documents | None) -> Verdict | None:
         """The bundle check on a private copy of the bundle, or None when the run handed over no bundle.
 
         The check reads the file several times; on the copy, the runner cannot swap it in between. The copy is
@@ -474,7 +574,7 @@ class Publisher:
         try:
             self._write_copy(copy, data)
             return bundle_check.check(copy, workrepo=self.workrepo, base_sha=base_sha, branch=branch, job_id=job_id,
-                                      bot=self.bot, config=self.config)
+                                      bot=self.bot, config=self.config, documents=documents)
         finally:
             with contextlib.suppress(OSError):  # must not hide what the check raised; a stray copy is harmless
                 copy.unlink(missing_ok=True)
@@ -502,13 +602,15 @@ class Publisher:
 
         The trial leaves out only the pull request's link, which exists after the pull request step and is checked
         against compose's own form there. A reply cannot make compose refuse: a text it will not take is not posted.
+        The body starts with the lead of the branch's kind, which names the request's epic and step.
         """
         self._run_comment(job_id, request, branch, settled, url="")
         if settled.outcome != "done" or settled.pull_request is None:
             return None
         return {
             "title": compose.pull_request_title(settled.pull_request["title"]),
-            "body": compose.pull_request_body(settled.pull_request["body"], issue_number, settled.follow_ups),
+            "body": compose.pull_request_body(settled.pull_request["body"], issue_number, settled.follow_ups,
+                                              kind=_kind(branch), epic=request["epic"], step_id=request["step_id"]),
         }
 
     # Showing it on GitHub ------------------------------------------------------------------------------------------
@@ -555,36 +657,72 @@ class Publisher:
         self.spool.close(job_id, settled.outcome, self.clock())
         self._clean_up(job_id)
 
-    def _show(self, job_id: str, request: Mapping, issue: Issue, branch: str, settled: _Settled,
-              pull_request_text: Mapping[str, str] | None) -> None:
+    def _moved_on(self, request: Mapping, branch: str) -> _MovedOn:
+        """Whether the run's unit is over, read from GitHub now: a fix or revise run's pull request is not open any
+        more, or a design or plan run's branch already has a merged pull request."""
+        if request["stage"] in PULL_REQUEST_STAGES:
+            pull = self._fresh_pull(request["pull_request"])
+            return _MovedOn(PULL_REQUEST_NOT_OPEN if isinstance(pull, dict) and _is_closed(pull) else "", pull)
+        if _kind(branch) in epics.SCOPED_KINDS and self._has_merged_pull(branch):
+            return _MovedOn(DOCUMENT_ALREADY_MERGED)
+        return _MovedOn()
+
+    def _has_merged_pull(self, branch: str) -> bool:
+        owner = self._repository.split("/")[0]
+        listed = self.github.get(f"{self.github.repo}/pulls", {"head": f"{owner}:{branch}", **BRANCH_PULLS})
+        if not isinstance(listed, list):
+            raise GitHubError(0, "GET /pulls did not answer with a list")  # never open a second one on a guess
+        return any(_is_for_branch(pull, branch) and _is_merged(pull) for pull in listed)
+
+    def _without_commits(self, job_id: str, settled: _Settled, why: str) -> _Settled:
+        """The outcome without its commits, and saying why, when the run's unit was over; stored, so a repeat agrees.
+
+        Nothing changes for a run without commits to push, nor when an earlier call dropped them already.
+        """
+        if not why or settled.head_sha is None:
+            return settled
+        return self._store(job_id, dataclasses.replace(settled, head_sha=None, commits=0,
+                                                       problems=(*settled.problems, why)))
+
+    def _show(self, job_id: str, request: Mapping, issue: Issue, settled: _Settled,
+              pull_request_text: Mapping[str, str] | None, moved_on: _MovedOn) -> None:
         """The writes after the push, each safe to repeat; the comment comes last of those on GitHub's pull request.
 
         A fix or revise run's writes go to the pull request the request names, and its replies to review threads
         come before its comment, which is what ends the job: an interruption before it repeats every earlier write.
+        A run whose unit was over opens and changes no pull request, replies to nothing and sets no status: it only
+        comments, where the comment belongs.
         """
-        stage = request["stage"]
-        if stage in PULL_REQUEST_STAGES:
+        branch = request["branch"]
+        if request["stage"] in PULL_REQUEST_STAGES:
             number = request["pull_request"]
-            if pull_request_text is not None:
-                self._replace_text(number, pull_request_text)
-            if stage == "revise" and settled.outcome == "done":
-                self._post_replies(issue, job_id, number, settled.replies)
+            if not moved_on.why:
+                self._show_on_pull_request(job_id, request, issue, settled, pull_request_text, moved_on.pull)
             url = ""  # the comment is on that pull request already
         else:
             number = issue.number
-            url = self._pull_request(branch, pull_request_text) if pull_request_text is not None else ""
+            opens = pull_request_text is not None and not moved_on.why
+            url = self._pull_request(branch, pull_request_text) if opens else ""
         self._post_run_comment(issue, number, job_id, self._run_comment(job_id, request, branch, settled, url),
                                settled.outcome)
-        wanted = STATUS_AFTER.get(settled.outcome, NEEDS_HUMAN)
-        others = [label for label in issue.labels if label.startswith(STATUS_PREFIX) and label != wanted]
-        self.set_status(issue.number, wanted, others)
+        if not moved_on.why:
+            wanted = _status_after(_kind(branch), settled.outcome)
+            others = [label for label in issue.labels if label.startswith(STATUS_PREFIX) and label != wanted]
+            self.set_status(issue.number, wanted, others)
 
-    def _replace_text(self, number: int, text: Mapping[str, str]) -> None:
-        """Give the pull request the run's text, but only when the bot opened it, as read from GitHub now.
+    def _show_on_pull_request(self, job_id: str, request: Mapping, issue: Issue, settled: _Settled,
+                              text: Mapping[str, str] | None, pull: object) -> None:
+        number = request["pull_request"]
+        if text is not None:
+            self._replace_text(number, text, pull)
+        if request["stage"] == "revise" and settled.outcome == "done":
+            self._post_replies(issue, job_id, number, settled.replies)
+
+    def _replace_text(self, number: int, text: Mapping[str, str], pull: object) -> None:
+        """Give the pull request the run's text, but only when the bot opened it, as GitHub showed it before the push.
 
         One that another account opened keeps its text, as in `_pull_request`.
         """
-        pull = self.github.get(f"{self.github.repo}/pulls/{number}")
         if isinstance(pull, dict) and self._is_the_bots(pull):
             self.github.patch(f"{self.github.repo}/pulls/{number}", dict(text))
 
@@ -611,7 +749,8 @@ class Publisher:
                                     {**text, "head": branch, "base": BASE_BRANCH, "draft": True})
             if not (isinstance(pull, dict) and _is_number(pull.get("number"))):
                 raise GitHubError(0, "POST /pulls did not answer with a pull request number")
-        self.github.post(f"{self.github.repo}/issues/{pull['number']}/labels", {"labels": [STAGE_LABEL]})
+        self.github.post(f"{self.github.repo}/issues/{pull['number']}/labels",
+                         {"labels": [STAGE_LABELS[_kind(branch)]]})
         return self._pull_request_url(pull)
 
     def _is_the_bots(self, pull: dict) -> bool:

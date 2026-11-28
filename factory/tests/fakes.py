@@ -1,18 +1,23 @@
 """Test doubles for the GitHub client: a scripted opener and an in-memory GitHub."""
 
+import copy
 import email.message
 import io
 import itertools
 import json
 import re
 import urllib.error
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 
 from factory.github_api import GitHubError
 
 ISSUE_COMMENTS = re.compile(r"/issues/[0-9]+/comments")
-FIRST_NUMBER = 1000  # the number FakeGitHub gives the first pull request or comment it creates
+ISSUE_PATH = re.compile(r"/issues/([0-9]+)")
+ISSUE_LABELS = re.compile(r"/issues/([0-9]+)/labels")
+SUB_ISSUES = re.compile(r"/issues/[0-9]+/sub_issues")
+FIRST_NUMBER = 1000  # the number FakeGitHub gives the first pull request, comment or issue it creates
+FIRST_ISSUE_ID = 500_000  # the `id` of the first issue it creates: never the number, as on GitHub
 
 
 def message(headers: Mapping[str, str]) -> email.message.Message:
@@ -90,6 +95,16 @@ class FakeGitHub:
     `<repo>/issues/<n>/comments`, unless `responses` scripts the answer, gets the next number from FIRST_NUMBER on and
     joins every later listing of that path, whatever its params. Both are written by `user`.
 
+    Issues work the same way. A post to `<repo>/issues` creates an open issue by `user` with the next number, an `id`
+    of its own and the labels it was given (none when `drop_labels` is set, as GitHub does for a creator without
+    the right to label); it joins every later listing of `<repo>/issues` whose `labels` parameter names one of its
+    labels and whose `state` parameter, when there is one, is its state. A post to `<repo>/issues/<n>/sub_issues`
+    attaches the issue with the `sub_issue_id` it is given (one it created, or one found with that `id` in
+    `answers`) to that listing, and answers 422 for an issue that is attached already, as GitHub is believed to. A
+    post to `<repo>/issues/<n>/labels` labels an issue it created. A patch of `<repo>/issues/<n>` changes the fields
+    of an issue it created or of a dict in `answers` with that number, in place; `issue(number)` returns the current
+    fields of either.
+
     `graphql_answers` is consumed in order by `graphql`: a dict is returned, an exception is raised, and running out
     fails the test; `graphql_calls` records each `(query, variables)`. `downloads` maps a path to the text
     `download_text` returns the last `limit` characters of; a path not in it raises GitHubError(404).
@@ -109,8 +124,12 @@ class FakeGitHub:
         self.graphql_answers: list[dict | Exception] = []
         self.graphql_calls: list[tuple[str, Mapping[str, object]]] = []
         self.downloads: dict[str, str] = {}
+        self.drop_labels = False
         self._created: dict[str, list[dict]] = {}
         self._numbers = itertools.count(FIRST_NUMBER)
+        self._issues: dict[int, dict] = {}
+        self._attached: dict[str, list[int]] = {}
+        self._issue_ids = itertools.count(FIRST_ISSUE_ID)
 
     @property
     def repo(self) -> str:
@@ -121,8 +140,12 @@ class FakeGitHub:
         key = (path, tuple(sorted((params or {}).items())))
         if key in self.raises:
             raise self.raises[key]
+        single = self._issue_of(path)
+        if single is not None and key not in self.answers:
+            return copy.deepcopy(single)
         created = [dict(item) for item in self._created.get(path, [])]
-        if key not in self.answers and not created:
+        created += self._listed_issues(path, params or {})
+        if key not in self.answers and not created and not self._is_issue_listing(path):
             raise AssertionError(f"unexpected GET {key}")
         answer = self.answers.get(key, [])
         return [*answer, *created] if created else answer
@@ -165,6 +188,13 @@ class FakeGitHub:
         text = self.downloads[path]
         return text[max(0, len(text) - limit):]
 
+    def issue(self, number: int) -> dict:
+        """The current fields of an issue this fake created or was given in `answers`; fails the test without one."""
+        found = self._find_issue(lambda item: item.get("number") == number)
+        if found is None:
+            raise AssertionError(f"no issue #{number}")
+        return copy.deepcopy(found)
+
     def posted(self, path: str) -> Mapping:
         """The body of the last post to `path`; fails the test when there was none."""
         for method, called, body in reversed(self.calls):
@@ -189,7 +219,88 @@ class FakeGitHub:
                 "id": next(self._numbers), "user": dict(self.user), "created_at": "2026-01-01T00:00:00Z",
                 "body": body.get("body"),
             })
+        return self._write_issue(method, path, body)
+
+    def _write_issue(self, method: str, path: str, body: Mapping) -> object:
+        tail = path[len(self.repo):] if path.startswith(self.repo) else ""
+        if method == "POST" and tail == "/issues":
+            return self._create_issue(body)
+        if method == "POST" and SUB_ISSUES.fullmatch(tail):
+            return self._attach(path, body.get("sub_issue_id"))
+        labelled = ISSUE_LABELS.fullmatch(tail)
+        if method == "POST" and labelled:
+            return self._label(int(labelled[1]), body.get("labels", []))
+        patched = ISSUE_PATH.fullmatch(tail)
+        if method == "PATCH" and patched:
+            found = self._find_issue(lambda item: item.get("number") == int(patched[1]))
+            if found is not None:
+                found.update(body)
+                return copy.deepcopy(found)
         return {}
+
+    def _create_issue(self, body: Mapping) -> dict:
+        number = next(self._numbers)
+        labels = [] if self.drop_labels else [{"name": name} for name in body.get("labels", [])]
+        issue = {
+            "number": number, "id": next(self._issue_ids), "title": body.get("title"), "body": body.get("body"),
+            "state": "open", "state_reason": None, "user": dict(self.user), "labels": labels,
+            "created_at": "2026-01-01T00:00:00Z",
+        }
+        self._issues[number] = issue
+        return copy.deepcopy(issue)
+
+    def _label(self, number: int, names: list) -> object:
+        issue = self._issues.get(number)
+        if issue is None:
+            return {}
+        for name in names:
+            if name not in [label["name"] for label in issue["labels"]]:
+                issue["labels"].append({"name": name})
+        return copy.deepcopy(issue["labels"])
+
+    def _attach(self, path: str, issue_id: object) -> dict:
+        found = self._find_issue(lambda item: item.get("id") == issue_id)
+        if found is None:
+            raise GitHubError(404, f"POST {path} names no issue")
+        attached = self._attached.setdefault(path, [])
+        if issue_id in attached:
+            raise GitHubError(422, f"POST {path}: the issue is attached already")
+        attached.append(issue_id)
+        return copy.deepcopy(found)
+
+    def _find_issue(self, wanted: Callable[[dict], bool]) -> dict | None:
+        """The live dict of the first issue `wanted` accepts: the created ones first, then those inside `answers`."""
+        for item in (*self._issues.values(), *self._scripted_issues()):
+            if wanted(item):
+                return item
+        return None
+
+    def _scripted_issues(self) -> Iterator[dict]:
+        """The dicts in `answers` and `pages` that look like issues: those with a number and an id."""
+        scripted = [*self.answers.values(), *(page for pages in self.pages.values() for page in pages)]
+        for value in scripted:
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, dict) and "number" in item and "id" in item:
+                    yield item
+
+    def _issue_of(self, path: str) -> dict | None:
+        found = ISSUE_PATH.fullmatch(path[len(self.repo):]) if path.startswith(self.repo) else None
+        return self._issues.get(int(found[1])) if found else None
+
+    def _is_issue_listing(self, path: str) -> bool:
+        return (path == f"{self.repo}/issues" and bool(self._issues)) or path in self._attached
+
+    def _listed_issues(self, path: str, params: Mapping[str, str]) -> list[dict]:
+        if path in self._attached:
+            found = (self._find_issue(lambda item, wanted=issue_id: item.get("id") == wanted)
+                     for issue_id in self._attached[path])
+            return [copy.deepcopy(item) for item in found if item is not None]
+        if path != f"{self.repo}/issues" or "labels" not in params:
+            return []
+        wanted = set(params["labels"].split(","))
+        state = params.get("state", "all")
+        return [copy.deepcopy(issue) for issue in self._issues.values()
+                if wanted & {label["name"] for label in issue["labels"]} and state in ("all", issue["state"])]
 
     def _create(self, path: str, item: dict) -> dict:
         self._created.setdefault(path, []).append(item)
