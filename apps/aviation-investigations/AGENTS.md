@@ -26,8 +26,9 @@ older name `aviation-casebook`). For anything beyond this file read `README.md` 
     nothing about cases.
   - `web/src/features/case/CopyReference.tsx` is the copy action (button, status line, and the
     text to copy by hand after a failure). The page gives its label, its messages and a
-    `reference` callback returning `{ text }` or `{ notReady }`; the case page uses it, and
-    Compare is planned to (epic #14, step S3).
+    `reference` callback returning `{ text }` or `{ notReady }`; the case page ("Copy reference")
+    and Compare ("Copy references", in the tray's order, refusing while a case is not loaded)
+    use it.
 - `worker/`: command-line jobs (`worker/cli.ts`): ingestion, index building, the importer. Imports `shared/` and `server/`.
 - `scripts/`: operator and build scripts (fixtures, compose, release, provisioning). Imports the four above.
 - `evals/`: retrieval and ranking evaluations. Imports `shared/`, `server/`, `worker/`, and in places `scripts/`.

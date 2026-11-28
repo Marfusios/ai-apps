@@ -1104,7 +1104,9 @@ Pages (UI_DESIGN §3–§7): Home ("Clear sky"), Explore (keyword search with fa
 counts, the case drawer and the compare tray), the full case page ("+ Compare",
 "Print for class", and "Copy reference", which copies the case reference as plain
 text for lesson material and, when the browser refuses the clipboard, shows the text
-to copy by hand) and Compare (flight strips with NTSB columns, "Same in all", sort and Print for class), the AI
+to copy by hand) and Compare (flight strips with NTSB columns, "Same in all", sort, Print for class,
+"Copy link", and "Copy references", which copies every compared case's reference in the tray's order
+once all of them have loaded), the AI
 evidence search (`/ai/:id`), AI briefs that exist (`/briefs/:id`; the interface starts
 none), the admin page for admin accounts (`/admin`), plus About and Privacy. View state is in the URL: the search
 keys of `SearchRequest` (`q`, `mentionedIn`, the facet names, `yearFrom`, `yearTo`,

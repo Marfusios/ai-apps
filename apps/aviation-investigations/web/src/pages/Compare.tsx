@@ -13,7 +13,7 @@ import { EVIDENCE_WORDS, GlyphMark } from '../components/EvidenceGlyph';
 import { FlightProfile } from '../components/FlightProfile';
 import { StatusBadge } from '../components/StatusBadge';
 import { cx } from '../lib/cx';
-import { formatDate, numberWord } from '../lib/format';
+import { formatDate, numberWord, plural } from '../lib/format';
 import {
   CAUTION_SHORT,
   aircraftName,
@@ -27,6 +27,8 @@ import {
   placeShort,
   profileSteps,
 } from '../features/case/display';
+import { CopyReference, type ReferenceResult } from '../features/case/CopyReference';
+import { caseReferences } from '../features/case/reference';
 import { briefStepQuery, caseContextQuery } from '../features/brief/api';
 import { UnconfirmedTag } from '../features/brief/CaseCard';
 import { evidenceAttribution } from '../features/brief/display';
@@ -437,6 +439,22 @@ export function sameInAll(details: readonly CaseDetail[]): string[] {
 }
 
 /**
+ * The compared cases' references in tray order, or why they cannot be copied yet (epic #14): the
+ * first reason that applies, counting only the cases it names. Nothing is copied until every
+ * case has loaded, so a handout never silently misses a case.
+ */
+function compareReferences(queries: readonly UseQueryResult<CaseDetail>[], origin: string): ReferenceResult {
+  const notFound = queries.filter((q) => q.isError && isNotFound(q.error)).length;
+  if (notFound > 0) return { notReady: `Not copied: ${plural(notFound, 'case')} cannot be found. Remove them from compare, then copy again.` };
+  const failed = queries.filter((q) => q.isError).length;
+  if (failed > 0) return { notReady: `Not copied: ${plural(failed, 'case')} did not load. Try again on the strip, then copy again.` };
+  const details = queries.map((q) => q.data).filter((d): d is CaseDetail => d !== undefined);
+  const loading = queries.length - details.length;
+  if (loading > 0) return { notReady: `Not copied: ${plural(loading, 'case')} ${loading === 1 ? 'has' : 'have'} not loaded yet.` };
+  return { text: caseReferences(details, origin) };
+}
+
+/**
  * Compare (UI_DESIGN §4.6): up to four cases as flight strips. Fields line up down the
  * page; values identical in all collapse into one line. NTSB columns only, unless the
  * page is opened from the viewer's own live brief (`brief`, `step`): then the cases that
@@ -578,6 +596,12 @@ export function Compare() {
             <span role="status" className="sr-only">
               {copied === 'copied' ? 'Link copied' : copied === 'failed' ? 'Copy failed; use the address bar.' : ''}
             </span>
+            <CopyReference
+              label="Copy references"
+              copiedMessage="References copied."
+              failedMessage="Copy did not work. Select the references below and copy them."
+              reference={() => compareReferences(queries, window.location.origin)}
+            />
           </div>
         )}
       </div>

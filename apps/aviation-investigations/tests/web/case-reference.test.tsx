@@ -1,17 +1,18 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { delay, http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CopyReference } from '../../web/src/features/case/CopyReference';
-import { caseReference } from '../../web/src/features/case/reference';
+import { caseReference, caseReferences } from '../../web/src/features/case/reference';
 import { mockCorpus } from '../../web/src/mocks/handlers';
 import { renderApp, setupMockApi } from './render-app';
 
 /**
- * "Copy reference" on the case page (epic #14, docs/epics/14-copy-a-case-reference-for-lesson/DESIGN.md).
+ * "Copy reference" on the case page and "Copy references" on Compare (epic #14, docs/epics/14-copy-a-case-reference-for-lesson/DESIGN.md).
  * The clipboard is a `vi.fn` set with `Object.defineProperty`, as tests/web/admin-imports.test.tsx
  * does; MSW answers every request.
  */
 
-setupMockApi();
+const server = setupMockApi();
 
 const COPIED = 'Reference copied.';
 const FAILED = 'Copy did not work. Select the reference below and copy it.';
@@ -28,10 +29,14 @@ afterEach(() => {
   stubClipboard(null);
 });
 
-function expectedReference(ntsbNo: string): string {
+function fixtureCase(ntsbNo: string) {
   const detail = mockCorpus.cases[ntsbNo];
   if (!detail) throw new Error(`fixture case ${ntsbNo} is missing from the mock corpus`);
-  return caseReference(detail, window.location.origin);
+  return detail;
+}
+
+function expectedReference(ntsbNo: string): string {
+  return caseReference(fixtureCase(ntsbNo), window.location.origin);
 }
 
 async function openCase(path = '/cases/DFW08TA066') {
@@ -163,6 +168,160 @@ describe('CopyReference', () => {
     );
     await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Copy references' })));
     expect(screen.getByRole('status').textContent).toBe('Not copied: 1 case has not loaded yet.');
+    expect(writeText).not.toHaveBeenCalled();
+  });
+});
+
+const COMPARE_COPIED = 'References copied.';
+const COMPARE_FAILED = 'Copy did not work. Select the references below and copy them.';
+/** A valid NTSB number that the mock corpus does not hold, so the mock API answers 404. */
+const UNKNOWN_CASE = 'XXX99XX999';
+
+function expectedReferences(...ntsbNos: string[]): string {
+  return caseReferences(ntsbNos.map(fixtureCase), window.location.origin);
+}
+
+/** The case API never answers for these cases, so their strips stay loading. */
+function neverLoad(...ntsbNos: string[]) {
+  server.use(...ntsbNos.map((n) => http.get(`*/api/cases/${n}`, () => delay('infinite'))));
+}
+
+/** The case API answers 500 for these cases, so their strips show "This case didn’t load.". */
+function failToLoad(...ntsbNos: string[]) {
+  server.use(...ntsbNos.map((n) => http.get(`*/api/cases/${n}`, () => HttpResponse.json({ error: 'internal', message: 'Broken.' }, { status: 500 }))));
+}
+
+/** Waits until the strip of each case shows its loaded record (a pending strip is not kept in print). */
+async function stripsLoaded(...ntsbNos: string[]) {
+  for (const n of ntsbNos) {
+    await waitFor(() => expect(screen.getByRole('article', { name: new RegExp(`^${n},`) }).getAttribute('data-print')).toBe('keep'));
+  }
+}
+
+/** Waits for the strips of failed cases; a server error is retried once, about a second later. */
+async function stripsFailed(count: number) {
+  await waitFor(() => expect(screen.getAllByText(/This case didn’t load\./)).toHaveLength(count), { timeout: 3000 });
+}
+
+async function openCompare(path: string) {
+  renderApp(path);
+  const button = await screen.findByRole('button', { name: 'Copy references' }, { timeout: 5000 });
+  const status = within(button.parentElement as HTMLElement).getByRole('status');
+  return { button, status };
+}
+
+describe('Copy references on Compare', () => {
+  it('sits after "Copy link" in the tools, inside an element that does not print', async () => {
+    const { button, status } = await openCompare('/compare?cases=SEA08LA057,DFW08TA066');
+    const tools = screen.getByRole('button', { name: 'Copy link' }).closest('[data-print="hide"]') as HTMLElement;
+    const buttons = within(tools).getAllByRole('button').map((b) => b.textContent);
+    expect(buttons.indexOf('Copy references')).toBe(buttons.indexOf('Copy link') + 1);
+    expect(button.closest('[data-print="hide"]')).not.toBeNull();
+    expect(status.closest('[data-print="hide"]')).not.toBeNull();
+  });
+
+  it('copies the references of the compared cases in the tray order at the page origin and announces it', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    stubClipboard(writeText);
+    const { button, status } = await openCompare('/compare?cases=SEA08LA057,DFW08TA066');
+    await stripsLoaded('SEA08LA057', 'DFW08TA066');
+    fireEvent.click(button);
+    await waitFor(() => expect(status.textContent).toBe(COMPARE_COPIED));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const text = writeText.mock.calls[0]?.[0] as string;
+    expect(text).toBe(`${expectedReference('SEA08LA057')}\n\n${expectedReference('DFW08TA066')}`);
+    expect(text).toContain(`${window.location.origin}/cases/SEA08LA057\n`);
+  });
+
+  it('keeps the tray order from the URL after the strips are sorted by date', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    stubClipboard(writeText);
+    const { button, status } = await openCompare('/compare?cases=DFW08TA066,SEA08LA057');
+    await stripsLoaded('DFW08TA066', 'SEA08LA057');
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'date' } });
+    const strips = screen.getAllByRole('article').map((a) => a.getAttribute('aria-label')?.split(',')[0]);
+    expect(strips.indexOf('SEA08LA057')).toBeLessThan(strips.indexOf('DFW08TA066'));
+    fireEvent.click(button);
+    await waitFor(() => expect(status.textContent).toBe(COMPARE_COPIED));
+    expect(writeText).toHaveBeenCalledWith(expectedReferences('DFW08TA066', 'SEA08LA057'));
+  });
+
+  it('on a refused write announces the failure and shows all the references to copy by hand', async () => {
+    stubClipboard(vi.fn().mockRejectedValue(new Error('denied')));
+    const { button, status } = await openCompare('/compare?cases=SEA08LA057,DFW08TA066');
+    await stripsLoaded('SEA08LA057', 'DFW08TA066');
+    fireEvent.click(button);
+    await waitFor(() => expect(status.textContent).toBe(COMPARE_FAILED));
+    const box = screen.getByRole('textbox', { name: 'Reference text' }) as HTMLTextAreaElement;
+    expect(box.value).toBe(expectedReferences('SEA08LA057', 'DFW08TA066'));
+  });
+
+  it('writes nothing while a compared case has not loaded, then copies all once it has', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    stubClipboard(writeText);
+    let answer: () => void = () => {};
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    server.use(
+      http.get('*/api/cases/DFW08TA066', async () => {
+        await answered;
+        return HttpResponse.json(fixtureCase('DFW08TA066'));
+      }),
+    );
+    const { button, status } = await openCompare('/compare?cases=SEA08LA057,DFW08TA066');
+    await stripsLoaded('SEA08LA057');
+    await act(async () => fireEvent.click(button));
+    expect(status.textContent).toBe('Not copied: 1 case has not loaded yet.');
+    expect(writeText).not.toHaveBeenCalled();
+
+    answer();
+    await stripsLoaded('DFW08TA066');
+    fireEvent.click(button);
+    await waitFor(() => expect(status.textContent).toBe(COMPARE_COPIED));
+    expect(writeText).toHaveBeenCalledWith(expectedReferences('SEA08LA057', 'DFW08TA066'));
+  });
+
+  it('counts every case still loading, with the noun from plural', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    stubClipboard(writeText);
+    neverLoad('SEA08LA057', 'DFW08TA066');
+    const { button, status } = await openCompare('/compare?cases=SEA08LA057,DFW08TA066');
+    await act(async () => fireEvent.click(button));
+    expect(status.textContent).toBe('Not copied: 2 cases have not loaded yet.');
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it('names the cases that cannot be found first, counting only those', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    stubClipboard(writeText);
+    neverLoad('SEA08LA057', 'DFW08TA066');
+    const { button, status } = await openCompare(`/compare?cases=${UNKNOWN_CASE},SEA08LA057,DFW08TA066`);
+    await screen.findByText('No investigation has that number.');
+    await act(async () => fireEvent.click(button));
+    expect(status.textContent).toBe('Not copied: 1 case cannot be found. Remove them from compare, then copy again.');
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it('names cases that cannot be found before cases that did not load', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    stubClipboard(writeText);
+    failToLoad('SEA08LA057', 'DFW08TA066');
+    const { button, status } = await openCompare(`/compare?cases=SEA08LA057,${UNKNOWN_CASE},DFW08TA066`);
+    await screen.findByText('No investigation has that number.');
+    await stripsFailed(2);
+    await act(async () => fireEvent.click(button));
+    expect(status.textContent).toBe('Not copied: 1 case cannot be found. Remove them from compare, then copy again.');
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it('names cases that did not load before cases still loading, counting only those', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    stubClipboard(writeText);
+    failToLoad('SEA08LA057', 'DFW08TA066');
+    neverLoad('MIA08LA156');
+    const { button, status } = await openCompare('/compare?cases=SEA08LA057,MIA08LA156,DFW08TA066');
+    await stripsFailed(2);
+    await act(async () => fireEvent.click(button));
+    expect(status.textContent).toBe('Not copied: 2 cases did not load. Try again on the strip, then copy again.');
     expect(writeText).not.toHaveBeenCalled();
   });
 });
