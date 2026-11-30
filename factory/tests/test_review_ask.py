@@ -155,14 +155,24 @@ class ChangeTests(RepositoryCase):
 
     def test_a_text_file_is_not_taken_for_a_binary_one_whose_name_reads_the_same(self) -> None:
         # Two names that are no UTF-8 and differ in one byte: both are shown with the replacement character.
-        entries = (f"100644 blob {self.repo.blob('text here\n')}\t".encode() + b"\xff.txt\0"
-                   + f"100644 blob {self.repo.blob(b'\x89PNG\x00\x01')}\t".encode() + b"\xfe.txt\0")
+        text, binary = self.repo.blob("text here\n"), self.repo.blob(b"\x89PNG\x00\x01")
+        entries = f"100644 blob {text}\t".encode() + b"\xff.txt\0" + f"100644 blob {binary}\t".encode() + b"\xfe.txt\0"
         files = layout(BASE_FILES)
         files["apps"]["shop"]["odd"] = Tree(self.repo.git("mktree", "-z", input=entries))
         found = self.sections(self.repo.commit_tree(self.repo.tree(files), [self.base]))
-        shown = json.dumps("apps/shop/odd/�.txt", ensure_ascii=False)
+        shown = json.dumps(f"apps/shop/odd/{chr(0xFFFD)}.txt", ensure_ascii=False)
         self.assertEqual(found[f"added file {shown}, with line numbers"], "1| text here")
         self.assertEqual(found[f"change to {shown}"], "A binary file, added; its content is not shown.")
+
+    def test_a_link_with_a_binary_target_does_not_hide_the_text_that_replaces_it(self) -> None:
+        # No file system holds such a link, but a tree can: its target has a NUL byte, so git calls the path binary.
+        base = self.repo.commit({"apps/shop/entry": b"src\x00cart.py"}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": "print('entry')\n"})
+        self.assertEqual(self.sections(head, base=base)['change to "apps/shop/entry"'],
+                         "A regular file now, given whole with line numbers:\n1| print('entry')")
+        large = self.repo.commit({"apps/shop/entry": "x = 1\n" * 100})
+        with mock.patch.object(ask, "MAX_CHANGE", 300), self.assertRaises(ask.NoAnswer):
+            self.gather(large, base=base)  # too large to read, and git's word says nothing of the new side here
 
     def test_a_link_that_is_now_a_file_too_large_to_read_gets_no_review(self) -> None:
         base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})

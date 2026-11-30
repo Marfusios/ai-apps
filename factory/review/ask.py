@@ -276,6 +276,18 @@ def _unshown(change: Change, repo: Path) -> str | None:
     return None
 
 
+def _binary_means_the_new_side(repo: Path, change: Change) -> bool:
+    """Whether git's "binary" for a path that was no regular file can only be about its new content.
+
+    It is when there was nothing before, or a submodule, which git compares as a line of text. A link's target is
+    compared as it is, and a tree can hold one with a NUL byte: then git's word says nothing of the new side.
+    """
+    if change.old_mode != LINK_MODE:
+        return True
+    target = _blob(repo, change.old, MAX_LINK_BYTES)
+    return target is not None and not _is_binary(target)
+
+
 def _show(repo: Path, change: Change, new_binary: frozenset[bytes]) -> _Shown:
     path = _quoted(change.path)
     if change.status == "D":
@@ -294,7 +306,7 @@ def _show(repo: Path, change: Change, new_binary: frozenset[bytes]) -> _Shown:
         return _Shown(f"change to {path}", mode + hunks, context=True, whole=None if data is None else _decoded(data))
     # No diff of text can be given, so the new content is the change: it is given whole unless it is binary.
     binary = _Shown(f"change to {path}", f"A binary file, {HAPPENED[change.status]}; its content is not shown.")
-    if not was_file and change.raw in new_binary:  # known from git alone, so a large image is never read for it
+    if not was_file and change.raw in new_binary and _binary_means_the_new_side(repo, change):
         return binary
     data = _blob(repo, change.new, MAX_CHANGE)
     if data is None and was_file:  # git gave no hunk, so one side is binary; this one is too large to say which
