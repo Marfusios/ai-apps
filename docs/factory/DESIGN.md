@@ -756,9 +756,9 @@ the request holds what a review needs, in sections:
 - the standards as they are at the base commit: `AGENTS.md`, `docs/engineering.md`, the
   `AGENTS.md` of each app with a changed file under `apps/<app>/`, and for a document
   `factory/PLAN_FORMAT.md`;
-- the designs and plans of those apps at the base commit, an epic the change touches first
-  and then the newest, so that a step is read against its plan and a plan against its
-  design. A change under `packages/` alone brings no app's standards or documents with it,
+- the designs and plans of those apps at the base commit, the epics the change touches first,
+  whichever app they are in, and then each app's others from the newest, so that a step is
+  read against its plan and a plan against its design. A change under `packages/` alone brings no app's standards or documents with it,
   unlike the app checks, which run every app for it;
 - the change: every added file whole, every modified file as a diff, and every deleted file
   by its name;

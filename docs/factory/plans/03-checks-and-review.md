@@ -357,6 +357,7 @@ here. The other differences that matter:
   counted as 100,000 input tokens, and was answered in two minutes. In five rounds the reviews
   found twenty-two things. All but one held against the code and were fixed in that pull request;
   the one rested on a sentence of the host guide that was wrong, and the sentence was corrected.
+  The sixth review passed, with four minor points that the next pull request fixed.
 - **GitHub client.** A redirect to a malformed location is refused, a rate limit on the first
   request of a download raises `RateLimited`, and a GraphQL answer that reports errors raises
   `GraphQLRefused`, which tells an object that does not exist from other refusals.

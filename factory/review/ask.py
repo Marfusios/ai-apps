@@ -197,9 +197,10 @@ def _is_binary(data: bytes) -> bool:
 
 
 def _binary_paths(repo: Path, merge_base: str, head: str) -> frozenset[str]:
-    """The changed paths git takes for binary on either side; for an added file that is its own content.
+    """The changed paths git takes for binary on either side.
 
-    It is asked of git so that a large binary file, such as an image, is never read to find it out.
+    For an added file, and for one that was a link or a submodule before, that is the new content's own nature. It
+    is asked of git so that a large binary file, such as an image, is never read to find it out.
     """
     counts = _git(repo, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", merge_base, head,
                   max_output=MAX_LISTING_BYTES)
@@ -272,7 +273,7 @@ def _unshown(change: Change, repo: Path) -> str | None:
     return None
 
 
-def _show(repo: Path, change: Change, added_binary: frozenset[str]) -> _Shown:
+def _show(repo: Path, change: Change, new_binary: frozenset[str]) -> _Shown:
     path = _quoted(change.path)
     if change.status == "D":
         return _Shown(f"deleted file {path}", "The file was removed.")
@@ -290,7 +291,7 @@ def _show(repo: Path, change: Change, added_binary: frozenset[str]) -> _Shown:
         return _Shown(f"change to {path}", mode + hunks, context=True, whole=None if data is None else _decoded(data))
     # No diff of text can be given, so the new content is the change: it is given whole unless it is binary.
     binary = _Shown(f"change to {path}", f"A binary file, {HAPPENED[change.status]}; its content is not shown.")
-    if change.status == "A" and change.path in added_binary:
+    if not was_file and change.path in new_binary:  # known from git alone, so a large image is never read for it
         return binary
     data = _blob(repo, change.new, MAX_CHANGE)
     if data is None and was_file:  # git gave no hunk, so one side is binary; this one is too large to say which
@@ -312,20 +313,23 @@ def _apps(paths: Sequence[str]) -> list[str]:
 
 
 def _epic_documents(repo: Path, base: str, apps: Sequence[str], paths: Sequence[str]) -> list[str]:
-    """The designs and plans of the touched apps at the base: an epic the change touches first, then the newest."""
-    found = []
-    for app in apps:
+    """The designs and plans of the touched apps at the base.
+
+    The epics the change touches come first, whichever app they are in; then each app's other epics, the newest
+    first. The order matters because the documents share one limit of size.
+    """
+    epics = []  # (untouched, the app's place, minus the epic's number, the epic's directory)
+    for place, app in enumerate(apps):
         root = f"apps/{app}/docs/epics"
-        epics = [name for kind, name in gitops.list_directory(repo, base, root) or ()
-                 if kind == "tree" and EPIC_DIRECTORY.fullmatch(name)]
-
-        def order(name: str, root: str = root) -> tuple[bool, int]:
-            untouched = not any(path.startswith(f"{root}/{name}/") for path in paths)
-            return untouched, -int(EPIC_DIRECTORY.fullmatch(name).group(1))
-
-        for epic in sorted(epics, key=order):
-            files = {name for kind, name in gitops.list_directory(repo, base, f"{root}/{epic}") or () if kind == "blob"}
-            found += [f"{root}/{epic}/{name}" for name in EPIC_DOCUMENTS if name in files]
+        for kind, name in gitops.list_directory(repo, base, root) or ():
+            number = EPIC_DIRECTORY.fullmatch(name) if kind == "tree" else None
+            if number is not None:
+                untouched = not any(path.startswith(f"{root}/{name}/") for path in paths)
+                epics.append((untouched, place, -int(number.group(1)), f"{root}/{name}"))
+    found = []
+    for *_, directory in sorted(epics):
+        files = {name for kind, name in gitops.list_directory(repo, base, directory) or () if kind == "blob"}
+        found += [f"{directory}/{name}" for name in EPIC_DOCUMENTS if name in files]
     return found
 
 
@@ -419,10 +423,10 @@ def _add_whole_files(sections: _Sections, shown: Sequence[tuple[Change, _Shown]]
 
 
 def _shown_changes(repo: Path, changes: Sequence[Change],
-                   added_binary: frozenset[str]) -> Iterator[tuple[Change, _Shown]]:
+                   new_binary: frozenset[str]) -> Iterator[tuple[Change, _Shown]]:
     used = 0
     for change in changes:
-        given = _show(repo, change, added_binary)
+        given = _show(repo, change, new_binary)
         used += len(given.body)
         if used > MAX_CHANGE:
             raise _too_large()
@@ -622,11 +626,12 @@ def send(body: Mapping, key: str, *, opener: Callable = DEFAULT_OPENER,
             raise NoAnswer(f"the request did not get through ({type(error).__name__})") from None
         if reply.status == 200:
             break
+        if reply.status not in RETRIED or attempt == ATTEMPTS:
+            raise NoAnswer(_reason(reply, key))
         wait = _wait(reply.retry_after)
-        if reply.status in RETRIED and attempt < ATTEMPTS and deadline - clock() - wait >= MIN_ATTEMPT_SECONDS:
-            sleep(wait)
-            continue
-        raise NoAnswer(_reason(reply, key))
+        if deadline - clock() - wait < MIN_ATTEMPT_SECONDS:  # the body was not read, so the status is all there is
+            raise NoAnswer(f"{_reason(reply, key)}; too little of the model's time was left to ask again")
+        sleep(wait)
     if len(reply.body) > MAX_RESPONSE_BYTES:
         raise NoAnswer("the response is too long")
     try:

@@ -146,6 +146,13 @@ class ChangeTests(RepositoryCase):
                          "it is not shown.")
         self.assertEqual(found['change to "apps/shop/new.png"'], "A binary file, added; its content is not shown.")
 
+    def test_a_link_that_is_a_large_binary_file_now_is_named_and_does_not_stop_the_review(self) -> None:
+        base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": b"\x89PNG\x00" + b"\x01" * 2000})
+        with mock.patch.object(ask, "MAX_CHANGE", 1000):
+            found = self.sections(head, base=base)
+        self.assertEqual(found['change to "apps/shop/entry"'], "A binary file, changed; its content is not shown.")
+
     def test_a_link_that_is_now_a_file_too_large_to_read_gets_no_review(self) -> None:
         base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})
         head = self.repo.commit({"apps/shop/entry": "x = 1\n" * 100})
@@ -404,6 +411,13 @@ class EpicDocumentTests(RepositoryCase):
                          ["2-old/DESIGN.md", "2-old/PLAN.md", "10-new/DESIGN.md", "5-mid/PLAN.md", "1-first/PLAN.md"])
         self.assertEqual(found[f"epic document at the base commit: {self.EPICS}/2-old/PLAN.md"], "old plan")
 
+    def test_an_epic_the_change_touches_comes_before_the_documents_of_any_other_app(self) -> None:
+        head = self.repo.commit({f"{self.EPICS}/2-old/PLAN.md": "old plan, changed\n", "apps/other/src/x.py": "x = 1\n"})
+        prefix = "epic document at the base commit: "
+        titles = [title.removeprefix(prefix) for title in self.sections(head) if title.startswith(prefix)]
+        self.assertEqual(titles[:4], [f"{self.EPICS}/2-old/DESIGN.md", f"{self.EPICS}/2-old/PLAN.md",
+                                      "apps/other/docs/epics/7-else/PLAN.md", f"{self.EPICS}/10-new/DESIGN.md"])
+
     def test_from_the_first_epic_document_that_does_not_fit_the_rest_are_left_out_and_named(self) -> None:
         with mock.patch.object(ask, "MAX_EPIC_DOCUMENTS", 22):  # the last, two characters long, would still fit
             found = self.sections(self.repo.commit(DOUBLED))
@@ -617,6 +631,7 @@ class SendTests(unittest.TestCase):
         opener = FakeOpener([("POST", "/v1/responses", 504, {}, api_error("timeout", "slow"))])
         answer, limits = self.timed_send(opener, [late])
         self.assertIsInstance(answer, ask.NoAnswer)
+        self.assertEqual(str(answer), "HTTP 504; too little of the model's time was left to ask again")
         self.assertEqual(len(limits), 1)
         self.assertEqual(self.waits, [])
 
