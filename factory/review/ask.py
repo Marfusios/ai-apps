@@ -30,6 +30,9 @@ from factory.github_api import NoRedirect
 API_URL = "https://api.openai.com/v1/responses"
 TIMEOUT_SECONDS = 600  # one answer may take minutes of reasoning; past this the other model is asked
 ATTEMPTS = 2  # per model: a busy or broken server is asked once more
+# All attempts with one model. The workflow's step must leave room for two models: a test holds the two together.
+MODEL_SECONDS = 660
+MIN_ATTEMPT_SECONDS = 60  # a second attempt with less time than this is not worth making
 RETRIED = frozenset({429, 500, 502, 503, 504})
 RETRY_SECONDS = 10
 MAX_RETRY_SECONDS = 60
@@ -540,19 +543,25 @@ def _wait(headers: object) -> float:
 
 
 def send(body: Mapping, key: str, *, opener: Callable = DEFAULT_OPENER,
-         sleep: Callable[[float], None] = time.sleep) -> object:
-    """Post the request and return the decoded response. A redirect is never followed, so the key stays with the API."""
+         sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> object:
+    """Post the request and return the decoded response. A redirect is never followed, so the key stays with the API.
+
+    Every attempt together takes at most MODEL_SECONDS, so that one model's slow failures leave the next model its
+    own time: a second attempt is made only while enough of that time is left, and may take no more than what is.
+    """
     data = json.dumps(body).encode("utf-8")
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    deadline = clock() + MODEL_SECONDS
     for attempt in range(1, ATTEMPTS + 1):
         request = urllib.request.Request(API_URL, data=data, headers=headers, method="POST")
         try:
-            with contextlib.closing(opener(request, timeout=TIMEOUT_SECONDS)) as response:
+            with contextlib.closing(opener(request, timeout=min(TIMEOUT_SECONDS, deadline - clock()))) as response:
                 status = response.status
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
-            if error.code in RETRIED and attempt < ATTEMPTS:
-                sleep(_wait(error.headers))
+            wait = _wait(error.headers)
+            if error.code in RETRIED and attempt < ATTEMPTS and deadline - clock() - wait >= MIN_ATTEMPT_SECONDS:
+                sleep(wait)
                 continue
             raise NoAnswer(_reason(error, key)) from None
         except (OSError, ValueError, http.client.HTTPException) as error:  # ValueError: a URL urllib cannot use

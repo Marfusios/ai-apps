@@ -577,6 +577,45 @@ class SendTests(unittest.TestCase):
                 self.send(opener)
                 self.assertEqual(self.waits, [waited])
 
+    def timed_send(self, opener: FakeOpener, durations: list[float]) -> tuple[object, list[float]]:
+        """Send with a clock that every request and wait moves on; return the outcome and each request's time limit."""
+        now = [1000.0]
+        limits: list[float] = []
+
+        def timed(request, timeout=None):
+            limits.append(timeout)
+            now[0] += durations.pop(0)
+            return opener(request, timeout=timeout)
+
+        def wait(seconds: float) -> None:
+            self.waits.append(seconds)
+            now[0] += seconds
+
+        try:
+            return ask.send(self.BODY, KEY, opener=timed, sleep=wait, clock=lambda: now[0]), limits
+        except ask.NoAnswer as error:
+            return error, limits
+
+    def test_a_request_may_take_the_whole_time_of_one_request(self) -> None:
+        answer, limits = self.timed_send(FakeOpener([("POST", "/v1/responses", 200, {}, response())]), [1])
+        self.assertEqual(answer, response())
+        self.assertEqual(limits, [ask.TIMEOUT_SECONDS])
+
+    def test_a_second_request_gets_only_what_is_left_of_the_models_time(self) -> None:
+        opener = FakeOpener([("POST", "/v1/responses", 504, {}, api_error("timeout", "slow")),
+                             ("POST", "/v1/responses", 200, {}, response())])
+        answer, limits = self.timed_send(opener, [540, 1])
+        self.assertEqual(answer, response())
+        self.assertEqual(limits, [ask.TIMEOUT_SECONDS, ask.MODEL_SECONDS - 540 - ask.RETRY_SECONDS])
+
+    def test_a_failure_that_leaves_too_little_of_the_models_time_is_not_tried_again(self) -> None:
+        late = ask.MODEL_SECONDS - ask.RETRY_SECONDS - ask.MIN_ATTEMPT_SECONDS + 1
+        opener = FakeOpener([("POST", "/v1/responses", 504, {}, api_error("timeout", "slow"))])
+        answer, limits = self.timed_send(opener, [late])
+        self.assertIsInstance(answer, ask.NoAnswer)
+        self.assertEqual(len(limits), 1)
+        self.assertEqual(self.waits, [])
+
     def test_a_second_failure_is_no_answer(self) -> None:
         opener = FakeOpener([("POST", "/v1/responses", 503, {}, api_error("server_is_overloaded", "busy"))] * 2)
         with self.assertRaises(ask.NoAnswer) as caught:

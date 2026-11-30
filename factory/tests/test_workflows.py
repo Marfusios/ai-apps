@@ -4,6 +4,8 @@ import re
 import unittest
 from pathlib import Path
 
+from factory.review import ask
+
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
 PINNED_ACTION = re.compile(r"^\s*(?:-\s+)?uses:\s*\S+@[0-9a-f]{40}\s+# v\d")
 
@@ -155,13 +157,28 @@ SAME_REPOSITORY = "github.event.pull_request.head.repo.full_name == github.repos
 CHECKOUT = "uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
 
 
+def step_blocks(block: str) -> list[str]:
+    """Return the text of each step of a job, in order; two steps alike are two entries."""
+    return re.split(r"\n      - (?=\S)", block)[1:]
+
+
 def steps(block: str) -> dict[str, str]:
-    """Return each step's text of a job, keyed by its id (or its name when it has none)."""
+    """Return each step's text of a job, keyed by its id (or its name when it has none).
+
+    Two steps with the same key, such as two unnamed uses of one action, leave one entry: count with `step_blocks`.
+    """
     found: dict[str, str] = {}
-    for chunk in re.split(r"\n      - (?=\S)", block)[1:]:
+    for chunk in step_blocks(block):
         key = re.search(r"^\s*id:\s*(\S+)", chunk, re.M) or re.search(r"^(?:name:\s*)?(.+)$", chunk, re.M)
         found[key.group(1)] = chunk
     return found
+
+
+class StepReadingTests(unittest.TestCase):
+    def test_two_unnamed_uses_of_one_action_are_two_steps(self) -> None:
+        block = f"    steps:\n      - {CHECKOUT}\n      - {CHECKOUT}\n        with:\n          ref: x\n      - run: true"
+        self.assertEqual(len([step for step in step_blocks(block) if "actions/checkout@" in step]), 2)
+        self.assertEqual(len(steps(block)), 2)  # which is why a count must not go through the dictionary
 
 
 class ReviewWorkflowTests(unittest.TestCase):
@@ -198,7 +215,7 @@ class ReviewWorkflowTests(unittest.TestCase):
         self.assertNotIn("refs/pull", self.text)
         for name, block in self.jobs.items():
             with self.subTest(name):
-                checkouts = [step for step in steps(block).values() if "actions/checkout@" in step]  # whatever its id
+                checkouts = [step for step in step_blocks(block) if "actions/checkout@" in step]  # named or not
                 self.assertEqual(len(checkouts), 1)
                 self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", checkouts[0])
                 self.assertIn("persist-credentials: false", checkouts[0])
@@ -253,6 +270,11 @@ class ReviewWorkflowTests(unittest.TestCase):
         self.assertIn("continue-on-error: true", step)
         self.assertIn("timeout-minutes: 25", step)
         self.assertRegex(self.jobs["ask"], r"(?m)^    timeout-minutes: 30$")
+
+    def test_the_step_leaves_both_models_their_whole_time(self) -> None:
+        minutes = int(re.search(r"timeout-minutes: (\d+)", steps(self.jobs["ask"])["ask"]).group(1))
+        gathering = 120  # seconds, far more than reading the change from git takes
+        self.assertGreaterEqual(minutes * 60, 2 * ask.MODEL_SECONDS + gathering)
 
     def test_the_review_job_is_the_check_other_programs_wait_for(self) -> None:
         block = self.jobs["review"]

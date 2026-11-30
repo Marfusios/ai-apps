@@ -764,9 +764,10 @@ the request holds what a review needs, in sections:
 
 Each section starts with a line that carries a token made for that request, after every
 reviewed text was written, so no file can forge a section. Some of a change is named but
-not given: the content of a deleted file, a lockfile, a binary file, the target of a link
-and a submodule. The prompts have the model say what it has not seen and report a file that
-is binary where its name says text. A change of more than 400,000 characters of diffs and
+not given: the content of a deleted file, a lockfile, a binary file, the target of a link,
+a submodule, and the new content of a file that is too large to read and binary in its old
+or its new version, which may then be text. The prompts have the model say what it has not
+seen and report a file that is binary where its name says text. A change of more than 400,000 characters of diffs and
 new files, or of more than 300 files, gets no review at all, so a verdict never stands for a
 diff or a new file that was cut for its size. Context that does not fit is left out and
 named to the model.
