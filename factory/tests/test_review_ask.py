@@ -141,10 +141,30 @@ class ChangeTests(RepositoryCase):
                                  "apps/shop/new.png": b"\x89PNG\x00" + b"\x03" * 2000})
         with mock.patch.object(ask, "MAX_CHANGE", 1000):
             found = self.sections(head, base=base)
-        self.assertEqual(found['change to "apps/shop/old.png"'],
-                         "One side of this change is binary, and the new content is larger than the review reads; "
-                         "it is not shown.")
+        self.assertEqual(found['change to "apps/shop/old.png"'], "A binary file, changed; its content is not shown.")
         self.assertEqual(found['change to "apps/shop/new.png"'], "A binary file, added; its content is not shown.")
+
+    def test_a_binary_file_that_is_text_now_and_too_large_to_read_gets_no_review(self) -> None:
+        base = self.repo.commit({"apps/shop/data.txt": b"\x00\x01\x02"})
+        head = self.repo.commit({"apps/shop/data.txt": "x = 1\n" * 100})
+        with mock.patch.object(ask, "MAX_CHANGE", 300), self.assertRaises(ask.NoAnswer) as caught:
+            self.gather(head, base=base)
+        self.assertIn("larger than", str(caught.exception))
+
+    def test_a_link_with_a_binary_target_that_is_a_large_binary_file_now_is_named(self) -> None:
+        base = self.repo.commit({"apps/shop/entry": b"src\x00cart.py"}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": b"\x89PNG\x00" + b"\x01" * 2000})
+        with mock.patch.object(ask, "MAX_CHANGE", 1000):
+            found = self.sections(head, base=base)
+        self.assertEqual(found['change to "apps/shop/entry"'], "A binary file, changed; its content is not shown.")
+
+    def test_without_a_standards_file_to_compare_with_a_file_too_large_to_read_gets_no_review(self) -> None:
+        base = self.repo.commit({"AGENTS.md": None, "docs/engineering.md": None})
+        head = self.repo.commit({"apps/shop/new.png": b"\x89PNG\x00" + b"\x03" * 2000})
+        with mock.patch.object(ask, "MAX_CHANGE", 1000), self.assertRaises(ask.NoAnswer):
+            self.gather(head, base=base)
+        self.assertEqual(self.sections(head, base=base)['change to "apps/shop/new.png"'],
+                         "A binary file, added; its content is not shown.")  # one that can be read is still told
 
     def test_a_link_that_is_a_large_binary_file_now_is_named_and_does_not_stop_the_review(self) -> None:
         base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})
@@ -153,16 +173,17 @@ class ChangeTests(RepositoryCase):
             found = self.sections(head, base=base)
         self.assertEqual(found['change to "apps/shop/entry"'], "A binary file, changed; its content is not shown.")
 
-    def test_a_text_file_is_not_taken_for_a_binary_one_whose_name_reads_the_same(self) -> None:
-        # Two names that are no UTF-8 and differ in one byte: both are shown with the replacement character.
+    def test_names_that_are_no_utf_8_are_each_shown_with_their_own_bytes(self) -> None:
         text, binary = self.repo.blob("text here\n"), self.repo.blob(b"\x89PNG\x00\x01")
         entries = f"100644 blob {text}\t".encode() + b"\xff.txt\0" + f"100644 blob {binary}\t".encode() + b"\xfe.txt\0"
         files = layout(BASE_FILES)
         files["apps"]["shop"]["odd"] = Tree(self.repo.git("mktree", "-z", input=entries))
         found = self.sections(self.repo.commit_tree(self.repo.tree(files), [self.base]))
-        shown = json.dumps(f"apps/shop/odd/{chr(0xFFFD)}.txt", ensure_ascii=False)
-        self.assertEqual(found[f"added file {shown}, with line numbers"], "1| text here")
-        self.assertEqual(found[f"change to {shown}"], "A binary file, added; its content is not shown.")
+        backslash = chr(92)  # a byte that is no UTF-8 is written as a backslash, an x and its two hex digits
+        text_name, binary_name = (json.dumps(f"apps/shop/odd/{backslash}x{byte}.txt") for byte in ("ff", "fe"))
+        self.assertEqual(found["changed files"], f"A {binary_name}\nA {text_name}")
+        self.assertEqual(found[f"added file {text_name}, with line numbers"], "1| text here")
+        self.assertEqual(found[f"change to {binary_name}"], "A binary file, added; its content is not shown.")
 
     def test_a_link_with_a_long_target_that_is_a_large_binary_file_now_does_not_stop_the_review(self) -> None:
         target = "a" * (ask.MAX_LINK_BYTES + 1000)  # longer than what is shown of a target, and still text

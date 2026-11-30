@@ -68,6 +68,7 @@ EPIC_PATH = re.compile(r"apps/[^/]+/docs/epics/.+")
 APP = re.compile(r"apps/([a-z0-9][a-z0-9-]{0,62})/")
 EPIC_DIRECTORY = re.compile(r"([0-9]{1,9})-[a-z0-9][a-z0-9-]*")
 EPIC_DOCUMENTS = ("DESIGN.md", "PLAN.md")
+STANDARDS = ("AGENTS.md", "docs/engineering.md")  # of the whole repository; each touched app adds its own
 LOCKFILES = frozenset({
     "pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "uv.lock", "poetry.lock",
     "Pipfile.lock", "Cargo.lock", "go.sum", "composer.lock", "Gemfile.lock", "packages.lock.json",
@@ -108,12 +109,12 @@ class PullRequest:
 class Change:
     """One changed path: what happened to it, and its mode and blob on each side (zeros where there is none).
 
-    `path` is for showing. Two names that are no UTF-8 can read the same, so `raw` is what tells paths apart.
+    A byte of the path that is no UTF-8 stands in `path` as a backslash, an `x` and its two hexadecimal digits, so
+    that two such names still read differently.
     """
 
     status: str
     path: str
-    raw: bytes
     old_mode: str
     new_mode: str
     old: str
@@ -182,7 +183,7 @@ def _changes(repo: Path, merge_base: str, head: str) -> list[Change]:
         if entry is None:
             raise NoAnswer("git listed the change in a form the review does not know")
         old_mode, new_mode, old, new, status = (group.decode("ascii") for group in entry.groups())
-        found.append(Change(status, path.decode("utf-8", "replace"), path, old_mode, new_mode, old, new))
+        found.append(Change(status, path.decode("utf-8", "backslashreplace"), old_mode, new_mode, old, new))
     if len(fields) % 2:
         raise NoAnswer("git listed the change in a form the review does not know")
     return found
@@ -200,16 +201,30 @@ def _is_binary(data: bytes) -> bool:
     return b"\0" in data[:BINARY_PREFIX]
 
 
-def _binary_paths(repo: Path, merge_base: str, head: str) -> frozenset[bytes]:
-    """The changed paths, as git has them, that git takes for binary on either side.
+def _text_blob(repo: Path, base: str) -> str | None:
+    """The id of a blob known to be text: a standards file at the base commit; None when the base has none."""
+    for path in STANDARDS:
+        try:
+            data = gitops.read_file(repo, base, path, MAX_STANDARD)
+        except gitops.GitOutputTooLarge:
+            continue
+        if data is not None and not _is_binary(data):
+            named = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{base}:{path}", max_output=100)
+            found = named.decode("ascii", "replace").strip()
+            return found if gitops.SHA.fullmatch(found) else None
+    return None
 
-    It is asked of git so that a large binary file, such as an image, is never read to find it out. Which side
-    git's word is about is for the caller to tell.
+
+def _is_binary_blob(repo: Path, sha: str, text_blob: str | None) -> bool:
+    """Whether git takes the blob for binary, found out without reading it here, however large it is.
+
+    Git says so only of a pair, so the blob is compared with one that is text: the pair is then binary exactly
+    when this blob is. With nothing to compare with, the answer is no, and the caller treats the blob as text.
     """
-    counts = _git(repo, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", merge_base, head,
-                  max_output=MAX_LISTING_BYTES)
-    marked = b"-\t-\t"  # where the counts of added and removed lines would stand
-    return frozenset(record.removeprefix(marked) for record in counts.split(b"\0") if record.startswith(marked))
+    if text_blob is None:
+        return False
+    counts = _git(repo, "diff", "--numstat", "--no-ext-diff", "--no-textconv", text_blob, sha, max_output=1000)
+    return counts.startswith(b"-\t-\t")  # where the counts of added and removed lines would stand
 
 
 def _decoded(data: bytes) -> str:
@@ -276,19 +291,7 @@ def _unshown(change: Change, repo: Path) -> str | None:
     return None
 
 
-def _binary_means_the_new_side(repo: Path, change: Change) -> bool:
-    """Whether git's "binary" for a path that was no regular file can only be about its new content.
-
-    It is when there was nothing before, or a submodule, which git compares as a line of text. A link's target is
-    compared as it is, and a tree can hold one with a NUL byte: then git's word says nothing of the new side.
-    """
-    if change.old_mode != LINK_MODE:
-        return True
-    target = _blob(repo, change.old, MAX_CHANGE)  # all of it, however little of a target is shown
-    return target is not None and not _is_binary(target)
-
-
-def _show(repo: Path, change: Change, new_binary: frozenset[bytes]) -> _Shown:
+def _show(repo: Path, change: Change, text_blob: str | None) -> _Shown:
     path = _quoted(change.path)
     if change.status == "D":
         return _Shown(f"deleted file {path}", "The file was removed.")
@@ -306,13 +309,10 @@ def _show(repo: Path, change: Change, new_binary: frozenset[bytes]) -> _Shown:
         return _Shown(f"change to {path}", mode + hunks, context=True, whole=None if data is None else _decoded(data))
     # No diff of text can be given, so the new content is the change: it is given whole unless it is binary.
     binary = _Shown(f"change to {path}", f"A binary file, {HAPPENED[change.status]}; its content is not shown.")
-    if not was_file and change.raw in new_binary and _binary_means_the_new_side(repo, change):
-        return binary
     data = _blob(repo, change.new, MAX_CHANGE)
-    if data is None and was_file:  # git gave no hunk, so one side is binary; this one is too large to say which
-        return _Shown(f"change to {path}", "One side of this change is binary, and the new content is larger than "
-                                           "the review reads; it is not shown.")
-    if data is None:
+    if data is None:  # too large to read here: a binary file is still only named, a text file is too much
+        if _is_binary_blob(repo, change.new, text_blob):
+            return binary
         raise _too_large()
     if _is_binary(data):
         return binary
@@ -395,7 +395,7 @@ def _messages(repo: Path, merge_base: str, head: str) -> str:
 
 
 def _add_standards(sections: _Sections, repo: Path, base: str, kind: str, apps: Sequence[str]) -> None:
-    paths = ["AGENTS.md", "docs/engineering.md", *(f"apps/{app}/AGENTS.md" for app in apps)]
+    paths = [*STANDARDS, *(f"apps/{app}/AGENTS.md" for app in apps)]
     for path in [*paths, "factory/PLAN_FORMAT.md"] if kind == "document" else paths:
         try:
             text = _read_at(repo, base, path, MAX_STANDARD)
@@ -438,10 +438,10 @@ def _add_whole_files(sections: _Sections, shown: Sequence[tuple[Change, _Shown]]
 
 
 def _shown_changes(repo: Path, changes: Sequence[Change],
-                   new_binary: frozenset[bytes]) -> Iterator[tuple[Change, _Shown]]:
+                   text_blob: str | None) -> Iterator[tuple[Change, _Shown]]:
     used = 0
     for change in changes:
-        given = _show(repo, change, new_binary)
+        given = _show(repo, change, text_blob)
         used += len(given.body)
         if used > MAX_CHANGE:
             raise _too_large()
@@ -460,7 +460,7 @@ def _gather(repo: Path, pull: PullRequest, token: str) -> Material:
     paths = [change.path for change in changes]
     kind = kind_of(pull.head_ref, paths)
     apps = _apps(paths)
-    shown = list(_shown_changes(repo, changes, _binary_paths(repo, merge_base, pull.head)))
+    shown = list(_shown_changes(repo, changes, _text_blob(repo, pull.base)))
     sections = _Sections(token)
     sections.add("pull request", _pull_request_text(pull))
     sections.add("commit messages", _messages(repo, merge_base, pull.head))
