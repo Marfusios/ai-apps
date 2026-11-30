@@ -771,11 +771,12 @@ a submodule, and the new content of a file that is too large to read and binary 
 or its new version, which may then be text. The prompts have the model say what it has not
 seen and report a file that is binary where its name says text.
 
-A change gets no review at all when the sections of its changed files together come to more
-than 400,000 characters, when a diff or a new file alone is more than 400,000 bytes, or when
-it touches more than 300 files. Those sections hold the diffs, the new files with their line
-numbers, and one sentence for each file that is not given. A verdict therefore never stands
-for a diff or a new file that was cut for its size. Context that does not fit is left out and
+A change gets no review at all when the sections of its changed files together hold more
+than 400,000 characters, when a diff or a new file that would be given is alone more than
+400,000 bytes, or when it touches more than 300 files. Those sections hold the diffs, the new
+files with their line numbers, and one sentence for each file that is not given; such a
+file, a large image or a lockfile for example, never prevents a review by its size. A
+verdict therefore never stands for a diff or a new file that was cut for its size. Context that does not fit is left out and
 named to the model.
 
 The model is the repository variable `FACTORY_REVIEW_MODEL`, and `gpt-6.2-astra` when it is

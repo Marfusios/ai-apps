@@ -531,14 +531,18 @@ class _Reply:
     retry_after: str | None = None
 
 
-def _exchange(request: urllib.request.Request, timeout: float, opener: Callable) -> _Reply:
-    """Send the request and read the whole answer, an error's answer too."""
+def _exchange(request: urllib.request.Request, timeout: float, opener: Callable, last: bool) -> _Reply:
+    """Send the request and read the whole answer.
+
+    An error's body only explains its status. It is not read for a status that is tried again, unless this is the
+    last attempt: waiting for the explanation of a busy server could take the time of the next attempt.
+    """
     try:
         with contextlib.closing(opener(request, timeout=timeout)) as response:
             return _Reply(response.status, response.read(MAX_RESPONSE_BYTES + 1))
     except urllib.error.HTTPError as error:
-        try:  # the body only explains the status, so one that cannot be read is an empty one
-            body = error.read(MAX_ERROR_BYTES)
+        try:  # a body that cannot be read is an empty one
+            body = error.read(MAX_ERROR_BYTES) if last or error.code not in RETRIED else b""
         except (OSError, ValueError, AttributeError, http.client.HTTPException):  # AttributeError: it came without one
             body = b""
         with contextlib.suppress(OSError, AttributeError):
@@ -612,7 +616,8 @@ def send(body: Mapping, key: str, *, opener: Callable = DEFAULT_OPENER,
         request = urllib.request.Request(API_URL, data=data, headers=headers, method="POST")
         left = deadline - clock()
         try:
-            reply = _within(left, functools.partial(_exchange, request, min(TIMEOUT_SECONDS, left), opener))
+            exchange = functools.partial(_exchange, request, min(TIMEOUT_SECONDS, left), opener, attempt == ATTEMPTS)
+            reply = _within(left, exchange)
         except (OSError, ValueError, http.client.HTTPException) as error:  # ValueError: a URL urllib cannot use
             raise NoAnswer(f"the request did not get through ({type(error).__name__})") from None
         if reply.status == 200:

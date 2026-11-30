@@ -349,14 +349,18 @@ workflow's run says why. Look in this order:
 
 1. A step of the `ask` job that ended with an error before any request: the head commit could not
    be fetched, or a variable holds a value the request refuses, which the step's log names.
-2. In the log of the step that asks, a line `<model> gave no answer:` for each model that was
-   asked: with the provider's own code and message when the request failed, or with what was
-   wrong with the answer when it was not of the form asked for or too large to pass on. A line
-   that starts with `no answer:` with no such line before it means that nothing was sent, for
-   example because the change is too large.
-3. A warning on the `ask` job that an answer was too large to pass on, which is a last guard
+2. In the log of the step that asks, the line "nothing is asked": the base commit does not hold
+   the request yet, which is so only for the pull request that adds it.
+3. In the same log, a line `<model> gave no answer:` for each model that was asked: with the
+   provider's own code and message when the request failed, or with what was wrong with the
+   answer when it was not of the form asked for or too large to pass on. A line that starts with
+   `no answer:` with no such line before it means that nothing was sent, for example because the
+   change is too large.
+4. A warning on the `ask` job that an answer was too large to pass on, which is a last guard
    behind the same check in the request.
-4. When none of these is there, the `review` job could not fit the answer into one comment.
+
+An answer that reaches the `review` job is cut until it fits one comment, findings from the end if
+it must be, so the size of a comment is not a reason of its own.
 
 The `ask` log also says how many characters were sent and how many tokens the provider counted for
 each response it completed; a request that failed outright has no count.

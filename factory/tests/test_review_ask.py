@@ -630,6 +630,22 @@ class SendTests(unittest.TestCase):
         self.assertEqual(self.send(opener), response())
         self.assertEqual(self.waits, [3])
 
+    def test_a_busy_server_is_asked_again_without_waiting_for_its_explanation(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class Stalls(io.BytesIO):
+            def read(self, *amount: int) -> bytes:
+                release.wait(30)
+                return b""
+
+        busy = urllib.error.HTTPError(ask.API_URL, 503, "busy", headers({"Retry-After": "3"}), Stalls())
+        opener = FakeOpener([("POST", "/v1/responses", busy, {}, b""), ("POST", "/v1/responses", 200, {}, response())])
+        started = time.monotonic()
+        self.assertEqual(self.send(opener), response())
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(self.waits, [3])
+
     def test_a_refusal_whose_body_breaks_off_still_gives_its_status(self) -> None:
         class BreaksOff(io.BytesIO):
             def read(self, *amount: int) -> bytes:
@@ -645,7 +661,7 @@ class SendTests(unittest.TestCase):
         with self.assertRaises(ask.NoAnswer) as caught:
             self.send(opener)
         self.assertEqual(len(opener.requests), 2)
-        self.assertIn("503", str(caught.exception))
+        self.assertEqual(str(caught.exception), "HTTP 503, server_is_overloaded: busy")  # the last failure is explained
 
     def test_a_refused_request_is_not_repeated_and_says_why(self) -> None:
         refusal = api_error("codex_byok_restricted", "This organization\ncannot be used.")
@@ -957,8 +973,8 @@ class FilesTests(unittest.TestCase):
     def test_the_design_names_the_limits_past_which_a_change_gets_no_review(self) -> None:
         design = (REVIEW_DIR.parents[1] / "docs" / "factory" / "DESIGN.md").read_text(encoding="utf-8")
         text = " ".join(design.split())
-        self.assertIn(f"sections of its changed files together come to more than {ask.MAX_CHANGE:,} characters", text)
-        self.assertIn(f"a diff or a new file alone is more than {ask.MAX_CHANGE:,} bytes", text)
+        self.assertIn(f"sections of its changed files together hold more than {ask.MAX_CHANGE:,} characters", text)
+        self.assertIn(f"a diff or a new file that would be given is alone more than {ask.MAX_CHANGE:,} bytes", text)
         self.assertIn(f"touches more than {ask.MAX_FILES} files", text)
 
     def test_the_module_needs_only_the_git_reader_the_redirect_rule_and_the_report_of_the_factory(self) -> None:
