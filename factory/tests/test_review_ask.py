@@ -164,6 +164,14 @@ class ChangeTests(RepositoryCase):
         self.assertEqual(found[f"added file {shown}, with line numbers"], "1| text here")
         self.assertEqual(found[f"change to {shown}"], "A binary file, added; its content is not shown.")
 
+    def test_a_link_with_a_long_target_that_is_a_large_binary_file_now_does_not_stop_the_review(self) -> None:
+        target = "a" * (ask.MAX_LINK_BYTES + 1000)  # longer than what is shown of a target, and still text
+        base = self.repo.commit({"apps/shop/entry": target}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": b"\x89PNG\x00" + b"\x01" * 5000})
+        with mock.patch.object(ask, "MAX_CHANGE", 3000):
+            found = self.sections(head, base=base)
+        self.assertEqual(found['change to "apps/shop/entry"'], "A binary file, changed; its content is not shown.")
+
     def test_a_link_with_a_binary_target_does_not_hide_the_text_that_replaces_it(self) -> None:
         # No file system holds such a link, but a tree can: its target has a NUL byte, so git calls the path binary.
         base = self.repo.commit({"apps/shop/entry": b"src\x00cart.py"}, mode={"apps/shop/entry": "120000"})

@@ -203,8 +203,8 @@ def _is_binary(data: bytes) -> bool:
 def _binary_paths(repo: Path, merge_base: str, head: str) -> frozenset[bytes]:
     """The changed paths, as git has them, that git takes for binary on either side.
 
-    For an added file, and for one that was a link or a submodule before, that is the new content's own nature. It
-    is asked of git so that a large binary file, such as an image, is never read to find it out.
+    It is asked of git so that a large binary file, such as an image, is never read to find it out. Which side
+    git's word is about is for the caller to tell.
     """
     counts = _git(repo, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", merge_base, head,
                   max_output=MAX_LISTING_BYTES)
@@ -284,7 +284,7 @@ def _binary_means_the_new_side(repo: Path, change: Change) -> bool:
     """
     if change.old_mode != LINK_MODE:
         return True
-    target = _blob(repo, change.old, MAX_LINK_BYTES)
+    target = _blob(repo, change.old, MAX_CHANGE)  # all of it, however little of a target is shown
     return target is not None and not _is_binary(target)
 
 
