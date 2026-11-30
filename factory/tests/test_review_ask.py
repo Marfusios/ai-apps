@@ -18,7 +18,7 @@ from factory.github_api import NoRedirect
 from factory.review import ask
 from factory.tests.fakes import FakeOpener
 from factory.tests.fakes import message as headers
-from factory.tests.gitrepo import SUBMODULE_MODE, Repo
+from factory.tests.gitrepo import SUBMODULE_MODE, Repo, Tree
 
 TOKEN = "0123456789abcdef"
 MARK = re.compile(rf"^===== {TOKEN} (.*) =====$")
@@ -141,10 +141,145 @@ class ChangeTests(RepositoryCase):
                                  "apps/shop/new.png": b"\x89PNG\x00" + b"\x03" * 2000})
         with mock.patch.object(ask, "MAX_CHANGE", 1000):
             found = self.sections(head, base=base)
-        self.assertEqual(found['change to "apps/shop/old.png"'],
-                         "One side of this change is binary, and the new content is larger than the review reads; "
-                         "it is not shown.")
+        self.assertEqual(found['change to "apps/shop/old.png"'], "A binary file, changed; its content is not shown.")
         self.assertEqual(found['change to "apps/shop/new.png"'], "A binary file, added; its content is not shown.")
+
+    def test_a_binary_file_that_is_text_now_and_too_large_to_read_gets_no_review(self) -> None:
+        base = self.repo.commit({"apps/shop/data.txt": b"\x00\x01\x02"})
+        head = self.repo.commit({"apps/shop/data.txt": "x = 1\n" * 100})
+        with mock.patch.object(ask, "MAX_CHANGE", 300), self.assertRaises(ask.NoAnswer) as caught:
+            self.gather(head, base=base)
+        self.assertIn("larger than", str(caught.exception))
+
+    def test_a_link_with_a_binary_target_that_is_a_large_binary_file_now_is_named(self) -> None:
+        base = self.repo.commit({"apps/shop/entry": b"src\x00cart.py"}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": b"\x89PNG\x00" + b"\x01" * 2000})
+        with mock.patch.object(ask, "MAX_CHANGE", 1000):
+            found = self.sections(head, base=base)
+        self.assertEqual(found['change to "apps/shop/entry"'], "A binary file, changed; its content is not shown.")
+
+    def test_a_large_binary_file_is_named_in_a_repository_without_standards_files_too(self) -> None:
+        base = self.repo.commit({"AGENTS.md": None, "docs/engineering.md": None})
+        head = self.repo.commit({"apps/shop/new.png": b"\x89PNG\x00" + b"\x03" * 2000})
+        with mock.patch.object(ask, "MAX_CHANGE", 1000):
+            found = self.sections(head, base=base)
+        self.assertEqual(found['change to "apps/shop/new.png"'], "A binary file, added; its content is not shown.")
+
+    def test_only_the_start_of_a_binary_file_is_ever_read(self) -> None:
+        image = b"\x89PNG\x00" + b"\x03" * 200_000
+        head = self.repo.commit({"apps/shop/new.png": image})
+        with (mock.patch.object(ask.gitops, "run_git", wraps=ask.gitops.run_git) as whole,
+              mock.patch.object(ask.gitops, "read_blob_prefix", wraps=ask.gitops.read_blob_prefix) as start):
+            self.gather(head)
+        self.assertEqual([call for call in whole.call_args_list if self.repo.blob(image) in call.args], [])
+        start.assert_called_once_with(self.git_dir, self.repo.blob(image), ask.BINARY_PREFIX)
+
+    def test_a_modified_binary_file_is_named_without_git_comparing_its_two_versions(self) -> None:
+        old, new = b"\x89PNG\x00" + b"\x01" * 200_000, b"\x89PNG\x00" + b"\x02" * 200_000
+        base = self.repo.commit({"apps/shop/logo.png": old})
+        head = self.repo.commit({"apps/shop/logo.png": new})
+        with mock.patch.object(ask.gitops, "run_git", wraps=ask.gitops.run_git) as run:
+            found = self.sections(head, base=base)
+        self.assertEqual(found['change to "apps/shop/logo.png"'], "A binary file, changed; its content is not shown.")
+        self.assertEqual([call for call in run.call_args_list if self.repo.blob(new) in call.args], [])
+
+    def test_the_repositorys_own_attributes_decide_neither_what_is_text_nor_what_is_binary(self) -> None:
+        attributes = self.git_dir / "info" / "attributes"  # read by git whatever tree the attributes come from
+        attributes.parent.mkdir(exist_ok=True)
+        base = self.repo.commit({"apps/shop/logo.png": b"\x89PNG\x00\x01"})
+        head = self.repo.commit({"apps/shop/logo.png": b"\x89PNG\x00\x02", **DOUBLED})
+        for rule in ("* -diff\n", "* diff\n", "* binary\n", "* text\n"):
+            attributes.write_text(rule, encoding="utf-8")
+            with self.subTest(rule.strip()):
+                found = self.sections(head, base=base)
+                self.assertIn("+    return sum(items) * 2", found['change to "apps/shop/src/cart.py"'])
+                self.assertEqual(found['change to "apps/shop/logo.png"'],
+                                 "A binary file, changed; its content is not shown.")
+
+    def test_git_taking_a_large_text_file_for_binary_does_not_let_it_pass_unread(self) -> None:
+        self.repo.git("config", "core.bigFileThreshold", "100")  # past it git calls any file binary, text or not
+        base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": "x = 1\n" * 100})
+        self.assertIn("1| x = 1\n2| x = 1", self.sections(head, base=base)['change to "apps/shop/entry"'])
+        with mock.patch.object(ask, "MAX_CHANGE", 300), self.assertRaises(ask.NoAnswer):
+            self.gather(head, base=base)
+
+    def test_a_small_change_to_a_text_file_past_gits_own_threshold_is_still_a_diff(self) -> None:
+        self.repo.git("config", "core.bigFileThreshold", "100")
+        lines = [f"line {number}\n" for number in range(300)]
+        base = self.repo.commit({"apps/shop/src/long.py": "".join(lines)})
+        head = self.repo.commit({"apps/shop/src/long.py": "".join([*lines[:150], "changed\n", *lines[151:]])})
+        with mock.patch.object(ask, "MAX_CHANGE", 1000):
+            found = self.sections(head, base=base)
+        self.assertIn("-line 150\n+changed", found['change to "apps/shop/src/long.py"'])
+
+    def test_a_link_that_is_a_large_binary_file_now_is_named_and_does_not_stop_the_review(self) -> None:
+        base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": b"\x89PNG\x00" + b"\x01" * 2000})
+        with mock.patch.object(ask, "MAX_CHANGE", 1000):
+            found = self.sections(head, base=base)
+        self.assertEqual(found['change to "apps/shop/entry"'], "A binary file, changed; its content is not shown.")
+
+    def test_names_that_are_no_utf_8_are_each_shown_with_their_own_bytes(self) -> None:
+        text, binary = self.repo.blob("text here\n"), self.repo.blob(b"\x89PNG\x00\x01")
+        spelled = self.repo.blob("spelled out\n")  # a valid name that holds the very characters of the escape
+        entries = (f"100644 blob {binary}\t".encode() + b"\xfe.txt\0" + f"100644 blob {text}\t".encode() + b"\xff.txt\0"
+                   + f"100644 blob {spelled}\t".encode() + rb"\udcff.txt" + b"\0")
+        files = layout(BASE_FILES)
+        files["apps"]["shop"]["odd"] = Tree(self.repo.git("mktree", "-z", input=entries))
+        found = self.sections(self.repo.commit_tree(self.repo.tree(files), [self.base]))
+        escape = chr(92) + "udc"  # a byte that is no UTF-8 is written as the escape of the surrogate that stands for it
+        binary_name, text_name = (f'"apps/shop/odd/{escape}{byte}.txt"' for byte in ("fe", "ff"))
+        spelled_name = json.dumps(f"apps/shop/odd/{escape}ff.txt")  # its own backslash is escaped, so it reads apart
+        self.assertEqual(len({binary_name, text_name, spelled_name}), 3)
+        self.assertEqual(set(found["changed files"].split("\n")),
+                         {f"A {binary_name}", f"A {text_name}", f"A {spelled_name}"})
+        self.assertEqual(found[f"added file {text_name}, with line numbers"], "1| text here")
+        self.assertEqual(found[f"added file {spelled_name}, with line numbers"], "1| spelled out")
+        self.assertEqual(found[f"change to {binary_name}"], "A binary file, added; its content is not shown.")
+        self.gather(self.repo.head).text.encode("utf-8")  # nothing in it that UTF-8 cannot hold
+
+    def test_a_link_that_is_now_a_file_holding_what_was_its_target_is_given_whole(self) -> None:
+        # Git keeps a link's target as a blob, so the file that holds the same bytes is the same blob.
+        base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": "src/cart.py"})
+        found = self.sections(head, base=base)
+        self.assertEqual(found["changed files"], 'T "apps/shop/entry"')
+        self.assertEqual(found['change to "apps/shop/entry"'],
+                         "A regular file now, given whole with line numbers:\n1| src/cart.py")
+
+    def test_a_links_target_is_written_like_the_name_of_the_file_it_names(self) -> None:
+        text = self.repo.blob("text here\n")
+        link = self.repo.blob(b"odd/\xff.txt")
+        entries = (f"100644 blob {text}\t".encode() + b"\xff.txt\0", f"120000 blob {link}\t".encode() + b"to-odd\0")
+        files = layout(BASE_FILES)
+        files["apps"]["shop"]["odd"] = Tree(self.repo.git("mktree", "-z", input=entries[0]))
+        shop = self.repo.tree(files["apps"]["shop"])
+        listing = self.repo.git("ls-tree", "-z", shop).encode() + entries[1]  # each record ends with a NUL already
+        files["apps"]["shop"] = Tree(self.repo.git("mktree", "-z", input=listing))
+        found = self.sections(self.repo.commit_tree(self.repo.tree(files), [self.base]))
+        name = chr(92) + "udcff.txt"
+        self.assertIn(f'added file "apps/shop/odd/{name}", with line numbers', found)
+        self.assertEqual(found['change to "apps/shop/to-odd"'],
+                         f'A symbolic link, added, to "odd/{name}"; the review does not follow it.')
+
+    def test_a_link_with_a_long_target_that_is_a_large_binary_file_now_does_not_stop_the_review(self) -> None:
+        target = "a" * (ask.MAX_LINK_BYTES + 1000)  # longer than what is shown of a target, and still text
+        base = self.repo.commit({"apps/shop/entry": target}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": b"\x89PNG\x00" + b"\x01" * 5000})
+        with mock.patch.object(ask, "MAX_CHANGE", 3000):
+            found = self.sections(head, base=base)
+        self.assertEqual(found['change to "apps/shop/entry"'], "A binary file, changed; its content is not shown.")
+
+    def test_a_link_with_a_binary_target_does_not_hide_the_text_that_replaces_it(self) -> None:
+        # No file system holds such a link, but a tree can: its target has a NUL byte, so git calls the path binary.
+        base = self.repo.commit({"apps/shop/entry": b"src\x00cart.py"}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": "print('entry')\n"})
+        self.assertEqual(self.sections(head, base=base)['change to "apps/shop/entry"'],
+                         "A regular file now, given whole with line numbers:\n1| print('entry')")
+        large = self.repo.commit({"apps/shop/entry": "x = 1\n" * 100})
+        with mock.patch.object(ask, "MAX_CHANGE", 300), self.assertRaises(ask.NoAnswer):
+            self.gather(large, base=base)  # too large to read, and git's word says nothing of the new side here
 
     def test_a_link_that_is_now_a_file_too_large_to_read_gets_no_review(self) -> None:
         base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})
@@ -184,6 +319,37 @@ class ChangeTests(RepositoryCase):
         with mock.patch.object(ask, "MAX_CHANGE", 400), self.assertRaises(ask.NoAnswer):
             self.gather(head)
 
+    def removal_of(self, names: list[bytes]) -> tuple[str, str]:
+        """A base commit that holds files of these names in one directory, and a head commit that removes them."""
+        blob = self.repo.blob("gone\n")
+        entries = b"".join(f"100644 blob {blob}\t".encode() + name + b"\0" for name in names)
+        files = layout(BASE_FILES)
+        files["apps"]["shop"]["odd"] = Tree(self.repo.git("mktree", "-z", input=entries))
+        base = self.repo.commit_tree(self.repo.tree(files), [self.base])
+        return base, self.repo.commit_tree(self.repo.tree(layout(BASE_FILES)), [base])
+
+    def test_the_names_of_the_changed_files_count_towards_the_limit_as_they_are_written(self) -> None:
+        # A byte that is no UTF-8 is written six characters long. 280 names of 250 bytes are 70,000 characters as
+        # they are and 420,000 written out, while the sentence each section holds is the same short one.
+        plain, odd = ([letter * 246 + b"%04d" % number for number in range(280)] for letter in (b"a", b"\xff"))
+        base, head = self.removal_of(plain)
+        self.assertEqual(self.gather(head, base=base).files, 280)
+        base, head = self.removal_of(odd)
+        with self.assertRaises(ask.NoAnswer) as caught:
+            self.gather(head, base=base)
+        self.assertIn("larger than", str(caught.exception))
+
+    def test_a_section_counts_towards_the_limit_whole_as_it_is_sent(self) -> None:
+        head = self.repo.commit({"apps/shop/src/tax.py": "RATE = 0.2\n"})
+        title = 'added file "apps/shop/src/tax.py", with line numbers'
+        text = self.gather(head).text
+        sent = len(text) - text.index(f"\n===== {TOKEN} {title} =====\n")  # from the end of the section before it
+        self.assertGreater(sent, len(title) + len("1| RATE = 0.2") + 20)  # the line that marks it is most of the rest
+        with mock.patch.object(ask, "MAX_CHANGE", sent):
+            self.assertEqual(self.gather(head).text, text)
+        with mock.patch.object(ask, "MAX_CHANGE", sent - 1), self.assertRaises(ask.NoAnswer):
+            self.gather(head)
+
     def test_more_changed_files_than_the_limit_get_no_review(self) -> None:
         head = self.repo.commit({f"apps/shop/src/part{n}.py": "x = 1\n" for n in range(4)})
         with mock.patch.object(ask, "MAX_FILES", 3), self.assertRaises(ask.NoAnswer) as caught:
@@ -213,12 +379,52 @@ class ChangeTests(RepositoryCase):
         base = self.repo.commit({f"apps/shop/src/{name}.py": "x\n" for name in names})
         head = self.repo.commit({f"apps/shop/src/{name}.py": "#" * (size - 1) + "\n"
                                  for name, size in zip(names, (20, 15, 12), strict=True)})
-        with mock.patch.object(ask, "MAX_CONTENTS", 30):  # in the listing's order only the first would fit
+        with mock.patch.object(ask, "MAX_CONTENTS", 35):  # in the listing's order only the first would fit
             found = self.sections(head, base=base)
         whole = [title for title in found if title.endswith("at the head commit, with line numbers")]
         self.assertEqual(whole, ['file "apps/shop/src/b.py" at the head commit, with line numbers',
                                  'file "apps/shop/src/c.py" at the head commit, with line numbers'])
         self.assertEqual(found["not shown"], '"apps/shop/src/a.py": the whole file at the head commit, for its size')
+
+    def test_a_whole_file_counts_as_it_is_sent_with_its_line_numbers(self) -> None:
+        # Short lines grow most when they are numbered: 80 characters here, and more than 200 as they are sent.
+        base = self.repo.commit({"apps/shop/src/rows.txt": "1\n" * 40})
+        head = self.repo.commit({"apps/shop/src/rows.txt": "1\n" * 39 + "2\n"})
+        with mock.patch.object(ask, "MAX_FILE", 100):
+            found = self.sections(head, base=base)
+        self.assertIn("-1\n+2", found['change to "apps/shop/src/rows.txt"'])
+        self.assertNotIn('file "apps/shop/src/rows.txt" at the head commit, with line numbers', found)
+        self.assertEqual(found["not shown"], '"apps/shop/src/rows.txt": the whole file at the head commit, for its size')
+
+    def test_a_whole_file_is_measured_in_characters_however_many_bytes_each_takes(self) -> None:
+        euro = chr(0x20AC)  # three bytes in UTF-8
+        base = self.repo.commit({"apps/shop/src/prices.txt": euro * 39 + "\n"})
+        head = self.repo.commit({"apps/shop/src/prices.txt": euro * 40 + "\n"})  # 121 bytes, 44 characters as sent
+        with mock.patch.object(ask, "MAX_FILE", 100):
+            found = self.sections(head, base=base)
+        self.assertEqual(found['file "apps/shop/src/prices.txt" at the head commit, with line numbers'],
+                         f"1| {euro * 40}")
+        self.assertNotIn("not shown", found)
+
+    def test_a_diff_of_two_text_files_in_which_git_gives_no_hunk_gets_no_review(self) -> None:
+        head = self.repo.commit(DOUBLED)
+        run_git = ask.gitops.run_git
+
+        def without_hunks(repo: Path, *args: str, max_output: int) -> bytes:
+            output = run_git(repo, *args, max_output=max_output)
+            return output.split(b"@@")[0] if "--text" in args else output  # the header lines alone
+
+        with mock.patch.object(ask.gitops, "run_git", side_effect=without_hunks) as run:
+            with self.assertRaises(ask.NoAnswer) as caught:
+                self.gather(head)
+        self.assertTrue(any("--text" in call.args for call in run.call_args_list))
+        self.assertIn("git could not read the pull request", str(caught.exception))
+
+    def test_a_nul_byte_makes_a_file_binary_within_its_first_8000_bytes_and_not_past_them(self) -> None:
+        last, past = (b"a" * offset + b"\0\n" for offset in (7999, 8000))  # git's rule, whatever the constant says
+        found = self.sections(self.repo.commit({"apps/shop/last.txt": last, "apps/shop/past.txt": past}))
+        self.assertEqual(found['change to "apps/shop/last.txt"'], "A binary file, added; its content is not shown.")
+        self.assertTrue(found['added file "apps/shop/past.txt", with line numbers'].startswith("1| aaaa"))
 
     def test_a_small_change_to_a_large_file_is_reviewed_without_the_whole_file(self) -> None:
         lines = [f"line {number}\n" for number in range(300)]
@@ -403,6 +609,13 @@ class EpicDocumentTests(RepositoryCase):
         self.assertEqual(self.epic_sections(found),
                          ["2-old/DESIGN.md", "2-old/PLAN.md", "10-new/DESIGN.md", "5-mid/PLAN.md", "1-first/PLAN.md"])
         self.assertEqual(found[f"epic document at the base commit: {self.EPICS}/2-old/PLAN.md"], "old plan")
+
+    def test_an_epic_the_change_touches_comes_before_the_documents_of_any_other_app(self) -> None:
+        head = self.repo.commit({f"{self.EPICS}/2-old/PLAN.md": "changed plan\n", "apps/other/src/x.py": "x = 1\n"})
+        prefix = "epic document at the base commit: "
+        titles = [title.removeprefix(prefix) for title in self.sections(head) if title.startswith(prefix)]
+        self.assertEqual(titles[:4], [f"{self.EPICS}/2-old/DESIGN.md", f"{self.EPICS}/2-old/PLAN.md",
+                                      "apps/other/docs/epics/7-else/PLAN.md", f"{self.EPICS}/10-new/DESIGN.md"])
 
     def test_from_the_first_epic_document_that_does_not_fit_the_rest_are_left_out_and_named(self) -> None:
         with mock.patch.object(ask, "MAX_EPIC_DOCUMENTS", 22):  # the last, two characters long, would still fit
@@ -617,6 +830,7 @@ class SendTests(unittest.TestCase):
         opener = FakeOpener([("POST", "/v1/responses", 504, {}, api_error("timeout", "slow"))])
         answer, limits = self.timed_send(opener, [late])
         self.assertIsInstance(answer, ask.NoAnswer)
+        self.assertEqual(str(answer), "HTTP 504; too little of the model's time was left to ask again")
         self.assertEqual(len(limits), 1)
         self.assertEqual(self.waits, [])
 

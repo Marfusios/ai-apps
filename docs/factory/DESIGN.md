@@ -756,9 +756,9 @@ the request holds what a review needs, in sections:
 - the standards as they are at the base commit: `AGENTS.md`, `docs/engineering.md`, the
   `AGENTS.md` of each app with a changed file under `apps/<app>/`, and for a document
   `factory/PLAN_FORMAT.md`;
-- the designs and plans of those apps at the base commit, an epic the change touches first
-  and then the newest, so that a step is read against its plan and a plan against its
-  design. A change under `packages/` alone brings no app's standards or documents with it,
+- the designs and plans of those apps at the base commit, the epics the change touches first,
+  whichever app they are in, and then each app's others from the newest, so that a step is
+  read against its plan and a plan against its design. A change under `packages/` alone brings no app's standards or documents with it,
   unlike the app checks, which run every app for it;
 - the change: every added file whole, every modified file as a diff, and every deleted file
   by its name;
@@ -766,18 +766,22 @@ the request holds what a review needs, in sections:
 
 Each section starts with a line that carries a token made for that request, after every
 reviewed text was written, so no file can forge a section. Some of a change is named but
-not given: the content of a deleted file, a lockfile, a binary file, the target of a link,
-a submodule, and the new content of a file that is too large to read and binary in its old
-or its new version, which may then be text. The prompts have the model say what it has not
-seen and report a file that is binary where its name says text.
+not given: the content of a deleted file, a lockfile, a binary file, the target of a link
+and a submodule. The prompts have the model say what it has not seen and report a file that
+is binary where its name says text.
 
 A change gets no review at all when the sections of its changed files together hold more
 than 400,000 characters, when a diff or a new file that would be given is alone more than
 400,000 bytes, or when it touches more than 300 files. Those sections hold the diffs, the new
 files with their line numbers, and one sentence for each file that is not given; such a
-file, a large image or a lockfile for example, never prevents a review by its size. A
-verdict therefore never stands for a diff or a new file that was cut for its size. Context that does not fit is left out and
-named to the model.
+file, a large image or a lockfile for example, does not prevent a review by its size. Each
+section counts whole as it is sent, with the line that marks it and names its file, and the
+text of a modified file given whole counts with its line numbers. A
+file is told from text by a NUL byte in its first 8,000 bytes, which is git's own rule; the
+request takes no more than those and one further read from git, and stops it there. A verdict
+therefore never stands for a diff or a new
+file that was cut for its size. Context that does not fit is left out and named to the
+model.
 
 The model is the repository variable `FACTORY_REVIEW_MODEL`, and `gpt-6.2-astra` when it is
 unset. When that model gives no answer, the one in `FACTORY_REVIEW_FALLBACK_MODEL` is asked,

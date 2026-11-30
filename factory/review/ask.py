@@ -45,13 +45,17 @@ MAX_REASON = 300  # characters of the server's own words that reach the log
 MAX_OUTPUT_TOKENS = 64_000  # reasoning included; the largest valid answer is about a third of it
 MAX_ANSWER_BYTES = 100_000  # what the workflow passes on from this job to the report: a test holds the two together
 
-# What one request may hold, in characters. A change past its limit gets no review at all, so that a verdict never
-# stands for a diff or a new file that was cut for its size. A deleted file is given by its name alone, and what is
-# context is left out instead, and named to the model.
+# What one request may hold, in characters as they are sent. A change past its limit gets no review at all, so that
+# a verdict never stands for a diff or a new file that was cut for its size. A deleted file is given by its name
+# alone, and what is context is left out instead, and named to the model.
 MAX_FILES = 300
-MAX_CHANGE = 400_000  # the diffs and the added files together
-MAX_FILE = 100_000  # one modified file given whole
-MAX_CONTENTS = 300_000  # the modified files given whole, together
+# The sections of the changed files together, each whole as it is sent, with the line that marks it and names its
+# file: a name may be written out far longer than it is, and what bounds these lines bounds the other places that
+# write the same names.
+MAX_CHANGE = 400_000
+MAX_FILE = 100_000  # the text of one modified file given whole, with its line numbers
+MAX_CONTENTS = 300_000  # those texts of the modified files given whole, together
+UTF8_BYTES = 4  # the most that one character takes
 MAX_EPIC_DOCUMENTS = 100_000
 MAX_STANDARD = 200_000  # one standards file
 MAX_DESCRIPTION = 60_000
@@ -68,6 +72,7 @@ EPIC_PATH = re.compile(r"apps/[^/]+/docs/epics/.+")
 APP = re.compile(r"apps/([a-z0-9][a-z0-9-]{0,62})/")
 EPIC_DIRECTORY = re.compile(r"([0-9]{1,9})-[a-z0-9][a-z0-9-]*")
 EPIC_DOCUMENTS = ("DESIGN.md", "PLAN.md")
+STANDARDS = ("AGENTS.md", "docs/engineering.md")  # of the whole repository; each touched app adds its own
 LOCKFILES = frozenset({
     "pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "uv.lock", "poetry.lock",
     "Pipfile.lock", "Cargo.lock", "go.sum", "composer.lock", "Gemfile.lock", "packages.lock.json",
@@ -76,9 +81,11 @@ LINK_MODE = "120000"
 SUBMODULE_MODE = "160000"
 BINARY_PREFIX = 8000  # git's own rule: a NUL byte in a file's first 8,000 bytes makes it binary
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git knows the empty tree without storing it
-# Git takes the directory it runs in for the work tree and reads `.gitattributes` there even for a diff of two
-# blobs, where `* -diff` would hide every diff. Attributes are read from the empty tree instead (git 2.43 and later).
+# Git takes the directory it runs in for the work tree and reads `.gitattributes` there even for two blobs.
+# Attributes are read from the empty tree instead (git 2.43 and later). What is text and what is binary is not
+# left to attributes in any case: the request reads each file's start itself and asks git for a diff of text.
 NO_ATTRIBUTES = ("-c", f"attr.tree={EMPTY_TREE}")
+LONE_SURROGATE = re.compile(f"[{chr(0xD800)}-{chr(0xDFFF)}]")
 NO_COMMON_COMMIT = 1  # the exit status of `merge-base` for two commits that share none
 RAW_ENTRY = re.compile(rb":([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([ADMT])")
 HAPPENED = {"A": "added", "M": "changed", "T": "changed"}
@@ -106,7 +113,11 @@ class PullRequest:
 
 @dataclass(frozen=True)
 class Change:
-    """One changed path: what happened to it, and its mode and blob on each side (zeros where there is none)."""
+    """One changed path: what happened to it, and its mode and blob on each side (zeros where there is none).
+
+    A byte of the path that is no UTF-8 stands in `path` as a lone surrogate, as Python's `surrogateescape` has it,
+    so that every name stays its own. Such a path is only ever shown through `_quoted`, which writes it in ASCII.
+    """
 
     status: str
     path: str
@@ -178,7 +189,7 @@ def _changes(repo: Path, merge_base: str, head: str) -> list[Change]:
         if entry is None:
             raise NoAnswer("git listed the change in a form the review does not know")
         old_mode, new_mode, old, new, status = (group.decode("ascii") for group in entry.groups())
-        found.append(Change(status, path.decode("utf-8", "replace"), old_mode, new_mode, old, new))
+        found.append(Change(status, path.decode("utf-8", "surrogateescape"), old_mode, new_mode, old, new))
     if len(fields) % 2:
         raise NoAnswer("git listed the change in a form the review does not know")
     return found
@@ -196,16 +207,13 @@ def _is_binary(data: bytes) -> bool:
     return b"\0" in data[:BINARY_PREFIX]
 
 
-def _binary_paths(repo: Path, merge_base: str, head: str) -> frozenset[str]:
-    """The changed paths git takes for binary on either side; for an added file that is its own content.
+def _starts_binary(repo: Path, sha: str) -> bool:
+    """Whether the blob is binary by git's own rule, told from its first bytes alone, whatever its size.
 
-    It is asked of git so that a large binary file, such as an image, is never read to find it out.
+    Only that start is taken from git. Git's word on a pair of blobs is not asked: it is about either side, and it
+    calls a text file past `core.bigFileThreshold` binary too.
     """
-    counts = _git(repo, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", merge_base, head,
-                  max_output=MAX_LISTING_BYTES)
-    marked = b"-\t-\t"  # where the counts of added and removed lines would stand
-    return frozenset(record.removeprefix(marked).decode("utf-8", "replace")
-                     for record in counts.split(b"\0") if record.startswith(marked))
+    return _is_binary(gitops.read_blob_prefix(repo, sha, BINARY_PREFIX))
 
 
 def _decoded(data: bytes) -> str:
@@ -221,8 +229,13 @@ def _numbered(text: str) -> str:
 
 
 def _quoted(path: str) -> str:
-    """The path as a JSON string, so that no file name can start a line or a section."""
-    return json.dumps(path, ensure_ascii=False)
+    """The path as a JSON string, so that no file name can start a line or a section.
+
+    A byte of the name that is no UTF-8 is written as the escape of the surrogate that stands for it, `\\udcff`
+    for the byte ff. No valid name reads like that, since a backslash of its own is written as two.
+    """
+    quoted = json.dumps(path, ensure_ascii=False)
+    return LONE_SURROGATE.sub(lambda found: f"\\u{ord(found.group()):04x}", quoted)
 
 
 def _too_large() -> NoAnswer:
@@ -230,26 +243,30 @@ def _too_large() -> NoAnswer:
                     f"{MAX_CHANGE:,} characters, or a diff or a new file alone to more than {MAX_CHANGE:,} bytes")
 
 
-def _hunks(repo: Path, change: Change) -> str | None:
-    """The hunks of a blob-to-blob diff, without git's header lines, which name only the two blob ids.
+def _hunks(repo: Path, change: Change) -> str:
+    """The hunks of a diff of two text blobs, without git's header lines, which name only the two blob ids.
 
-    None when git gives no hunk, which it does when one of the two blobs is binary.
+    The caller has seen that both blobs are text, so git is told to take them for text: neither an attribute nor
+    a file's size then makes git call one binary and give no hunk.
     """
     try:
-        diff = _git(repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=5", change.old, change.new,
-                    max_output=MAX_CHANGE)
+        diff = _git(repo, "diff", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=5",
+                    change.old, change.new, max_output=MAX_CHANGE)
     except gitops.GitOutputTooLarge:
         raise _too_large() from None
     lines = _decoded(diff).split("\n")
     first = next((index for index, line in enumerate(lines) if line.startswith("@@")), None)
-    return None if first is None else "\n".join(lines[first:]).rstrip("\n")
+    if first is None:  # two blobs that differ always give a hunk; an empty change must not pass for one that was read
+        raise gitops.GitError("diff", "output of an unexpected form")
+    return "\n".join(lines[first:]).rstrip("\n")
 
 
 @dataclass(frozen=True)
 class _Shown:
     """How one change is given: its section and, for a modified text file, the whole file as context.
 
-    `context` says that the whole file is wanted; `whole` is then its text, None when it is over the limit of one file.
+    `context` says that the whole file is wanted; `whole` is then its text with line numbers, as it is sent, and
+    None when that text is over the limit of one file.
     """
 
     title: str
@@ -263,7 +280,8 @@ def _unshown(change: Change, repo: Path) -> str | None:
     happened = HAPPENED[change.status]
     if change.new_mode == LINK_MODE:
         target = _blob(repo, change.new, MAX_LINK_BYTES)
-        named = _quoted(target.decode("utf-8", "replace")) if target is not None else "a target too long to show"
+        shown = target is not None  # written like a changed path, so that a target reads like the file it names
+        named = _quoted(target.decode("utf-8", "surrogateescape")) if shown else "a target too long to show"
         return f"A symbolic link, {happened}, to {named}; the review does not follow it."
     if change.new_mode == SUBMODULE_MODE:
         return f"A submodule, {happened}, at commit {change.new}; its content is not shown."
@@ -272,34 +290,40 @@ def _unshown(change: Change, repo: Path) -> str | None:
     return None
 
 
-def _show(repo: Path, change: Change, added_binary: frozenset[str]) -> _Shown:
+def _whole(repo: Path, sha: str) -> str | None:
+    """A modified file's text with line numbers, as it is sent; None when that is more than one file may take.
+
+    The limit is of characters, so the read allows for the bytes that so many characters can take in UTF-8. A text
+    past the limit is dropped here and not kept for a choice it cannot win.
+    """
+    data = _blob(repo, sha, MAX_FILE * UTF8_BYTES)
+    numbered = None if data is None else _numbered(_decoded(data))
+    return None if numbered is None or len(numbered) > MAX_FILE else numbered
+
+
+def _show(repo: Path, change: Change) -> _Shown:
     path = _quoted(change.path)
     if change.status == "D":
         return _Shown(f"deleted file {path}", "The file was removed.")
     sentence = _unshown(change, repo)
     if sentence is not None:
         return _Shown(f"change to {path}", sentence)
-    if change.old == change.new:
+    if change.old == change.new and change.old_mode in gitops.REGULAR_FILE_MODES:
+        # Only between two regular files does the same blob mean that the mode alone changed: a link's target is a
+        # blob too, and the file that holds the same bytes is new content to be read.
         return _Shown(f"change to {path}", f"The mode changed from {change.old_mode} to {change.new_mode}.")
-    was_file = change.status != "A" and change.old_mode not in (LINK_MODE, SUBMODULE_MODE)
-    hunks = _hunks(repo, change) if was_file else None
-    if hunks is not None:
+    if _starts_binary(repo, change.new):  # asked of the file itself, before anything is asked of git about the pair
+        return _Shown(f"change to {path}", f"A binary file, {HAPPENED[change.status]}; its content is not shown.")
+    was_file = change.old_mode in gitops.REGULAR_FILE_MODES
+    if was_file and not _starts_binary(repo, change.old):
         mode_changed = change.old_mode != change.new_mode
         mode = f"The mode changed from {change.old_mode} to {change.new_mode}.\n" if mode_changed else ""
-        data = _blob(repo, change.new, MAX_FILE)
-        return _Shown(f"change to {path}", mode + hunks, context=True, whole=None if data is None else _decoded(data))
-    # No diff of text can be given, so the new content is the change: it is given whole unless it is binary.
-    binary = _Shown(f"change to {path}", f"A binary file, {HAPPENED[change.status]}; its content is not shown.")
-    if change.status == "A" and change.path in added_binary:
-        return binary
+        hunks = mode + _hunks(repo, change)
+        return _Shown(f"change to {path}", hunks, context=True, whole=_whole(repo, change.new))
+    # There is no text before to compare with, so the new content is the change and is given whole.
     data = _blob(repo, change.new, MAX_CHANGE)
-    if data is None and was_file:  # git gave no hunk, so one side is binary; this one is too large to say which
-        return _Shown(f"change to {path}", "One side of this change is binary, and the new content is larger than "
-                                           "the review reads; it is not shown.")
     if data is None:
         raise _too_large()
-    if _is_binary(data):
-        return binary
     whole = _numbered(_decoded(data))
     if change.status == "A":
         return _Shown(f"added file {path}, with line numbers", whole)
@@ -312,20 +336,23 @@ def _apps(paths: Sequence[str]) -> list[str]:
 
 
 def _epic_documents(repo: Path, base: str, apps: Sequence[str], paths: Sequence[str]) -> list[str]:
-    """The designs and plans of the touched apps at the base: an epic the change touches first, then the newest."""
-    found = []
-    for app in apps:
+    """The designs and plans of the touched apps at the base.
+
+    The epics the change touches come first, whichever app they are in; then each app's other epics, the newest
+    first. The order matters because the documents share one limit of size.
+    """
+    epics = []  # (untouched, the app's place, minus the epic's number, the epic's directory)
+    for place, app in enumerate(apps):
         root = f"apps/{app}/docs/epics"
-        epics = [name for kind, name in gitops.list_directory(repo, base, root) or ()
-                 if kind == "tree" and EPIC_DIRECTORY.fullmatch(name)]
-
-        def order(name: str, root: str = root) -> tuple[bool, int]:
-            untouched = not any(path.startswith(f"{root}/{name}/") for path in paths)
-            return untouched, -int(EPIC_DIRECTORY.fullmatch(name).group(1))
-
-        for epic in sorted(epics, key=order):
-            files = {name for kind, name in gitops.list_directory(repo, base, f"{root}/{epic}") or () if kind == "blob"}
-            found += [f"{root}/{epic}/{name}" for name in EPIC_DOCUMENTS if name in files]
+        for kind, name in gitops.list_directory(repo, base, root) or ():
+            number = EPIC_DIRECTORY.fullmatch(name) if kind == "tree" else None
+            if number is not None:
+                untouched = not any(path.startswith(f"{root}/{name}/") for path in paths)
+                epics.append((untouched, place, -int(number.group(1)), f"{root}/{name}"))
+    found = []
+    for *_, directory in sorted(epics):
+        files = {name for kind, name in gitops.list_directory(repo, base, directory) or () if kind == "blob"}
+        found += [f"{directory}/{name}" for name in EPIC_DOCUMENTS if name in files]
     return found
 
 
@@ -333,6 +360,14 @@ def _read_at(repo: Path, commit: str, path: str, limit: int) -> str | None:
     """The text of the regular file at a plain path; None when there is none or it is binary."""
     data = gitops.read_file(repo, commit, path, limit)
     return None if data is None or _is_binary(data) else _decoded(data)
+
+
+def _section(token: str, title: str, body: str) -> str:
+    """One section as it is sent: the empty line after the section before it, the line that marks it, and its body.
+
+    The material is these texts one after another, so the length of one is what its section takes of a request.
+    """
+    return f"\n===== {token} {title} =====\n{body.rstrip(chr(10))}\n"
 
 
 class _Sections:
@@ -344,7 +379,7 @@ class _Sections:
         self.left_out: list[str] = []
 
     def add(self, title: str, body: str) -> None:
-        self._parts.append(f"===== {self._token} {title} =====\n{body.rstrip(chr(10))}\n")
+        self._parts.append(_section(self._token, title, body))
 
     def leave_out(self, path: str, what: str) -> None:
         self.left_out.append(f"{_quoted(path)}: {what}, {TOO_LARGE}")
@@ -352,7 +387,7 @@ class _Sections:
     def text(self) -> str:
         if self.left_out:
             self.add("not shown", "\n".join(self.left_out))
-        return "\n".join(self._parts)
+        return "".join(self._parts).removeprefix("\n")  # nothing comes before the first section
 
 
 def _pull_request_text(pull: PullRequest) -> str:
@@ -376,7 +411,7 @@ def _messages(repo: Path, merge_base: str, head: str) -> str:
 
 
 def _add_standards(sections: _Sections, repo: Path, base: str, kind: str, apps: Sequence[str]) -> None:
-    paths = ["AGENTS.md", "docs/engineering.md", *(f"apps/{app}/AGENTS.md" for app in apps)]
+    paths = [*STANDARDS, *(f"apps/{app}/AGENTS.md" for app in apps)]
     for path in [*paths, "factory/PLAN_FORMAT.md"] if kind == "document" else paths:
         try:
             text = _read_at(repo, base, path, MAX_STANDARD)
@@ -403,27 +438,30 @@ def _add_epic_documents(sections: _Sections, repo: Path, base: str, documents: S
 
 
 def _add_whole_files(sections: _Sections, shown: Sequence[tuple[Change, _Shown]]) -> None:
-    """Add the modified files whole, the smallest first while they fit, in the order of the listing."""
+    """Add the modified files whole, the smallest first while they fit, in the order of the listing.
+
+    A file's size is that of its text as it is sent: line numbers make a file of short lines several times longer.
+    """
     candidates = sorted((len(given.whole), index) for index, (_, given) in enumerate(shown) if given.whole is not None)
     room = MAX_CONTENTS
     kept = set()
     for size, index in candidates:
-        if size <= MAX_FILE and size <= room:
+        if size <= room:
             room -= size
             kept.add(index)
     for index, (change, given) in enumerate(shown):
         if index in kept:
-            sections.add(f"file {_quoted(change.path)} at the head commit, with line numbers", _numbered(given.whole))
+            sections.add(f"file {_quoted(change.path)} at the head commit, with line numbers", given.whole)
         elif given.context:
             sections.leave_out(change.path, "the whole file at the head commit")
 
 
-def _shown_changes(repo: Path, changes: Sequence[Change],
-                   added_binary: frozenset[str]) -> Iterator[tuple[Change, _Shown]]:
+def _shown_changes(repo: Path, changes: Sequence[Change], token: str) -> Iterator[tuple[Change, _Shown]]:
+    """Each change with how it is given; the reading stops at the change whose section passes the limit."""
     used = 0
     for change in changes:
-        given = _show(repo, change, added_binary)
-        used += len(given.body)
+        given = _show(repo, change)
+        used += len(_section(token, given.title, given.body))
         if used > MAX_CHANGE:
             raise _too_large()
         yield change, given
@@ -441,7 +479,7 @@ def _gather(repo: Path, pull: PullRequest, token: str) -> Material:
     paths = [change.path for change in changes]
     kind = kind_of(pull.head_ref, paths)
     apps = _apps(paths)
-    shown = list(_shown_changes(repo, changes, _binary_paths(repo, merge_base, pull.head)))
+    shown = list(_shown_changes(repo, changes, token))
     sections = _Sections(token)
     sections.add("pull request", _pull_request_text(pull))
     sections.add("commit messages", _messages(repo, merge_base, pull.head))
@@ -622,11 +660,12 @@ def send(body: Mapping, key: str, *, opener: Callable = DEFAULT_OPENER,
             raise NoAnswer(f"the request did not get through ({type(error).__name__})") from None
         if reply.status == 200:
             break
+        if reply.status not in RETRIED or attempt == ATTEMPTS:
+            raise NoAnswer(_reason(reply, key))
         wait = _wait(reply.retry_after)
-        if reply.status in RETRIED and attempt < ATTEMPTS and deadline - clock() - wait >= MIN_ATTEMPT_SECONDS:
-            sleep(wait)
-            continue
-        raise NoAnswer(_reason(reply, key))
+        if deadline - clock() - wait < MIN_ATTEMPT_SECONDS:  # the body was not read, so the status is all there is
+            raise NoAnswer(f"{_reason(reply, key)}; too little of the model's time was left to ask again")
+        sleep(wait)
     if len(reply.body) > MAX_RESPONSE_BYTES:
         raise NoAnswer("the response is too long")
     try:

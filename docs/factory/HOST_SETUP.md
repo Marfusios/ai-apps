@@ -344,8 +344,9 @@ the first gives no answer, and the provider may count the tokens of an attempt t
 step of this repository's first epic is about 145,000 characters of material; the first review,
 of the pull request that made this change, sent 381,000 characters, which the provider counted as
 100,000 input tokens and answered in two minutes. The review's comment names
-the model that answered, or the first model when none did. When a review could not run, the Review
-workflow's run says why. Look in this order:
+the model that answered, or the first model when none did; it says `unknown` when the job ended
+before the request could name one, which is the case in the first two points below. When a review
+could not run, the Review workflow's run says why. Look in this order:
 
 1. A step of the `ask` job that ended with an error before any request: the head commit could not
    be fetched, or a variable holds a value the request refuses, which the step's log names.

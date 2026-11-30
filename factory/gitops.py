@@ -89,9 +89,10 @@ def _environment(token: str | None) -> dict[str, str]:
 class _Output:
     """Git's standard output, collected up to a limit by a thread that alone reads and closes the pipe."""
 
-    def __init__(self, stream: BinaryIO, limit: int | None) -> None:
+    def __init__(self, stream: BinaryIO, limit: int | None, keep_prefix: bool = False) -> None:
         self._stream = stream
         self._limit = limit
+        self._keep_prefix = keep_prefix  # past the limit, keep the output up to it instead of none of it
         self._chunks: list[bytes] = []
         self._size = 0
         self.too_large = False
@@ -102,6 +103,8 @@ class _Output:
             while chunk := self._stream.read(CHUNK):
                 self._size += len(chunk)
                 if self._limit is not None and self._size > self._limit:
+                    if self._keep_prefix:
+                        self._chunks.append(chunk[:self._limit - (self._size - len(chunk))])
                     self.too_large = True
                     return
                 self._chunks.append(chunk)
@@ -153,8 +156,11 @@ def _kill(process: subprocess.Popen) -> None:
 
 
 def _run(argv: list[str], env: dict[str, str], input: bytes | None, timeout: int,
-         limit: int | None) -> tuple[int, bytes | None]:
-    """Run git and return its exit status and output; the output is None when git printed more than `limit`.
+         limit: int | None, keep_prefix: bool = False) -> tuple[int | None, bytes | None]:
+    """Run git and return its exit status and output.
+
+    When git printed more than `limit` it was killed and has no status of its own: the status is then None, which
+    no exit of a process is, and the output is None too, or with `keep_prefix` its first `limit` bytes.
 
     Threads read git's output and write its input, each the only user of its pipe. On an overflow or at the
     timeout git is killed, and the threads then have LINGER_SECONDS to end before they are abandoned, so a
@@ -164,7 +170,7 @@ def _run(argv: list[str], env: dict[str, str], input: bytes | None, timeout: int
     with subprocess.Popen(argv, bufsize=0, stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
                           start_new_session=os.name == "posix") as process:
-        output = _Output(process.stdout, limit)
+        output = _Output(process.stdout, limit, keep_prefix)
         threads = [_start(output.collect)]
         if input is not None:
             threads.append(_start(_feed, process.stdin, input))
@@ -177,7 +183,7 @@ def _run(argv: list[str], env: dict[str, str], input: bytes | None, timeout: int
         for thread in threads:
             thread.join(max(linger - time.monotonic(), 0))
     if output.too_large:
-        return -1, None
+        return None, output.data if keep_prefix else None
     if not exited:
         raise subprocess.TimeoutExpired(argv, timeout)
     if output.broken:
@@ -403,6 +409,35 @@ def read_file(repo: Path, commit: str, path: str, limit: int) -> bytes | None:
     if status != 0:
         raise GitError("cat-file", status)
     return data
+
+
+def read_blob_prefix(repo: Path, blob: str, length: int) -> bytes:
+    """The first `length` bytes of the blob with that id, or the whole of a shorter one.
+
+    Git is stopped as soon as it has printed more than that: this process holds the prefix alone and takes at most
+    one read of the pipe, CHUNK bytes, past it. What git itself does to produce those bytes, such as rebuilding
+    a packed blob, is not bounded here. A git that fails only after it has printed more than the prefix is not
+    noticed, since it is stopped at that point: the bytes it printed are returned.
+
+    The id must be the blob's own: git would also print the blob that an annotated tag names, so the object's type
+    is asked first. An id of another form, one the repository lacks, one that names no blob, a length that is no
+    count, and a git that fails or dies all raise GitError.
+    """
+    if not isinstance(length, int) or isinstance(length, bool) or length < 0:
+        raise GitError("read", "refused: a length must be a whole number that is not negative")
+    kind_status, kind = _plumbing(repo, "cat-file", "-t", _checked_commit(blob), max_output=ENTRY_LIMIT)
+    if kind_status != 0 or kind.strip() != b"blob":
+        raise GitError("cat-file", kind_status or "refused: the id names no blob")
+    argv = ["git", f"--git-dir={repo}", *NO_MAINTENANCE, NO_REPLACE, "cat-file", "blob", blob]
+    try:
+        status, output = _run(argv, _environment(None), None, TIMEOUT_SECONDS, length, keep_prefix=True)
+    except subprocess.TimeoutExpired:
+        raise GitError("cat-file", "timeout") from None
+    except OSError as error:
+        raise GitError("cat-file", type(error).__name__) from None
+    if status not in (0, None):  # None: stopped at the limit, with the prefix read
+        raise GitError("cat-file", status)
+    return output
 
 
 class MirrorReader:
