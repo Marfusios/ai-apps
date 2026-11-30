@@ -194,14 +194,14 @@ class ReviewWorkflowTests(unittest.TestCase):
         self.assertEqual(holders, ["ask"])
         self.assertIn("OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}", steps(ask)["ask"])
 
-    def test_no_job_ever_checks_out_the_pull_requests_files(self) -> None:
+    def test_each_job_checks_out_once_and_only_the_base_commit(self) -> None:
         self.assertNotIn("refs/pull", self.text)
-        self.assertNotIn("head.sha }}\n          fetch", self.text)
         for name, block in self.jobs.items():
             with self.subTest(name):
-                checkout = steps(block)[CHECKOUT]
-                self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", checkout)
-                self.assertIn("persist-credentials: false", checkout)
+                checkouts = [step for step in steps(block).values() if "actions/checkout@" in step]  # whatever its id
+                self.assertEqual(len(checkouts), 1)
+                self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", checkouts[0])
+                self.assertIn("persist-credentials: false", checkouts[0])
 
     def test_no_action_of_a_model_provider_is_used(self) -> None:
         used = sorted(set(re.findall(r"uses:\s*(\S+)@", self.text)))
@@ -273,7 +273,8 @@ class ReviewWorkflowTests(unittest.TestCase):
         self.assertIn("answer: ${{ steps.answer.outputs.answer }}", block)
         self.assertIn("model: ${{ steps.answer.outputs.model }}", block)
         script = run_blocks(steps(block)["answer"])[0]
-        self.assertIn('[ "$(wc -c < "$RUNNER_TEMP/answer.json")" -le 100000 ]', script)
+        self.assertIn('size=$(wc -c < "$RUNNER_TEMP/answer.json")', script)
+        self.assertIn('if [ "$size" -gt 0 ] && [ "$size" -le 100000 ]; then', script)
         self.assertIn('cat "$RUNNER_TEMP/answer.json"', script)
         self.assertIn('echo "answer<<$delimiter"', script)
         self.assertIn("/dev/urandom", script)
@@ -281,6 +282,14 @@ class ReviewWorkflowTests(unittest.TestCase):
         # The name is the request's own argument, already checked; it is still cut down to a model name's characters.
         self.assertIn("tr -cd 'A-Za-z0-9._:-' < \"$RUNNER_TEMP/model.txt\"", script)
         self.assertIn('echo "model=$model"', script)
+
+    def test_an_answer_too_large_to_pass_on_is_said_in_the_log_and_not_in_the_output(self) -> None:
+        script = run_blocks(steps(self.jobs["ask"])["answer"])[0]
+        self.assertIn('if [ "$size" -gt 100000 ]; then', script)
+        warning = re.search(r'echo "::warning::[^"`]+"', script)
+        self.assertIsNotNone(warning, "the dropped answer is reported by a warning line")
+        self.assertIn("$size bytes", warning.group(0))
+        self.assertLess(warning.start(), script.index("{"))  # before the lines that go to the output file
 
     def test_the_job_that_comments_holds_no_secret_and_runs_only_base_code(self) -> None:
         block = self.jobs["review"]

@@ -352,7 +352,10 @@ here. The other differences that matter:
   `factory/review/ask.py`, which reads the change from git objects and sends it with its context
   in one request to the provider's Responses API; the prompts were rewritten for a reviewer that
   reads only what the request holds. Section 11 of the design describes it, and the text of Task 2
-  above stays as the record of the first plan.
+  above stays as the record of the first plan. The first review was of the pull request that made
+  the switch, #28: 381,000 characters of material, which the provider counted as 100,000 input
+  tokens, an answer in two minutes, and six findings, each of which held against the code and was
+  fixed before the merge.
 - **GitHub client.** A redirect to a malformed location is refused, a rate limit on the first
   request of a download raises `RateLimited`, and a GraphQL answer that reports errors raises
   `GraphQLRefused`, which tells an object that does not exist from other refusals.

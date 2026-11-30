@@ -39,7 +39,8 @@ MAX_REASON = 300  # characters of the server's own words that reach the log
 MAX_OUTPUT_TOKENS = 64_000  # reasoning included; the largest valid answer is about a third of it
 
 # What one request may hold, in characters. A change past its limit gets no review at all, so that a verdict never
-# stands for a change the model saw only part of; what is context is left out instead, and named to the model.
+# stands for a diff or a new file that was cut for its size. A deleted file is given by its name alone, and what is
+# context is left out instead, and named to the model.
 MAX_FILES = 300
 MAX_CHANGE = 400_000  # the diffs and the added files together
 MAX_FILE = 100_000  # one modified file given whole

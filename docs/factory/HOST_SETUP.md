@@ -337,9 +337,13 @@ settings, under Secrets and variables, Actions:
 | `FACTORY_REVIEW_FALLBACK_MODEL` | Repository variable, optional | The model that is asked when the first gives no answer. Empty or unset: `gpt-6.2-sol`. |
 | `FACTORY_REVIEW_EFFORT` | Repository variable, optional | The reasoning effort of the request. Empty or unset: `high`. |
 
-Each review is one request to the provider's Responses API that holds the change and its context
-(design section 11), so a review costs the provider's price for that many tokens. A plan step of
-this repository's first epic is about 145,000 characters of material. The review's comment names
+A review is usually one request to the provider's Responses API that holds the change and its
+context (design section 11), and costs the provider's price for that many tokens. It can be more
+than one: a request is sent once more after a server error, and again to the fallback model when
+the first gives no answer, and the provider may count the tokens of an attempt that failed. A plan
+step of this repository's first epic is about 145,000 characters of material; the first review,
+of the pull request that made this change, sent 381,000 characters, which the provider counted as
+100,000 input tokens and answered in two minutes. The review's comment names
 the model that answered, or the first model when none did. When a review could not run, the log of
 the `ask` job of the Review workflow says why, in a line that starts with `no answer:`, and it
 says how many characters were sent and how many tokens the provider counted.

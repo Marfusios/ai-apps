@@ -27,7 +27,7 @@ of the changed files (`added file`, `change to` and `deleted file`) stand togeth
   binary or a link before and is text now is given whole with line numbers instead. For a file whose content
   is not given (a lockfile, a binary file, a link, a submodule), and for a file whose mode alone changed, it
   is one sentence that says so.
-- `deleted file <path>`: a file the change removes.
+- `deleted file <path>`: a file the change removes. Its content is not given.
 - `file <path> at the head commit, with line numbers`: a modified file, whole, as the context of its diff.
 - `not shown`: the context that was left out for its size: a whole file, an epic document or a standards
   file.

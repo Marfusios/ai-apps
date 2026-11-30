@@ -3,8 +3,12 @@ name: Review
 # Two jobs with nothing in common but the answer. The `ask` job holds the API key and may only read. It checks out
 # the pull request's base commit and runs that commit's code, which reads the change from git objects and sends it
 # to the review model in one API request. Nothing of the pull request is checked out or run, and the prompt, the
-# schema and the request are the base commit's, so that the pull request cannot change how it is reviewed. The
-# `review` job may comment but holds no secret, and also runs only code from the base commit.
+# schema and the request are the base commit's, so the files of a pull request cannot change how it is reviewed.
+# The `review` job may comment but holds no secret, and also runs only code from the base commit.
+#
+# This file itself is the one exception: GitHub runs a pull request's own copy of a workflow. The factory's App has
+# no permission to push workflow files, so a pull request the factory opens cannot change it; a person who can push
+# a branch can, which is the accepted risk "branch writers" in section 7 of docs/factory/DESIGN.md.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -66,11 +70,18 @@ jobs:
           if [ -f "$RUNNER_TEMP/model.txt" ]; then
             model=$(tr -cd 'A-Za-z0-9._:-' < "$RUNNER_TEMP/model.txt" | head -c 100)
           fi
+          size=0
+          if [ -f "$RUNNER_TEMP/answer.json" ]; then
+            size=$(wc -c < "$RUNNER_TEMP/answer.json")
+          fi
+          if [ "$size" -gt 100000 ]; then
+            echo "::warning::The answer is $size bytes, more than the 100000 that are passed on, so the report gets none."
+          fi
           delimiter="answer-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
           {
             echo "model=$model"
             echo "answer<<$delimiter"
-            if [ -f "$RUNNER_TEMP/answer.json" ] && [ "$(wc -c < "$RUNNER_TEMP/answer.json")" -le 100000 ]; then
+            if [ "$size" -gt 0 ] && [ "$size" -le 100000 ]; then
               cat "$RUNNER_TEMP/answer.json"
               echo
             fi

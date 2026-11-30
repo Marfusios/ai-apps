@@ -726,8 +726,11 @@ its review already. The workflow has two jobs that share nothing but the answer:
   changed files as blobs by their ids, so that no file name reaches git as a path, no link
   is followed and nothing of the pull request is run. It sends the change to the model in one
   call to the provider's Responses API, with a review prompt and a required answer schema.
-  The request, the prompt and the schema are the base commit's, never the head's, so a pull
-  request cannot change how it is reviewed. The prompt for documents is used when the head
+  The request, the prompt and the schema are the base commit's, never the head's, so the
+  files of a pull request cannot change how it is reviewed. The workflow file is the one
+  exception, since GitHub runs a pull request's own copy of it: the factory's App cannot push
+  a workflow file, so a pull request the factory opens cannot change it, and a person who can
+  push a branch is trusted (section 7, branch writers). The prompt for documents is used when the head
   branch is `factory/design-<epic>` or `factory/plan-<epic>`, or when every changed file lies
   under `apps/<app>/docs/epics/`, and the prompt for code otherwise. The branch and the paths
   decide, not a label: the bot labels a pull request only after opening it, so a label could
@@ -755,16 +758,18 @@ the request holds what a review needs, in sections:
 - the designs and plans of the touched apps at the base commit, an epic the change touches
   first and then the newest, so that a step is read against its plan and a plan against its
   design;
-- the change: every added file whole, and every modified file as a diff;
+- the change: every added file whole, every modified file as a diff, and every deleted file
+  by its name;
 - every modified file whole with line numbers, the smallest first while they fit.
 
 Each section starts with a line that carries a token made for that request, after every
-reviewed text was written, so no file can forge a section. A lockfile, a binary file, the
-target of a link and a submodule are named but not given, and the prompts have the model
-say what it has not seen and report a file that is binary where its name says text. A
-change of more than 400,000 characters of diffs and new files, or of more than 300 files,
-gets no review at all, so a verdict never stands for a change the model saw only part of.
-Context that does not fit is left out and named to the model.
+reviewed text was written, so no file can forge a section. Some of a change is named but
+not given: the content of a deleted file, a lockfile, a binary file, the target of a link
+and a submodule. The prompts have the model say what it has not seen and report a file that
+is binary where its name says text. A change of more than 400,000 characters of diffs and
+new files, or of more than 300 files, gets no review at all, so a verdict never stands for a
+diff or a new file that was cut for its size. Context that does not fit is left out and
+named to the model.
 
 The model is the repository variable `FACTORY_REVIEW_MODEL`, and `gpt-6.2-astra` when it is
 unset. When that model gives no answer, the one in `FACTORY_REVIEW_FALLBACK_MODEL` is asked,
