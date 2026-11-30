@@ -43,6 +43,7 @@ MAX_RESPONSE_BYTES = 2_000_000
 MAX_ERROR_BYTES = 20_000
 MAX_REASON = 300  # characters of the server's own words that reach the log
 MAX_OUTPUT_TOKENS = 64_000  # reasoning included; the largest valid answer is about a third of it
+MAX_ANSWER_BYTES = 100_000  # what the workflow passes on from this job to the report: a test holds the two together
 
 # What one request may hold, in characters. A change past its limit gets no review at all, so that a verdict never
 # stands for a diff or a new file that was cut for its size. A deleted file is given by its name alone, and what is
@@ -225,8 +226,8 @@ def _quoted(path: str) -> str:
 
 
 def _too_large() -> NoAnswer:
-    return NoAnswer(f"the change is larger than the review reads: its diffs and new files come to more than "
-                    f"{MAX_CHANGE:,} characters, or one of them alone to more than {MAX_CHANGE:,} bytes")
+    return NoAnswer(f"the change is larger than the review reads: the sections of its changed files come to more than "
+                    f"{MAX_CHANGE:,} characters, or a diff or a new file alone to more than {MAX_CHANGE:,} bytes")
 
 
 def _hunks(repo: Path, change: Change) -> str | None:
@@ -536,10 +537,12 @@ def _exchange(request: urllib.request.Request, timeout: float, opener: Callable)
         with contextlib.closing(opener(request, timeout=timeout)) as response:
             return _Reply(response.status, response.read(MAX_RESPONSE_BYTES + 1))
     except urllib.error.HTTPError as error:
-        try:
+        try:  # the body only explains the status, so one that cannot be read is an empty one
             body = error.read(MAX_ERROR_BYTES)
-        except (OSError, ValueError, AttributeError):  # AttributeError: an error that came without a body
+        except (OSError, ValueError, AttributeError, http.client.HTTPException):  # AttributeError: it came without one
             body = b""
+        with contextlib.suppress(OSError, AttributeError):
+            error.close()
         return _Reply(error.code, body, error.headers.get("Retry-After") if error.headers is not None else None)
 
 
@@ -641,6 +644,9 @@ def _checked(answer: str) -> str:
 
     The problems named never repeat the answer's own text, so they may stand in the log.
     """
+    size = len(answer.encode("utf-8", "replace"))
+    if size > MAX_ANSWER_BYTES:
+        raise NoAnswer(f"the answer is {size:,} bytes, more than the {MAX_ANSWER_BYTES:,} that are passed on")
     try:
         problems = report.validate(json.loads(answer))
     except (ValueError, RecursionError):

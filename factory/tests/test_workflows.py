@@ -297,6 +297,7 @@ class ReviewWorkflowTests(unittest.TestCase):
         script = run_blocks(steps(block)["answer"])[0]
         self.assertIn('size=$(wc -c < "$RUNNER_TEMP/answer.json")', script)
         self.assertIn('if [ "$size" -gt 0 ] && [ "$size" -le 100000 ]; then', script)
+        self.assertEqual(ask.MAX_ANSWER_BYTES, 100000)  # the request holds itself to what this step passes on
         self.assertIn('cat "$RUNNER_TEMP/answer.json"', script)
         self.assertIn('echo "answer<<$delimiter"', script)
         self.assertIn("/dev/urandom", script)

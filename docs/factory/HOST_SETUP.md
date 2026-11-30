@@ -345,14 +345,18 @@ step of this repository's first epic is about 145,000 characters of material; th
 of the pull request that made this change, sent 381,000 characters, which the provider counted as
 100,000 input tokens and answered in two minutes. The review's comment names
 the model that answered, or the first model when none did. When a review could not run, the Review
-workflow's run says why, in one of three places:
+workflow's run says why. Look in this order:
 
-- The log of the `ask` job has a line `<model> gave no answer:` for each model that was asked: with
-  the provider's own code and message when the request failed, or with the rule the answer broke
-  when it was not of the form asked for. A line that starts with `no answer:` with no such line
-  before it means that nothing was sent, for example because the change is too large.
-- A warning on the `ask` job says that a model's answer was too large to pass on to the report.
-- When neither is there, the `review` job could not fit the answer into one comment.
+1. A step of the `ask` job that ended with an error before any request: the head commit could not
+   be fetched, or a variable holds a value the request refuses, which the step's log names.
+2. In the log of the step that asks, a line `<model> gave no answer:` for each model that was
+   asked: with the provider's own code and message when the request failed, or with what was
+   wrong with the answer when it was not of the form asked for or too large to pass on. A line
+   that starts with `no answer:` with no such line before it means that nothing was sent, for
+   example because the change is too large.
+3. A warning on the `ask` job that an answer was too large to pass on, which is a last guard
+   behind the same check in the request.
+4. When none of these is there, the `review` job could not fit the answer into one comment.
 
 The `ask` log also says how many characters were sent and how many tokens the provider counted for
 each response it completed; a request that failed outright has no count.

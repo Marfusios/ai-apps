@@ -1,6 +1,7 @@
 """Tests for the request that asks the review model about a pull request."""
 
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -16,6 +17,7 @@ from unittest import mock
 from factory.github_api import NoRedirect
 from factory.review import ask
 from factory.tests.fakes import FakeOpener
+from factory.tests.fakes import message as headers
 from factory.tests.gitrepo import SUBMODULE_MODE, Repo
 
 TOKEN = "0123456789abcdef"
@@ -618,6 +620,26 @@ class SendTests(unittest.TestCase):
         self.assertEqual(len(limits), 1)
         self.assertEqual(self.waits, [])
 
+    def test_a_server_error_whose_body_breaks_off_is_still_asked_once_more(self) -> None:
+        class BreaksOff(io.BytesIO):
+            def read(self, *amount: int) -> bytes:
+                raise http.client.IncompleteRead(b"")
+
+        busy = urllib.error.HTTPError(ask.API_URL, 503, "busy", headers({"Retry-After": "3"}), BreaksOff())
+        opener = FakeOpener([("POST", "/v1/responses", busy, {}, b""), ("POST", "/v1/responses", 200, {}, response())])
+        self.assertEqual(self.send(opener), response())
+        self.assertEqual(self.waits, [3])
+
+    def test_a_refusal_whose_body_breaks_off_still_gives_its_status(self) -> None:
+        class BreaksOff(io.BytesIO):
+            def read(self, *amount: int) -> bytes:
+                raise http.client.IncompleteRead(b"")
+
+        refused = urllib.error.HTTPError(ask.API_URL, 400, "bad", headers({}), BreaksOff())
+        with self.assertRaises(ask.NoAnswer) as caught:
+            self.send(FakeOpener([("POST", "/v1/responses", refused, {}, b"")]))
+        self.assertEqual(str(caught.exception), "HTTP 400")
+
     def test_a_second_failure_is_no_answer(self) -> None:
         opener = FakeOpener([("POST", "/v1/responses", 503, {}, api_error("server_is_overloaded", "busy"))] * 2)
         with self.assertRaises(ask.NoAnswer) as caught:
@@ -820,6 +842,19 @@ class MainTests(RepositoryCase):
         self.assertIn("gpt-first gave no answer: the answer is not of the form asked for: summary must be 1 to 2000 "
                       "characters (1200 input tokens, 340 output tokens were counted)", printed)
 
+    def test_an_answer_too_large_to_pass_on_to_the_report_goes_to_the_fallback(self) -> None:
+        finding = {"severity": "minor", "file": "a.py", "line": 1, "title": "Long", "detail": "é" * 2000}
+        large = json.dumps({"summary": "Fine.", "findings": [finding] * 30}, ensure_ascii=False)
+        size = len(large.encode("utf-8"))
+        self.assertGreater(size, ask.MAX_ANSWER_BYTES)  # and still an answer the report would take
+        opener = FakeOpener([self.answered(large), self.answered()])
+        status, printed = self.run_main(opener, "--fallback-model", "gpt-second")
+        self.assertEqual(status, 0)
+        self.assertEqual(self.answer_out.read_text(encoding="utf-8"), ANSWER)
+        self.assertEqual(self.model_out.read_text(encoding="utf-8"), "gpt-second")
+        self.assertIn(f"gpt-first gave no answer: the answer is {size:,} bytes, more than the "
+                      f"{ask.MAX_ANSWER_BYTES:,} that are passed on", printed)
+
     def test_an_answer_that_is_no_json_or_breaks_several_rules_is_no_answer(self) -> None:
         broken = json.dumps({"summary": "", "findings": [{"severity": "huge"}]})
         for name, text, reason in (("no JSON", "It looks fine to me.", "it is not JSON"),
@@ -922,8 +957,8 @@ class FilesTests(unittest.TestCase):
     def test_the_design_names_the_limits_past_which_a_change_gets_no_review(self) -> None:
         design = (REVIEW_DIR.parents[1] / "docs" / "factory" / "DESIGN.md").read_text(encoding="utf-8")
         text = " ".join(design.split())
-        self.assertIn(f"come to more than {ask.MAX_CHANGE:,} characters", text)
-        self.assertIn(f"one of them alone is more than {ask.MAX_CHANGE:,} bytes", text)
+        self.assertIn(f"sections of its changed files together come to more than {ask.MAX_CHANGE:,} characters", text)
+        self.assertIn(f"a diff or a new file alone is more than {ask.MAX_CHANGE:,} bytes", text)
         self.assertIn(f"touches more than {ask.MAX_FILES} files", text)
 
     def test_the_module_needs_only_the_git_reader_the_redirect_rule_and_the_report_of_the_factory(self) -> None:
