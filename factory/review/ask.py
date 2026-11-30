@@ -1,8 +1,12 @@
 """Ask the review model about a pull request: gather the change from git objects and send it in one API request.
 
-Nothing of the pull request is run and no file of a work tree is opened. The changed files come from one listing of
-two commits and are read as blobs by their ids, so a file name never reaches git as a path and a link is never
+Nothing of the pull request is run, and only git objects are read. The changed files come from one listing of two
+commits and are read as blobs by their ids, so a file name never reaches git as a path and a link is never
 followed; the standards and the epic documents are read at the base commit through the factory's strict readers.
+No replace ref changes what is read, and attributes come from the empty tree, not from the directory git runs in.
+Git older than 2.43 does not know that setting and would read a `.gitattributes` there, so run this module in a
+checkout of the base commit, as the workflow does, and never in one that holds the pull request's files.
+
 The answer is written as the model gave it: `factory.review.report` checks it.
 """
 
@@ -62,6 +66,12 @@ LOCKFILES = frozenset({
 })
 LINK_MODE = "120000"
 SUBMODULE_MODE = "160000"
+BINARY_PREFIX = 8000  # git's own rule: a NUL byte in a file's first 8,000 bytes makes it binary
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git knows the empty tree without storing it
+# Git takes the directory it runs in for the work tree and reads `.gitattributes` there even for a diff of two
+# blobs, where `* -diff` would hide every diff. Attributes are read from the empty tree instead (git 2.43 and later).
+NO_ATTRIBUTES = ("-c", f"attr.tree={EMPTY_TREE}")
+NO_COMMON_COMMIT = 1  # the exit status of `merge-base` for two commits that share none
 RAW_ENTRY = re.compile(rb":([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([ADMT])")
 HAPPENED = {"A": "added", "M": "changed", "T": "changed"}
 MODEL = re.compile(r"[A-Za-z0-9._:-]{1,100}")
@@ -133,12 +143,26 @@ def kind_of(head_ref: str, paths: Sequence[str]) -> str:
 
 
 def _git(repo: Path, *args: str, max_output: int) -> bytes:
-    return gitops.run_git(repo, gitops.NO_REPLACE, *args, max_output=max_output)
+    """Run git on the repository's objects alone: neither a replace ref nor an attributes file changes what is read."""
+    return gitops.run_git(repo, gitops.NO_REPLACE, *NO_ATTRIBUTES, *args, max_output=max_output)
+
+
+def _merge_base(repo: Path, base: str, head: str) -> str:
+    status, output = gitops.run_git_status(repo, gitops.NO_REPLACE, "merge-base", base, head, max_output=100)
+    if status == NO_COMMON_COMMIT:
+        raise NoAnswer("the pull request and its base branch share no commit")
+    found = output.decode("ascii", "replace").strip()
+    if status != 0 or not gitops.SHA.fullmatch(found):
+        raise gitops.GitError("merge-base", status or "output of an unexpected form")
+    return found
 
 
 def _changes(repo: Path, merge_base: str, head: str) -> list[Change]:
-    listing = _git(repo, "diff", "--raw", "-z", "--no-renames", "--no-abbrev", merge_base, head,
-                   max_output=MAX_LISTING_BYTES)
+    try:
+        listing = _git(repo, "diff", "--raw", "-z", "--no-renames", "--no-abbrev", merge_base, head,
+                       max_output=MAX_LISTING_BYTES)
+    except gitops.GitOutputTooLarge:
+        raise NoAnswer("the list of changed files is longer than the review reads") from None
     fields = listing.split(b"\0")[:-1]  # every record ends with a NUL
     found = []
     for header, path in zip(fields[::2], fields[1::2], strict=False):
@@ -160,9 +184,25 @@ def _blob(repo: Path, sha: str, limit: int) -> bytes | None:
         return None
 
 
-def _text(data: bytes) -> str | None:
-    """The bytes as text, None for a binary file: one that holds a NUL byte."""
-    return None if b"\0" in data else data.decode("utf-8", "replace")
+def _is_binary(data: bytes) -> bool:
+    return b"\0" in data[:BINARY_PREFIX]
+
+
+def _binary_paths(repo: Path, merge_base: str, head: str) -> frozenset[str]:
+    """The changed paths git takes for binary on either side; for an added file that is its own content.
+
+    It is asked of git so that a large binary file, such as an image, is never read to find it out.
+    """
+    counts = _git(repo, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", merge_base, head,
+                  max_output=MAX_LISTING_BYTES)
+    marked = b"-\t-\t"  # where the counts of added and removed lines would stand
+    return frozenset(record.removeprefix(marked).decode("utf-8", "replace")
+                     for record in counts.split(b"\0") if record.startswith(marked))
+
+
+def _decoded(data: bytes) -> str:
+    """The bytes as text. A NUL byte past the start leaves a file text, and is given as the replacement character."""
+    return data.decode("utf-8", "replace").replace("\0", "�")
 
 
 def _numbered(text: str) -> str:
@@ -181,26 +221,31 @@ def _too_large() -> NoAnswer:
     return NoAnswer(f"the change is larger than the review reads ({MAX_CHANGE:,} characters of diffs and new files)")
 
 
-def _hunks(repo: Path, change: Change) -> str:
-    """The hunks of a blob-to-blob diff, without git's header lines, which name only the two blob ids."""
+def _hunks(repo: Path, change: Change) -> str | None:
+    """The hunks of a blob-to-blob diff, without git's header lines, which name only the two blob ids.
+
+    None when git gives no hunk, which it does when one of the two blobs is binary.
+    """
     try:
         diff = _git(repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=5", change.old, change.new,
                     max_output=MAX_CHANGE)
     except gitops.GitOutputTooLarge:
         raise _too_large() from None
-    lines = diff.decode("utf-8", "replace").split("\n")
+    lines = _decoded(diff).split("\n")
     first = next((index for index, line in enumerate(lines) if line.startswith("@@")), None)
-    if first is None:
-        return "The content changed in a way a diff of text does not show."
-    return "\n".join(lines[first:]).rstrip("\n")
+    return None if first is None else "\n".join(lines[first:]).rstrip("\n")
 
 
 @dataclass(frozen=True)
 class _Shown:
-    """How one change is given: its section, and the whole file when it is a modified text file."""
+    """How one change is given: its section and, for a modified text file, the whole file as context.
+
+    `context` says that the whole file is wanted; `whole` is then its text, None when it is over the limit of one file.
+    """
 
     title: str
     body: str
+    context: bool = False
     whole: str | None = None
 
 
@@ -218,28 +263,39 @@ def _unshown(change: Change, repo: Path) -> str | None:
     return None
 
 
-def _show(repo: Path, change: Change) -> _Shown:
+def _show(repo: Path, change: Change, added_binary: frozenset[str]) -> _Shown:
     path = _quoted(change.path)
     if change.status == "D":
         return _Shown(f"deleted file {path}", "The file was removed.")
     sentence = _unshown(change, repo)
     if sentence is not None:
         return _Shown(f"change to {path}", sentence)
+    if change.old == change.new:
+        return _Shown(f"change to {path}", f"The mode changed from {change.old_mode} to {change.new_mode}.")
+    was_file = change.status != "A" and change.old_mode not in (LINK_MODE, SUBMODULE_MODE)
+    hunks = _hunks(repo, change) if was_file else None
+    if hunks is not None:
+        mode_changed = change.old_mode != change.new_mode
+        mode = f"The mode changed from {change.old_mode} to {change.new_mode}.\n" if mode_changed else ""
+        data = _blob(repo, change.new, MAX_FILE)
+        return _Shown(f"change to {path}", mode + hunks, context=True, whole=None if data is None else _decoded(data))
+    # No diff of text can be given, so the new content is the change: it is given whole unless it is binary.
+    binary = _Shown(f"change to {path}", f"A binary file, {HAPPENED[change.status]}; its content is not shown.")
+    if change.status == "A" and change.path in added_binary:
+        return binary
     data = _blob(repo, change.new, MAX_CHANGE)
+    if data is None and was_file:  # git gave no hunk, so one side is binary; this one is too large to say which
+        return _Shown(f"change to {path}", "One side of this change is binary, and the new content is larger than "
+                                           "the review reads; it is not shown.")
     if data is None:
         raise _too_large()
-    text = _text(data)
-    if text is None:
-        return _Shown(f"change to {path}", f"A binary file, {HAPPENED[change.status]}; its content is not shown.")
+    if _is_binary(data):
+        return binary
+    whole = _numbered(_decoded(data))
     if change.status == "A":
-        return _Shown(f"added file {path}, with line numbers", _numbered(text))
-    mode = f"The mode changed from {change.old_mode} to {change.new_mode}."
-    if change.old == change.new:
-        return _Shown(f"change to {path}", mode)
-    if change.old_mode in (LINK_MODE, SUBMODULE_MODE):
-        return _Shown(f"change to {path}", f"Now a regular file, shown whole with line numbers:\n{_numbered(text)}")
-    hunks = _hunks(repo, change)
-    return _Shown(f"change to {path}", f"{mode}\n{hunks}" if change.old_mode != change.new_mode else hunks, whole=text)
+        return _Shown(f"added file {path}, with line numbers", whole)
+    before = "A binary file before and text now" if was_file else "A regular file now"
+    return _Shown(f"change to {path}", f"{before}, given whole with line numbers:\n{whole}")
 
 
 def _apps(paths: Sequence[str]) -> list[str]:
@@ -267,7 +323,7 @@ def _epic_documents(repo: Path, base: str, apps: Sequence[str], paths: Sequence[
 def _read_at(repo: Path, commit: str, path: str, limit: int) -> str | None:
     """The text of the regular file at a plain path; None when there is none or it is binary."""
     data = gitops.read_file(repo, commit, path, limit)
-    return None if data is None else _text(data)
+    return None if data is None or _is_binary(data) else _decoded(data)
 
 
 class _Sections:
@@ -299,13 +355,15 @@ def _pull_request_text(pull: PullRequest) -> str:
 
 
 def _messages(repo: Path, merge_base: str, head: str) -> str:
-    try:
-        log = _git(repo, "log", "--reverse", "--format=%B%x00", f"--max-count={MAX_COMMITS}", f"{merge_base}..{head}",
-                   max_output=MAX_MESSAGES_BYTES)
+    """The commit messages, the oldest first; past the limit the newest are kept and the cut is said."""
+    try:  # git takes the newest commits first and only then reverses them; one more than the limit shows a cut
+        log = _git(repo, "log", "--reverse", "--format=%B%x00", f"--max-count={MAX_COMMITS + 1}",
+                   f"{merge_base}..{head}", max_output=MAX_MESSAGES_BYTES)
     except gitops.GitOutputTooLarge:
         return "(too long to show)"
-    messages = (message.strip() for message in log.decode("utf-8", "replace").split("\0"))
-    return "\n\n".join(message for message in messages if message) or "(none)"
+    records = [_decoded(record).strip() for record in log.split(b"\0")[:-1]]  # every message ends with a NUL
+    messages = "\n\n".join(message for message in records[-MAX_COMMITS:] if message) or "(none)"
+    return f"(older messages are not shown)\n\n{messages}" if len(records) > MAX_COMMITS else messages
 
 
 def _add_standards(sections: _Sections, repo: Path, base: str, kind: str, apps: Sequence[str]) -> None:
@@ -347,14 +405,15 @@ def _add_whole_files(sections: _Sections, shown: Sequence[tuple[Change, _Shown]]
     for index, (change, given) in enumerate(shown):
         if index in kept:
             sections.add(f"file {_quoted(change.path)} at the head commit, with line numbers", _numbered(given.whole))
-        elif given.whole is not None:
+        elif given.context:
             sections.leave_out(change.path, "the whole file at the head commit")
 
 
-def _shown_changes(repo: Path, changes: Sequence[Change]) -> Iterator[tuple[Change, _Shown]]:
+def _shown_changes(repo: Path, changes: Sequence[Change],
+                   added_binary: frozenset[str]) -> Iterator[tuple[Change, _Shown]]:
     used = 0
     for change in changes:
-        given = _show(repo, change)
+        given = _show(repo, change, added_binary)
         used += len(given.body)
         if used > MAX_CHANGE:
             raise _too_large()
@@ -364,9 +423,7 @@ def _shown_changes(repo: Path, changes: Sequence[Change]) -> Iterator[tuple[Chan
 def _gather(repo: Path, pull: PullRequest, token: str) -> Material:
     if not gitops.SHA.fullmatch(pull.base) or not gitops.SHA.fullmatch(pull.head):
         raise NoAnswer("a commit is named in another form")
-    merge_base = _git(repo, "merge-base", pull.base, pull.head, max_output=100).decode("ascii", "replace").strip()
-    if not gitops.SHA.fullmatch(merge_base):
-        raise NoAnswer("the pull request and its base branch share no commit")
+    merge_base = _merge_base(repo, pull.base, pull.head)
     changes = _changes(repo, merge_base, pull.head)
     if not changes:
         raise NoAnswer("the pull request changes nothing")
@@ -375,7 +432,7 @@ def _gather(repo: Path, pull: PullRequest, token: str) -> Material:
     paths = [change.path for change in changes]
     kind = kind_of(pull.head_ref, paths)
     apps = _apps(paths)
-    shown = list(_shown_changes(repo, changes))
+    shown = list(_shown_changes(repo, changes, _binary_paths(repo, merge_base, pull.head)))
     sections = _Sections(token)
     sections.add("pull request", _pull_request_text(pull))
     sections.add("commit messages", _messages(repo, merge_base, pull.head))
@@ -481,7 +538,8 @@ def _wait(headers: object) -> float:
     return min(named, MAX_RETRY_SECONDS) if 0 < named < float("inf") else RETRY_SECONDS
 
 
-def send(body: Mapping, key: str, *, opener: Callable = DEFAULT_OPENER, sleep: Callable[[float], None] = time.sleep) -> object:
+def send(body: Mapping, key: str, *, opener: Callable = DEFAULT_OPENER,
+         sleep: Callable[[float], None] = time.sleep) -> object:
     """Post the request and return the decoded response. A redirect is never followed, so the key stays with the API."""
     data = json.dumps(body).encode("utf-8")
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
@@ -530,7 +588,8 @@ def _review(args: argparse.Namespace, opener: Callable, sleep: Callable[[float],
     prompt = instructions(material.kind, token)
     for model in dict.fromkeys(name for name in (args.model, args.fallback_model) if name):
         try:
-            response = send(request_body(model, args.effort, prompt, material.text, schema), key, opener=opener, sleep=sleep)
+            body = request_body(model, args.effort, prompt, material.text, schema)
+            response = send(body, key, opener=opener, sleep=sleep)
             answer = answer_of(response)
         except NoAnswer as error:
             print(f"{model} gave no answer: {error}")

@@ -95,7 +95,8 @@ class ChangeTests(RepositoryCase):
 
     def test_an_added_file_is_shown_whole_with_line_numbers(self) -> None:
         found = self.sections(self.repo.commit({"apps/shop/src/tax.py": "RATE = 0.2\n\nprint(RATE)\n"}))
-        self.assertEqual(found['added file "apps/shop/src/tax.py", with line numbers'], "1| RATE = 0.2\n2| \n3| print(RATE)")
+        self.assertEqual(found['added file "apps/shop/src/tax.py", with line numbers'],
+                         "1| RATE = 0.2\n2| \n3| print(RATE)")
         self.assertNotIn('file "apps/shop/src/tax.py" at the head commit, with line numbers', found)
 
     def test_a_deleted_file_is_named(self) -> None:
@@ -129,6 +130,23 @@ class ChangeTests(RepositoryCase):
     def test_a_binary_file_is_named_and_not_shown(self) -> None:
         found = self.sections(self.repo.commit({"apps/shop/logo.png": b"\x89PNG\x00\x01\x02"}))
         self.assertEqual(found['change to "apps/shop/logo.png"'], "A binary file, added; its content is not shown.")
+
+    def test_a_large_binary_file_is_named_without_being_read_and_does_not_stop_the_review(self) -> None:
+        base = self.repo.commit({"apps/shop/old.png": b"\x89PNG\x00" + b"\x01" * 2000})
+        head = self.repo.commit({"apps/shop/old.png": b"\x89PNG\x00" + b"\x02" * 2000,
+                                 "apps/shop/new.png": b"\x89PNG\x00" + b"\x03" * 2000})
+        with mock.patch.object(ask, "MAX_CHANGE", 1000):
+            found = self.sections(head, base=base)
+        self.assertEqual(found['change to "apps/shop/old.png"'],
+                         "One side of this change is binary, and the new content is larger than the review reads; "
+                         "it is not shown.")
+        self.assertEqual(found['change to "apps/shop/new.png"'], "A binary file, added; its content is not shown.")
+
+    def test_a_link_that_is_now_a_file_too_large_to_read_gets_no_review(self) -> None:
+        base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": "x = 1\n" * 100})
+        with mock.patch.object(ask, "MAX_CHANGE", 300), self.assertRaises(ask.NoAnswer):
+            self.gather(head, base=base)
 
     def test_a_link_is_named_with_its_target_and_never_followed(self) -> None:
         outside = self.directory / "outside.txt"
@@ -187,14 +205,92 @@ class ChangeTests(RepositoryCase):
         self.assertEqual(found["not shown"], '"apps/shop/src/cart.py": the whole file at the head commit, for its size')
 
     def test_whole_files_are_added_smallest_first_while_they_fit(self) -> None:
-        self.repo.commit({"apps/shop/src/a.py": "a = 1\n", "apps/shop/src/b.py": "b = 1\n"})
-        base = self.repo.head
-        head = self.repo.commit({"apps/shop/src/a.py": "a = 2\n" + "# long\n" * 10, "apps/shop/src/b.py": "b = 2\n"})
-        with mock.patch.object(ask, "MAX_CONTENTS", 30):
+        names = ("a", "b", "c")
+        base = self.repo.commit({f"apps/shop/src/{name}.py": "x\n" for name in names})
+        head = self.repo.commit({f"apps/shop/src/{name}.py": "#" * (size - 1) + "\n"
+                                 for name, size in zip(names, (20, 15, 12), strict=True)})
+        with mock.patch.object(ask, "MAX_CONTENTS", 30):  # in the listing's order only the first would fit
             found = self.sections(head, base=base)
-        self.assertIn('file "apps/shop/src/b.py" at the head commit, with line numbers', found)
-        self.assertNotIn('file "apps/shop/src/a.py" at the head commit, with line numbers', found)
+        whole = [title for title in found if title.endswith("at the head commit, with line numbers")]
+        self.assertEqual(whole, ['file "apps/shop/src/b.py" at the head commit, with line numbers',
+                                 'file "apps/shop/src/c.py" at the head commit, with line numbers'])
         self.assertEqual(found["not shown"], '"apps/shop/src/a.py": the whole file at the head commit, for its size')
+
+    def test_a_small_change_to_a_large_file_is_reviewed_without_the_whole_file(self) -> None:
+        lines = [f"line {number}\n" for number in range(300)]
+        base = self.repo.commit({"apps/shop/src/long.py": "".join(lines)})
+        head = self.repo.commit({"apps/shop/src/long.py": "".join([*lines[:150], "changed\n", *lines[151:]])})
+        with mock.patch.object(ask, "MAX_CHANGE", 1000), mock.patch.object(ask, "MAX_FILE", 500):
+            found = self.sections(head, base=base)
+        self.assertIn("-line 150\n+changed", found['change to "apps/shop/src/long.py"'])
+        self.assertEqual(found["not shown"], '"apps/shop/src/long.py": the whole file at the head commit, for its size')
+
+    def test_a_nul_byte_past_the_start_does_not_hide_a_file(self) -> None:
+        late = "x = 1\n" + "# padding\n" * 900 + "hidden = True\n\0"
+        self.assertGreater(late.index("\0"), ask.BINARY_PREFIX)
+        added = self.sections(self.repo.commit({"apps/shop/src/late.py": late}))
+        self.assertIn("902| hidden = True\n903| �", added['added file "apps/shop/src/late.py", with line numbers'])
+        base = self.repo.head
+        head = self.repo.commit({"apps/shop/src/late.py": late.replace("hidden = True", "hidden = False")})
+        modified = self.sections(head, base=base)
+        self.assertIn("-hidden = True\n+hidden = False", modified['change to "apps/shop/src/late.py"'])
+        self.assertNotIn("\0", self.gather(self.repo.head).text)
+
+    def test_a_file_that_was_binary_and_is_text_now_is_given_whole_as_part_of_the_change(self) -> None:
+        base = self.repo.commit({"apps/shop/data.txt": b"\x00\x01\x02"})
+        head = self.repo.commit({"apps/shop/data.txt": "now text\nsecond line\n"})
+        self.assertEqual(self.sections(head, base=base)['change to "apps/shop/data.txt"'],
+                         "A binary file before and text now, given whole with line numbers:\n"
+                         "1| now text\n2| second line")
+        with mock.patch.object(ask, "MAX_CHANGE", 10), self.assertRaises(ask.NoAnswer):
+            self.gather(head, base=base)
+
+    def test_a_text_file_that_is_binary_now_is_named_and_not_shown(self) -> None:
+        base = self.repo.commit({"apps/shop/data.txt": "text\n"})
+        head = self.repo.commit({"apps/shop/data.txt": b"\x00\x01\x02"})
+        self.assertEqual(self.sections(head, base=base)['change to "apps/shop/data.txt"'],
+                         "A binary file, changed; its content is not shown.")
+
+    def test_a_link_that_is_a_file_now_is_given_whole(self) -> None:
+        base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": "print('entry')\n"})
+        found = self.sections(head, base=base)
+        self.assertEqual(found["changed files"], 'T "apps/shop/entry"')
+        self.assertEqual(found['change to "apps/shop/entry"'],
+                         "A regular file now, given whole with line numbers:\n1| print('entry')")
+
+    def test_a_carriage_return_at_a_line_end_is_dropped(self) -> None:
+        found = self.sections(self.repo.commit({"apps/shop/src/dos.py": "a = 1\r\nb = 2\r\n"}))
+        self.assertEqual(found['added file "apps/shop/src/dos.py", with line numbers'], "1| a = 1\n2| b = 2")
+
+    def test_a_replace_ref_does_not_change_what_is_read(self) -> None:
+        head = self.repo.commit(DOUBLED)
+        decoy = self.repo.blob("def total(items):\n    return 0\n")
+        self.repo.git("replace", self.repo.blob(DOUBLED["apps/shop/src/cart.py"]), decoy)
+        text = self.gather(head).text
+        self.assertIn("+    return sum(items) * 2", text)
+        self.assertNotIn("return 0", text)
+
+    def test_attributes_in_the_working_directory_do_not_hide_a_diff(self) -> None:
+        elsewhere = self.directory / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / ".gitattributes").write_text("* -diff\n", encoding="utf-8")
+        head = self.repo.commit(DOUBLED)
+        with contextlib.chdir(elsewhere):
+            found = self.sections(head)
+        self.assertIn("+    return sum(items) * 2", found['change to "apps/shop/src/cart.py"'])
+
+    def test_a_branch_that_shares_no_commit_with_its_base_gets_no_review(self) -> None:
+        orphan = self.repo.commit_tree(self.repo.tree({"a.py": "x = 1\n"}), [])
+        with self.assertRaises(ask.NoAnswer) as caught:
+            self.gather(orphan)
+        self.assertIn("share no commit", str(caught.exception))
+
+    def test_a_list_of_changed_files_too_long_to_read_gets_no_review(self) -> None:
+        head = self.repo.commit({f"apps/shop/src/part{n}.py": "x = 1\n" for n in range(4)})
+        with mock.patch.object(ask, "MAX_LISTING_BYTES", 200), self.assertRaises(ask.NoAnswer) as caught:
+            self.gather(head)
+        self.assertIn("list of changed files", str(caught.exception))
 
     def test_nothing_left_out_means_no_such_section(self) -> None:
         self.assertNotIn("not shown", self.sections(self.repo.commit(DOUBLED)))
@@ -213,13 +309,33 @@ class ContextTests(RepositoryCase):
     def test_a_description_over_its_limit_is_cut_and_says_so(self) -> None:
         with mock.patch.object(ask, "MAX_DESCRIPTION", 10):
             found = self.sections(self.repo.commit(DOUBLED), body="0123456789 and more")
-        self.assertEqual(found["pull request"], "Number: 7\nTitle: Add a discount\n\n0123456789\n(the description is cut here)")
+        self.assertEqual(found["pull request"],
+                         "Number: 7\nTitle: Add a discount\n\n0123456789\n(the description is cut here)")
 
     def test_the_commit_messages_are_given_oldest_first(self) -> None:
         self.repo.commit(DOUBLED, message="Double the total for #3")
         head = self.repo.commit({"apps/shop/src/tax.py": "RATE = 0.2\n"}, message="Add the tax rate\n\nIt was missing.")
         self.assertEqual(self.sections(head)["commit messages"],
                          "Double the total for #3\n\nAdd the tax rate\n\nIt was missing.")
+
+    def test_more_commits_than_the_limit_keep_the_newest_and_say_so(self) -> None:
+        for number in (1, 2, 3):
+            self.repo.commit({"apps/shop/src/tax.py": f"RATE = {number}\n"}, message=f"change {number}")
+        with mock.patch.object(ask, "MAX_COMMITS", 2):
+            found = self.sections(self.repo.head)
+        self.assertEqual(found["commit messages"], "(older messages are not shown)\n\nchange 2\n\nchange 3")
+
+    def test_commit_messages_too_long_to_read_are_left_out(self) -> None:
+        head = self.repo.commit(DOUBLED, message="a message " * 20)
+        with mock.patch.object(ask, "MAX_MESSAGES_BYTES", 50):
+            self.assertEqual(self.sections(head)["commit messages"], "(too long to show)")
+
+    def test_a_standards_file_over_its_limit_is_left_out_and_named(self) -> None:
+        with mock.patch.object(ask, "MAX_STANDARD", 15):  # holds "root rules" and "shop rules", not the third
+            found = self.sections(self.repo.commit(DOUBLED))
+        self.assertEqual(found["standards at the base commit: AGENTS.md"], "root rules")
+        self.assertNotIn("standards at the base commit: docs/engineering.md", found)
+        self.assertEqual(found["not shown"], '"docs/engineering.md": a standards file, for its size')
 
     def test_the_standards_are_read_at_the_base_commit(self) -> None:
         found = self.sections(self.repo.commit({"AGENTS.md": "rules the pull request would like\n", **DOUBLED}))
@@ -251,8 +367,8 @@ class ContextTests(RepositoryCase):
     def test_only_a_document_review_gets_the_plan_format(self) -> None:
         head = self.repo.commit(DOUBLED)
         self.assertNotIn("standards at the base commit: factory/PLAN_FORMAT.md", self.sections(head))
-        self.assertEqual(self.sections(head, head_ref="factory/plan-3")["standards at the base commit: factory/PLAN_FORMAT.md"],
-                         "plan format")
+        found = self.sections(head, head_ref="factory/plan-3")
+        self.assertEqual(found["standards at the base commit: factory/PLAN_FORMAT.md"], "plan format")
 
 
 class EpicDocumentTests(RepositoryCase):
@@ -264,7 +380,7 @@ class EpicDocumentTests(RepositoryCase):
             f"{self.EPICS}/2-old/DESIGN.md": "old design\n", f"{self.EPICS}/2-old/PLAN.md": "old plan\n",
             f"{self.EPICS}/5-mid/PLAN.md": "mid plan\n", f"{self.EPICS}/10-new/DESIGN.md": "new design\n",
             f"{self.EPICS}/10-new/NOTES.md": "notes\n", f"{self.EPICS}/README.md": "about epics\n",
-            "apps/other/docs/epics/7-else/PLAN.md": "another app's plan\n",
+            f"{self.EPICS}/1-first/PLAN.md": "x\n", "apps/other/docs/epics/7-else/PLAN.md": "another app's plan\n",
         })
 
     def epic_sections(self, found: dict[str, str]) -> list[str]:
@@ -273,22 +389,25 @@ class EpicDocumentTests(RepositoryCase):
 
     def test_a_touched_apps_designs_and_plans_are_given_the_newest_epic_first(self) -> None:
         found = self.sections(self.repo.commit(DOUBLED))
-        self.assertEqual(self.epic_sections(found), ["10-new/DESIGN.md", "5-mid/PLAN.md", "2-old/DESIGN.md", "2-old/PLAN.md"])
+        self.assertEqual(self.epic_sections(found),
+                         ["10-new/DESIGN.md", "5-mid/PLAN.md", "2-old/DESIGN.md", "2-old/PLAN.md", "1-first/PLAN.md"])
         self.assertEqual(found[f"epic document at the base commit: {self.EPICS}/5-mid/PLAN.md"], "mid plan")
         self.assertNotIn("another app's plan", self.gather(self.repo.head).text)
 
     def test_the_epic_a_change_touches_comes_first_as_it_is_at_the_base(self) -> None:
         found = self.sections(self.repo.commit({f"{self.EPICS}/2-old/PLAN.md": "old plan, changed\n"}))
-        self.assertEqual(self.epic_sections(found), ["2-old/DESIGN.md", "2-old/PLAN.md", "10-new/DESIGN.md", "5-mid/PLAN.md"])
+        self.assertEqual(self.epic_sections(found),
+                         ["2-old/DESIGN.md", "2-old/PLAN.md", "10-new/DESIGN.md", "5-mid/PLAN.md", "1-first/PLAN.md"])
         self.assertEqual(found[f"epic document at the base commit: {self.EPICS}/2-old/PLAN.md"], "old plan")
 
-    def test_epic_documents_past_their_limit_are_left_out_and_named(self) -> None:
-        with mock.patch.object(ask, "MAX_EPIC_DOCUMENTS", 20):
+    def test_from_the_first_epic_document_that_does_not_fit_the_rest_are_left_out_and_named(self) -> None:
+        with mock.patch.object(ask, "MAX_EPIC_DOCUMENTS", 22):  # the last, two characters long, would still fit
             found = self.sections(self.repo.commit(DOUBLED))
         self.assertEqual(self.epic_sections(found), ["10-new/DESIGN.md", "5-mid/PLAN.md"])
         self.assertEqual(found["not shown"],
                          f'"{self.EPICS}/2-old/DESIGN.md": an epic document, for its size\n'
-                         f'"{self.EPICS}/2-old/PLAN.md": an epic document, for its size')
+                         f'"{self.EPICS}/2-old/PLAN.md": an epic document, for its size\n'
+                         f'"{self.EPICS}/1-first/PLAN.md": an epic document, for its size')
 
 
 class KindTests(unittest.TestCase):
@@ -335,10 +454,13 @@ class EventTests(unittest.TestCase):
 
     def test_what_is_no_pull_request_event_is_refused(self) -> None:
         cases = {
-            "not JSON": "{", "a list": [], "no pull request": {"action": "opened"}, "a pull request that is a list": event() | {"pull_request": []},
-            "a short commit": event(base={"sha": "abc"}), "an upper-case commit": event(head={"sha": "B" * 40, "ref": "x"}),
-            "no head": event(head=None), "a number that is text": event(number="7"), "a number that is a flag": event(number=True),
-            "a title that is no text": event(title=None), "a branch that is no text": event(head={"sha": HEAD, "ref": 3}),
+            "not JSON": "{", "a list": [], "no pull request": {"action": "opened"},
+            "a pull request that is a list": event() | {"pull_request": []},
+            "a short commit": event(base={"sha": "abc"}),
+            "an upper-case commit": event(head={"sha": "B" * 40, "ref": "x"}),
+            "no head": event(head=None), "a number that is text": event(number="7"),
+            "a number that is a flag": event(number=True), "a title that is no text": event(title=None),
+            "a branch that is no text": event(head={"sha": HEAD, "ref": 3}),
             "a description that is no text": event(body=3),
         }
         for name, content in cases.items():
@@ -360,7 +482,8 @@ def text_part(text: str) -> dict:
 
 def response(*output: dict, **changes: object) -> dict:
     usage = {"input_tokens": 1200, "output_tokens": 340, "total_tokens": 1540}
-    return {"id": "resp_1", "object": "response", "status": "completed", "output": list(output), "usage": usage, **changes}
+    body = {"id": "resp_1", "object": "response", "status": "completed", "output": list(output), "usage": usage}
+    return {**body, **changes}
 
 
 ANSWER = json.dumps({"summary": "Fine.", "findings": []})
@@ -384,12 +507,14 @@ class RequestTests(unittest.TestCase):
     def test_the_answer_is_the_text_of_the_models_message(self) -> None:
         reasoning = {"type": "reasoning", "id": "rs_1", "summary": []}
         self.assertEqual(ask.answer_of(response(reasoning, message(text_part(ANSWER)))), ANSWER)
-        self.assertEqual(ask.answer_of(response(message(text_part('{"summary": "Fi'), text_part('ne.", "findings": []}')))), ANSWER)
+        in_two_parts = message(text_part('{"summary": "Fi'), text_part('ne.", "findings": []}'))
+        self.assertEqual(ask.answer_of(response(in_two_parts)), ANSWER)
 
     def test_a_response_without_a_usable_message_is_no_answer(self) -> None:
         cases = {
             "not an object": ["x"],
-            "cut short": response(message(text_part('{"summ')), status="incomplete", incomplete_details={"reason": "max_output_tokens"}),
+            "cut short": response(message(text_part('{"summ')), status="incomplete",
+                                  incomplete_details={"reason": "max_output_tokens"}),
             "failed": response(status="failed", error={"code": "server_error", "message": "boom"}),
             "a refusal": response(message({"type": "refusal", "refusal": "I cannot help with that."})),
             "a refusal beside text": response(message(text_part(ANSWER), {"type": "refusal", "refusal": "No."})),
@@ -446,7 +571,8 @@ class SendTests(unittest.TestCase):
         for named, waited in (("7", 7), ("600", 60), ("soon", ask.RETRY_SECONDS), ("-3", ask.RETRY_SECONDS)):
             with self.subTest(named):
                 self.waits.clear()
-                opener = FakeOpener([("POST", "/v1/responses", 429, {"Retry-After": named}, api_error("rate_limit_exceeded", "slow")),
+                limited = api_error("rate_limit_exceeded", "slow")
+                opener = FakeOpener([("POST", "/v1/responses", 429, {"Retry-After": named}, limited),
                                      ("POST", "/v1/responses", 200, {}, response())])
                 self.send(opener)
                 self.assertEqual(self.waits, [waited])
@@ -517,11 +643,14 @@ class MainTests(RepositoryCase):
         super().setUp()
         self.head = self.repo.commit(DOUBLED)
         self.event = self.directory / "event.json"
-        self.event.write_text(json.dumps(event(base={"sha": self.base}, head={"sha": self.head, "ref": "factory/step-3"})),
-                              encoding="utf-8")
+        self.write_event("factory/step-3")
         self.answer_out = self.directory / "answer.json"
         self.model_out = self.directory / "model.txt"
         self.waits: list[float] = []
+
+    def write_event(self, head_ref: str) -> None:
+        pull = event(base={"sha": self.base}, head={"sha": self.head, "ref": head_ref})
+        self.event.write_text(json.dumps(pull), encoding="utf-8")
 
     def run_main(self, opener: FakeOpener, *extra: str, key: str | None = KEY) -> tuple[int, str]:
         argv = ["--event", str(self.event), "--repo", str(self.git_dir), "--model", "gpt-first",
@@ -549,7 +678,8 @@ class MainTests(RepositoryCase):
         sent = json.loads(opener.requests[0].body)
         self.assertEqual(sent["model"], "gpt-first")
         self.assertEqual(sent["reasoning"], {"effort": "high"})
-        self.assertEqual(sent["text"]["format"]["schema"], json.loads((REVIEW_DIR / "schema.json").read_text(encoding="utf-8")))
+        self.assertEqual(sent["text"]["format"]["schema"],
+                         json.loads((REVIEW_DIR / "schema.json").read_text(encoding="utf-8")))
         self.assertTrue(sent["instructions"].startswith((REVIEW_DIR / "code.md").read_text(encoding="utf-8")))
         token = re.search(r"The section token of this request is ([0-9a-f]{16})\.\n$", sent["instructions"]).group(1)
         self.assertIn(f"===== {token} change to \"apps/shop/src/cart.py\" =====\n@@ ", sent["input"])
@@ -560,12 +690,12 @@ class MainTests(RepositoryCase):
         for _ in range(2):
             opener = FakeOpener([self.answered()])
             self.run_main(opener)
-            tokens.add(re.search(r"token of this request is (\w+)", json.loads(opener.requests[0].body)["instructions"]).group(1))
+            instructions = json.loads(opener.requests[0].body)["instructions"]
+            tokens.add(re.search(r"token of this request is (\w+)", instructions).group(1))
         self.assertEqual(len(tokens), 2)
 
     def test_a_design_branch_is_asked_with_the_document_prompt(self) -> None:
-        self.event.write_text(json.dumps(event(base={"sha": self.base}, head={"sha": self.head, "ref": "factory/design-3"})),
-                              encoding="utf-8")
+        self.write_event("factory/design-3")
         opener = FakeOpener([self.answered()])
         self.run_main(opener)
         sent = json.loads(opener.requests[0].body)
@@ -586,7 +716,8 @@ class MainTests(RepositoryCase):
         self.assertIn("gpt-first gave no answer: HTTP 400, model_not_found: No such model.", printed)
 
     def test_a_response_cut_short_also_goes_to_the_fallback(self) -> None:
-        cut = ("POST", "/v1/responses", 200, {}, response(status="incomplete", incomplete_details={"reason": "max_output_tokens"}))
+        incomplete = response(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+        cut = ("POST", "/v1/responses", 200, {}, incomplete)
         opener = FakeOpener([cut, self.answered()])
         status, _ = self.run_main(opener, "--fallback-model", "gpt-second")
         self.assertEqual(status, 0)
@@ -643,7 +774,8 @@ class MainTests(RepositoryCase):
 
     def test_a_model_name_or_an_effort_of_another_form_is_refused_before_anything_is_read(self) -> None:
         for extra in (["--fallback-model", "two words"], ["--effort", "HIGH!"], ["--model", "a/b"]):
-            with self.subTest(extra), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            with (self.subTest(extra), contextlib.redirect_stderr(io.StringIO()),
+                  self.assertRaises(SystemExit) as caught):
                 self.run_main(FakeOpener([]), *extra)
             self.assertEqual(caught.exception.code, 2)
 
@@ -670,10 +802,21 @@ class FilesTests(unittest.TestCase):
                 with self.subTest(name=name, title=title):
                     self.assertIn(f"`{title}`", text)
 
+    def test_both_prompts_say_what_to_make_of_content_that_is_not_given(self) -> None:
+        for name in ("code.md", "document.md"):
+            text = " ".join((REVIEW_DIR / name).read_text(encoding="utf-8").split())
+            with self.subTest(name):
+                self.assertIn("this review has not seen them", text)
+                self.assertIn("binary although its name says it holds text", text)
+                self.assertIn("a lockfile that changed while no manifest beside it did", text)
+                self.assertIn("in the order of the `changed files` list", text)
+                self.assertNotIn("Only context is ever left out", text)
+
     def test_the_module_needs_only_the_git_reader_and_the_redirect_rule_of_the_factory(self) -> None:
         source = (REVIEW_DIR / "ask.py").read_text(encoding="utf-8")
         imports = [line.split()[1] for line in source.splitlines() if line.startswith(("import ", "from "))]
-        self.assertEqual(sorted(name for name in imports if name.startswith("factory")), ["factory", "factory.github_api"])
+        own = sorted(name for name in imports if name.startswith("factory"))
+        self.assertEqual(own, ["factory", "factory.github_api"])
 
 
 if __name__ == "__main__":
