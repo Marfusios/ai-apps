@@ -485,8 +485,11 @@ class MirrorReadersTestCase(unittest.TestCase):
     def test_a_git_that_dies_of_a_signal_is_a_failure_and_no_prefix(self):
         mirror = self.mirror()
         died_of_a_signal = -1  # what Popen reports for a process that SIGHUP ended, where there are signals
-        with mock.patch.object(gitops, "_run", return_value=(died_of_a_signal, b"part")), self.assertRaises(GitError):
+        answers = [(0, b"blob\n"), (died_of_a_signal, b"part")]  # the type is a blob's; then the read dies
+        with mock.patch.object(gitops, "_run", side_effect=answers) as run, self.assertRaises(GitError) as caught:
             gitops.read_blob_prefix(mirror, self.upstream.blob(b"# Plan: One\n"), 100)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual((caught.exception.subcommand, caught.exception.status), ("cat-file", died_of_a_signal))
 
     def test_read_file_reads_the_blob_the_entry_names(self):
         mirror = self.mirror()

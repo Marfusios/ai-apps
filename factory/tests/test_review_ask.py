@@ -217,6 +217,30 @@ class ChangeTests(RepositoryCase):
         self.assertEqual(found[f"change to {binary_name}"], "A binary file, added; its content is not shown.")
         self.gather(self.repo.head).text.encode("utf-8")  # nothing in it that UTF-8 cannot hold
 
+    def test_a_link_that_is_now_a_file_holding_what_was_its_target_is_given_whole(self) -> None:
+        # Git keeps a link's target as a blob, so the file that holds the same bytes is the same blob.
+        base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": "src/cart.py"})
+        found = self.sections(head, base=base)
+        self.assertEqual(found["changed files"], 'T "apps/shop/entry"')
+        self.assertEqual(found['change to "apps/shop/entry"'],
+                         "A regular file now, given whole with line numbers:\n1| src/cart.py")
+
+    def test_a_links_target_is_written_like_the_name_of_the_file_it_names(self) -> None:
+        text = self.repo.blob("text here\n")
+        link = self.repo.blob(b"odd/\xff.txt")
+        entries = (f"100644 blob {text}\t".encode() + b"\xff.txt\0", f"120000 blob {link}\t".encode() + b"to-odd\0")
+        files = layout(BASE_FILES)
+        files["apps"]["shop"]["odd"] = Tree(self.repo.git("mktree", "-z", input=entries[0]))
+        shop = self.repo.tree(files["apps"]["shop"])
+        listing = self.repo.git("ls-tree", "-z", shop).encode() + entries[1]  # each record ends with a NUL already
+        files["apps"]["shop"] = Tree(self.repo.git("mktree", "-z", input=listing))
+        found = self.sections(self.repo.commit_tree(self.repo.tree(files), [self.base]))
+        name = chr(92) + "udcff.txt"
+        self.assertIn(f'added file "apps/shop/odd/{name}", with line numbers', found)
+        self.assertEqual(found['change to "apps/shop/to-odd"'],
+                         f'A symbolic link, added, to "odd/{name}"; the review does not follow it.')
+
     def test_a_link_with_a_long_target_that_is_a_large_binary_file_now_does_not_stop_the_review(self) -> None:
         target = "a" * (ask.MAX_LINK_BYTES + 1000)  # longer than what is shown of a target, and still text
         base = self.repo.commit({"apps/shop/entry": target}, mode={"apps/shop/entry": "120000"})

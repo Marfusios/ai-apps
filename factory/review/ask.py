@@ -207,8 +207,8 @@ def _is_binary(data: bytes) -> bool:
 def _starts_binary(repo: Path, sha: str) -> bool:
     """Whether the blob is binary by git's own rule, told from its first bytes alone, whatever its size.
 
-    Only that start is read, so a large image costs no more than a small one. Git's word on a pair of blobs is
-    not asked: it is about either side, and it calls a text file past `core.bigFileThreshold` binary too.
+    Only that start is taken from git. Git's word on a pair of blobs is not asked: it is about either side, and it
+    calls a text file past `core.bigFileThreshold` binary too.
     """
     return _is_binary(gitops.read_blob_prefix(repo, sha, BINARY_PREFIX))
 
@@ -273,7 +273,8 @@ def _unshown(change: Change, repo: Path) -> str | None:
     happened = HAPPENED[change.status]
     if change.new_mode == LINK_MODE:
         target = _blob(repo, change.new, MAX_LINK_BYTES)
-        named = _quoted(target.decode("utf-8", "replace")) if target is not None else "a target too long to show"
+        shown = target is not None  # written like a changed path, so that a target reads like the file it names
+        named = _quoted(target.decode("utf-8", "surrogateescape")) if shown else "a target too long to show"
         return f"A symbolic link, {happened}, to {named}; the review does not follow it."
     if change.new_mode == SUBMODULE_MODE:
         return f"A submodule, {happened}, at commit {change.new}; its content is not shown."
@@ -289,7 +290,9 @@ def _show(repo: Path, change: Change) -> _Shown:
     sentence = _unshown(change, repo)
     if sentence is not None:
         return _Shown(f"change to {path}", sentence)
-    if change.old == change.new:
+    if change.old == change.new and change.old_mode in gitops.REGULAR_FILE_MODES:
+        # Only between two regular files does the same blob mean that the mode alone changed: a link's target is a
+        # blob too, and the file that holds the same bytes is new content to be read.
         return _Shown(f"change to {path}", f"The mode changed from {change.old_mode} to {change.new_mode}.")
     was_file = change.status != "A" and change.old_mode not in (LINK_MODE, SUBMODULE_MODE)
     hunks = _hunks(repo, change) if was_file else None

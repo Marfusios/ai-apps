@@ -775,8 +775,9 @@ than 400,000 characters, when a diff or a new file that would be given is alone 
 400,000 bytes, or when it touches more than 300 files. Those sections hold the diffs, the new
 files with their line numbers, and one sentence for each file that is not given; such a
 file, a large image or a lockfile for example, does not prevent a review by its size. A
-file is told from text by its first 8,000 bytes, which is git's own rule: git is stopped
-once it has printed them, so a large image costs no more than a small one. A verdict therefore never stands for a diff or a new
+file is told from text by a NUL byte in its first 8,000 bytes, which is git's own rule; the
+request takes no more than those and one further read from git, and stops it there. A verdict
+therefore never stands for a diff or a new
 file that was cut for its size. Context that does not fit is left out and named to the
 model.
 

@@ -414,9 +414,10 @@ def read_file(repo: Path, commit: str, path: str, limit: int) -> bytes | None:
 def read_blob_prefix(repo: Path, blob: str, length: int) -> bytes:
     """The first `length` bytes of the blob with that id, or the whole of a shorter one.
 
-    Git is stopped as soon as it has printed more than that, so a huge blob is neither held nor read to its end:
-    at most one read of the pipe, CHUNK bytes, is taken past the prefix. This is how to learn what a blob starts
-    with, whatever its size.
+    Git is stopped as soon as it has printed more than that: this process holds the prefix alone and takes at most
+    one read of the pipe, CHUNK bytes, past it. What git itself does to produce those bytes, such as rebuilding
+    a packed blob, is not bounded here. A git that fails only after it has printed more than the prefix is not
+    noticed, since it is stopped at that point: the bytes it printed are returned.
 
     The id must be the blob's own: git would also print the blob that an annotated tag names, so the object's type
     is asked first. An id of another form, one the repository lacks, one that names no blob, a length that is no
