@@ -158,13 +158,28 @@ class ChangeTests(RepositoryCase):
             found = self.sections(head, base=base)
         self.assertEqual(found['change to "apps/shop/entry"'], "A binary file, changed; its content is not shown.")
 
-    def test_without_a_standards_file_to_compare_with_a_file_too_large_to_read_gets_no_review(self) -> None:
+    def test_a_large_binary_file_is_named_in_a_repository_without_standards_files_too(self) -> None:
         base = self.repo.commit({"AGENTS.md": None, "docs/engineering.md": None})
         head = self.repo.commit({"apps/shop/new.png": b"\x89PNG\x00" + b"\x03" * 2000})
-        with mock.patch.object(ask, "MAX_CHANGE", 1000), self.assertRaises(ask.NoAnswer):
+        with mock.patch.object(ask, "MAX_CHANGE", 1000):
+            found = self.sections(head, base=base)
+        self.assertEqual(found['change to "apps/shop/new.png"'], "A binary file, added; its content is not shown.")
+
+    def test_only_the_start_of_a_binary_file_is_ever_read(self) -> None:
+        image = b"\x89PNG\x00" + b"\x03" * 200_000
+        head = self.repo.commit({"apps/shop/new.png": image})
+        with mock.patch.object(ask.gitops, "run_git", wraps=ask.gitops.run_git) as run:
+            self.gather(head)
+        read_whole = [call for call in run.call_args_list if self.repo.blob(image) in call.args]
+        self.assertEqual(read_whole, [])
+
+    def test_git_taking_a_large_text_file_for_binary_does_not_let_it_pass_unread(self) -> None:
+        self.repo.git("config", "core.bigFileThreshold", "100")  # past it git calls any file binary, text or not
+        base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})
+        head = self.repo.commit({"apps/shop/entry": "x = 1\n" * 100})
+        self.assertIn("1| x = 1\n2| x = 1", self.sections(head, base=base)['change to "apps/shop/entry"'])
+        with mock.patch.object(ask, "MAX_CHANGE", 300), self.assertRaises(ask.NoAnswer):
             self.gather(head, base=base)
-        self.assertEqual(self.sections(head, base=base)['change to "apps/shop/new.png"'],
-                         "A binary file, added; its content is not shown.")  # one that can be read is still told
 
     def test_a_link_that_is_a_large_binary_file_now_is_named_and_does_not_stop_the_review(self) -> None:
         base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})

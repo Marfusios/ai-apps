@@ -201,30 +201,13 @@ def _is_binary(data: bytes) -> bool:
     return b"\0" in data[:BINARY_PREFIX]
 
 
-def _text_blob(repo: Path, base: str) -> str | None:
-    """The id of a blob known to be text: a standards file at the base commit; None when the base has none."""
-    for path in STANDARDS:
-        try:
-            data = gitops.read_file(repo, base, path, MAX_STANDARD)
-        except gitops.GitOutputTooLarge:
-            continue
-        if data is not None and not _is_binary(data):
-            named = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{base}:{path}", max_output=100)
-            found = named.decode("ascii", "replace").strip()
-            return found if gitops.SHA.fullmatch(found) else None
-    return None
+def _starts_binary(repo: Path, sha: str) -> bool:
+    """Whether the blob is binary by git's own rule, told from its first bytes alone, whatever its size.
 
-
-def _is_binary_blob(repo: Path, sha: str, text_blob: str | None) -> bool:
-    """Whether git takes the blob for binary, found out without reading it here, however large it is.
-
-    Git says so only of a pair, so the blob is compared with one that is text: the pair is then binary exactly
-    when this blob is. With nothing to compare with, the answer is no, and the caller treats the blob as text.
+    Only that start is read, so a large image costs no more than a small one. Git's word on a pair of blobs is
+    not asked: it is about either side, and it calls a text file past `core.bigFileThreshold` binary too.
     """
-    if text_blob is None:
-        return False
-    counts = _git(repo, "diff", "--numstat", "--no-ext-diff", "--no-textconv", text_blob, sha, max_output=1000)
-    return counts.startswith(b"-\t-\t")  # where the counts of added and removed lines would stand
+    return _is_binary(gitops.read_blob_prefix(repo, sha, BINARY_PREFIX))
 
 
 def _decoded(data: bytes) -> str:
@@ -291,7 +274,7 @@ def _unshown(change: Change, repo: Path) -> str | None:
     return None
 
 
-def _show(repo: Path, change: Change, text_blob: str | None) -> _Shown:
+def _show(repo: Path, change: Change) -> _Shown:
     path = _quoted(change.path)
     if change.status == "D":
         return _Shown(f"deleted file {path}", "The file was removed.")
@@ -309,13 +292,11 @@ def _show(repo: Path, change: Change, text_blob: str | None) -> _Shown:
         return _Shown(f"change to {path}", mode + hunks, context=True, whole=None if data is None else _decoded(data))
     # No diff of text can be given, so the new content is the change: it is given whole unless it is binary.
     binary = _Shown(f"change to {path}", f"A binary file, {HAPPENED[change.status]}; its content is not shown.")
-    data = _blob(repo, change.new, MAX_CHANGE)
-    if data is None:  # too large to read here: a binary file is still only named, a text file is too much
-        if _is_binary_blob(repo, change.new, text_blob):
-            return binary
-        raise _too_large()
-    if _is_binary(data):
+    if _starts_binary(repo, change.new):
         return binary
+    data = _blob(repo, change.new, MAX_CHANGE)
+    if data is None:
+        raise _too_large()
     whole = _numbered(_decoded(data))
     if change.status == "A":
         return _Shown(f"added file {path}, with line numbers", whole)
@@ -437,11 +418,10 @@ def _add_whole_files(sections: _Sections, shown: Sequence[tuple[Change, _Shown]]
             sections.leave_out(change.path, "the whole file at the head commit")
 
 
-def _shown_changes(repo: Path, changes: Sequence[Change],
-                   text_blob: str | None) -> Iterator[tuple[Change, _Shown]]:
+def _shown_changes(repo: Path, changes: Sequence[Change]) -> Iterator[tuple[Change, _Shown]]:
     used = 0
     for change in changes:
-        given = _show(repo, change, text_blob)
+        given = _show(repo, change)
         used += len(given.body)
         if used > MAX_CHANGE:
             raise _too_large()
@@ -460,7 +440,7 @@ def _gather(repo: Path, pull: PullRequest, token: str) -> Material:
     paths = [change.path for change in changes]
     kind = kind_of(pull.head_ref, paths)
     apps = _apps(paths)
-    shown = list(_shown_changes(repo, changes, _text_blob(repo, pull.base)))
+    shown = list(_shown_changes(repo, changes))
     sections = _Sections(token)
     sections.add("pull request", _pull_request_text(pull))
     sections.add("commit messages", _messages(repo, merge_base, pull.head))

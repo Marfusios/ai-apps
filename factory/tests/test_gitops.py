@@ -416,6 +416,29 @@ class MirrorReadersTestCase(unittest.TestCase):
         with self.assertRaises(GitOutputTooLarge):
             gitops.read_file(mirror, sha, "apps/demo/big.bin", 200_000)
 
+    def test_read_blob_prefix_gives_the_first_bytes_of_a_blob_of_any_size(self):
+        content = bytes(range(256)) * 2000  # 512,000 bytes, more than several reads of the pipe
+        self.upstream.commit({"apps/demo/big.bin": content})
+        mirror = self.mirror()
+        for length in (0, 1, 8000, 65_536, 65_537, 300_000, 512_000, 600_000):
+            with self.subTest(length=length):
+                self.assertEqual(gitops.read_blob_prefix(mirror, self.upstream.blob(content), length), content[:length])
+
+    def test_read_blob_prefix_gives_a_shorter_blob_whole(self):
+        self.upstream.commit({"apps/demo/short.txt": b"short", "apps/demo/empty.txt": b""})
+        mirror = self.mirror()
+        self.assertEqual(gitops.read_blob_prefix(mirror, self.upstream.blob(b"short"), 5), b"short")
+        self.assertEqual(gitops.read_blob_prefix(mirror, self.upstream.blob(b"short"), 8000), b"short")
+        self.assertEqual(gitops.read_blob_prefix(mirror, self.upstream.blob(b""), 8000), b"")
+
+    def test_read_blob_prefix_raises_for_what_is_no_blob_of_the_repository(self):
+        mirror = self.mirror()
+        cases = {"an id the repository lacks": "f" * 40, "a commit": self.first, "an option": "--batch",
+                 "a short id": "abc123", "a path in a commit": f"{self.first}:{PLAN_PATH}", "no text": None}
+        for name, value in cases.items():
+            with self.subTest(name), self.assertRaises(GitError):
+                gitops.read_blob_prefix(mirror, value, 10)
+
     def test_read_file_reads_the_blob_the_entry_names(self):
         mirror = self.mirror()
         with mock.patch("factory.gitops.run_git_status", wraps=gitops.run_git_status) as run:
