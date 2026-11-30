@@ -49,11 +49,13 @@ MAX_ANSWER_BYTES = 100_000  # what the workflow passes on from this job to the r
 # a verdict never stands for a diff or a new file that was cut for its size. A deleted file is given by its name
 # alone, and what is context is left out instead, and named to the model.
 MAX_FILES = 300
-# The sections of the changed files together, each with its title: a name may be written out far longer than it is,
-# and what bounds the titles bounds the other places that write the same names.
+# The sections of the changed files together, each whole as it is sent, with the line that marks it and names its
+# file: a name may be written out far longer than it is, and what bounds these lines bounds the other places that
+# write the same names.
 MAX_CHANGE = 400_000
-MAX_FILE = 100_000  # one modified file given whole, with its line numbers
-MAX_CONTENTS = 300_000  # the modified files given whole, together
+MAX_FILE = 100_000  # the text of one modified file given whole, with its line numbers
+MAX_CONTENTS = 300_000  # those texts of the modified files given whole, together
+UTF8_BYTES = 4  # the most that one character takes
 MAX_EPIC_DOCUMENTS = 100_000
 MAX_STANDARD = 200_000  # one standards file
 MAX_DESCRIPTION = 60_000
@@ -264,7 +266,7 @@ class _Shown:
     """How one change is given: its section and, for a modified text file, the whole file as context.
 
     `context` says that the whole file is wanted; `whole` is then its text with line numbers, as it is sent, and
-    None when the file is over the limit of one file.
+    None when that text is over the limit of one file.
     """
 
     title: str
@@ -288,6 +290,17 @@ def _unshown(change: Change, repo: Path) -> str | None:
     return None
 
 
+def _whole(repo: Path, sha: str) -> str | None:
+    """A modified file's text with line numbers, as it is sent; None when that is more than one file may take.
+
+    The limit is of characters, so the read allows for the bytes that so many characters can take in UTF-8. A text
+    past the limit is dropped here and not kept for a choice it cannot win.
+    """
+    data = _blob(repo, sha, MAX_FILE * UTF8_BYTES)
+    numbered = None if data is None else _numbered(_decoded(data))
+    return None if numbered is None or len(numbered) > MAX_FILE else numbered
+
+
 def _show(repo: Path, change: Change) -> _Shown:
     path = _quoted(change.path)
     if change.status == "D":
@@ -306,9 +319,7 @@ def _show(repo: Path, change: Change) -> _Shown:
         mode_changed = change.old_mode != change.new_mode
         mode = f"The mode changed from {change.old_mode} to {change.new_mode}.\n" if mode_changed else ""
         hunks = mode + _hunks(repo, change)
-        data = _blob(repo, change.new, MAX_FILE)
-        whole = None if data is None else _numbered(_decoded(data))
-        return _Shown(f"change to {path}", hunks, context=True, whole=whole)
+        return _Shown(f"change to {path}", hunks, context=True, whole=_whole(repo, change.new))
     # There is no text before to compare with, so the new content is the change and is given whole.
     data = _blob(repo, change.new, MAX_CHANGE)
     if data is None:
@@ -351,6 +362,14 @@ def _read_at(repo: Path, commit: str, path: str, limit: int) -> str | None:
     return None if data is None or _is_binary(data) else _decoded(data)
 
 
+def _section(token: str, title: str, body: str) -> str:
+    """One section as it is sent: the empty line after the section before it, the line that marks it, and its body.
+
+    The material is these texts one after another, so the length of one is what its section takes of a request.
+    """
+    return f"\n===== {token} {title} =====\n{body.rstrip(chr(10))}\n"
+
+
 class _Sections:
     """The material being put together: its sections in order, and what was left out for its size."""
 
@@ -360,7 +379,7 @@ class _Sections:
         self.left_out: list[str] = []
 
     def add(self, title: str, body: str) -> None:
-        self._parts.append(f"===== {self._token} {title} =====\n{body.rstrip(chr(10))}\n")
+        self._parts.append(_section(self._token, title, body))
 
     def leave_out(self, path: str, what: str) -> None:
         self.left_out.append(f"{_quoted(path)}: {what}, {TOO_LARGE}")
@@ -368,7 +387,7 @@ class _Sections:
     def text(self) -> str:
         if self.left_out:
             self.add("not shown", "\n".join(self.left_out))
-        return "\n".join(self._parts)
+        return "".join(self._parts).removeprefix("\n")  # nothing comes before the first section
 
 
 def _pull_request_text(pull: PullRequest) -> str:
@@ -427,7 +446,7 @@ def _add_whole_files(sections: _Sections, shown: Sequence[tuple[Change, _Shown]]
     room = MAX_CONTENTS
     kept = set()
     for size, index in candidates:
-        if size <= MAX_FILE and size <= room:
+        if size <= room:
             room -= size
             kept.add(index)
     for index, (change, given) in enumerate(shown):
@@ -437,11 +456,12 @@ def _add_whole_files(sections: _Sections, shown: Sequence[tuple[Change, _Shown]]
             sections.leave_out(change.path, "the whole file at the head commit")
 
 
-def _shown_changes(repo: Path, changes: Sequence[Change]) -> Iterator[tuple[Change, _Shown]]:
+def _shown_changes(repo: Path, changes: Sequence[Change], token: str) -> Iterator[tuple[Change, _Shown]]:
+    """Each change with how it is given; the reading stops at the change whose section passes the limit."""
     used = 0
     for change in changes:
         given = _show(repo, change)
-        used += len(given.title) + len(given.body)
+        used += len(_section(token, given.title, given.body))
         if used > MAX_CHANGE:
             raise _too_large()
         yield change, given
@@ -459,7 +479,7 @@ def _gather(repo: Path, pull: PullRequest, token: str) -> Material:
     paths = [change.path for change in changes]
     kind = kind_of(pull.head_ref, paths)
     apps = _apps(paths)
-    shown = list(_shown_changes(repo, changes))
+    shown = list(_shown_changes(repo, changes, token))
     sections = _Sections(token)
     sections.add("pull request", _pull_request_text(pull))
     sections.add("commit messages", _messages(repo, merge_base, pull.head))

@@ -339,6 +339,17 @@ class ChangeTests(RepositoryCase):
             self.gather(head, base=base)
         self.assertIn("larger than", str(caught.exception))
 
+    def test_a_section_counts_towards_the_limit_whole_as_it_is_sent(self) -> None:
+        head = self.repo.commit({"apps/shop/src/tax.py": "RATE = 0.2\n"})
+        title = 'added file "apps/shop/src/tax.py", with line numbers'
+        text = self.gather(head).text
+        sent = len(text) - text.index(f"\n===== {TOKEN} {title} =====\n")  # from the end of the section before it
+        self.assertGreater(sent, len(title) + len("1| RATE = 0.2") + 20)  # the line that marks it is most of the rest
+        with mock.patch.object(ask, "MAX_CHANGE", sent):
+            self.assertEqual(self.gather(head).text, text)
+        with mock.patch.object(ask, "MAX_CHANGE", sent - 1), self.assertRaises(ask.NoAnswer):
+            self.gather(head)
+
     def test_more_changed_files_than_the_limit_get_no_review(self) -> None:
         head = self.repo.commit({f"apps/shop/src/part{n}.py": "x = 1\n" for n in range(4)})
         with mock.patch.object(ask, "MAX_FILES", 3), self.assertRaises(ask.NoAnswer) as caught:
@@ -384,6 +395,16 @@ class ChangeTests(RepositoryCase):
         self.assertIn("-1\n+2", found['change to "apps/shop/src/rows.txt"'])
         self.assertNotIn('file "apps/shop/src/rows.txt" at the head commit, with line numbers', found)
         self.assertEqual(found["not shown"], '"apps/shop/src/rows.txt": the whole file at the head commit, for its size')
+
+    def test_a_whole_file_is_measured_in_characters_however_many_bytes_each_takes(self) -> None:
+        euro = chr(0x20AC)  # three bytes in UTF-8
+        base = self.repo.commit({"apps/shop/src/prices.txt": euro * 39 + "\n"})
+        head = self.repo.commit({"apps/shop/src/prices.txt": euro * 40 + "\n"})  # 121 bytes, 44 characters as sent
+        with mock.patch.object(ask, "MAX_FILE", 100):
+            found = self.sections(head, base=base)
+        self.assertEqual(found['file "apps/shop/src/prices.txt" at the head commit, with line numbers'],
+                         f"1| {euro * 40}")
+        self.assertNotIn("not shown", found)
 
     def test_a_diff_of_two_text_files_in_which_git_gives_no_hunk_gets_no_review(self) -> None:
         head = self.repo.commit(DOUBLED)

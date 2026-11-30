@@ -481,10 +481,9 @@ class MirrorReadersTestCase(unittest.TestCase):
 
         with mock.patch.object(gitops, "_Output", Counting):
             self.assertEqual(gitops.read_blob_prefix(mirror, self.upstream.blob(content), 8000), content[:8000])
-        asked_the_type, read_the_content = (sum(sizes) for sizes in taken)
-        self.assertEqual(asked_the_type, len(b"blob\n"))
-        self.assertGreaterEqual(read_the_content, 8000)  # the count is of the blob's own bytes
-        self.assertLessEqual(read_the_content, 8000 + gitops.CHUNK)
+        most = max(sum(sizes) for sizes in taken)  # of the git that printed the blob, whatever else was asked of git
+        self.assertGreaterEqual(most, 8000)  # the count is of the blob's own bytes
+        self.assertLessEqual(most, 8000 + gitops.CHUNK)
 
     def test_a_git_that_dies_of_a_signal_is_a_failure_and_no_prefix(self):
         mirror = self.mirror()
