@@ -12,11 +12,13 @@ The answer is written as the model gave it: `factory.review.report` checks it.
 
 import argparse
 import contextlib
+import functools
 import http.client
 import json
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -26,10 +28,14 @@ from pathlib import Path, PurePosixPath
 
 from factory import gitops
 from factory.github_api import NoRedirect
+from factory.review import report
 
 API_URL = "https://api.openai.com/v1/responses"
 TIMEOUT_SECONDS = 600  # one answer may take minutes of reasoning; past this the other model is asked
 ATTEMPTS = 2  # per model: a busy or broken server is asked once more
+# All attempts with one model. The workflow's step must leave room for two models: a test holds the two together.
+MODEL_SECONDS = 660
+MIN_ATTEMPT_SECONDS = 60  # a second attempt with less time than this is not worth making
 RETRIED = frozenset({429, 500, 502, 503, 504})
 RETRY_SECONDS = 10
 MAX_RETRY_SECONDS = 60
@@ -37,9 +43,11 @@ MAX_RESPONSE_BYTES = 2_000_000
 MAX_ERROR_BYTES = 20_000
 MAX_REASON = 300  # characters of the server's own words that reach the log
 MAX_OUTPUT_TOKENS = 64_000  # reasoning included; the largest valid answer is about a third of it
+MAX_ANSWER_BYTES = 100_000  # what the workflow passes on from this job to the report: a test holds the two together
 
 # What one request may hold, in characters. A change past its limit gets no review at all, so that a verdict never
-# stands for a change the model saw only part of; what is context is left out instead, and named to the model.
+# stands for a diff or a new file that was cut for its size. A deleted file is given by its name alone, and what is
+# context is left out instead, and named to the model.
 MAX_FILES = 300
 MAX_CHANGE = 400_000  # the diffs and the added files together
 MAX_FILE = 100_000  # one modified file given whole
@@ -218,7 +226,8 @@ def _quoted(path: str) -> str:
 
 
 def _too_large() -> NoAnswer:
-    return NoAnswer(f"the change is larger than the review reads ({MAX_CHANGE:,} characters of diffs and new files)")
+    return NoAnswer(f"the change is larger than the review reads: the sections of its changed files come to more than "
+                    f"{MAX_CHANGE:,} characters, or a diff or a new file alone to more than {MAX_CHANGE:,} bytes")
 
 
 def _hunks(repo: Path, change: Change) -> str | None:
@@ -513,13 +522,67 @@ def answer_of(response: object) -> str:
     return answer
 
 
-def _reason(error: urllib.error.HTTPError, key: str) -> str:
-    """The status and the server's own code and message, on one line, cut, and without the key."""
-    reason = f"HTTP {error.code}"
+@dataclass(frozen=True)
+class _Reply:
+    """One HTTP exchange read to its end: the status, the body up to its limit, and what `Retry-After` named."""
+
+    status: int
+    body: bytes
+    retry_after: str | None = None
+
+
+def _exchange(request: urllib.request.Request, timeout: float, opener: Callable, last: bool) -> _Reply:
+    """Send the request and read the whole answer.
+
+    An error's body only explains its status. It is not read for a status that is tried again, unless this is the
+    last attempt: waiting for the explanation of a busy server could take the time of the next attempt.
+    """
     try:
-        detail = json.loads(error.read(MAX_ERROR_BYTES))["error"]
+        with contextlib.closing(opener(request, timeout=timeout)) as response:
+            return _Reply(response.status, response.read(MAX_RESPONSE_BYTES + 1))
+    except urllib.error.HTTPError as error:
+        try:  # a body that cannot be read is an empty one
+            body = error.read(MAX_ERROR_BYTES) if last or error.code not in RETRIED else b""
+        except (OSError, ValueError, AttributeError, http.client.HTTPException):  # AttributeError: it came without one
+            body = b""
+        with contextlib.suppress(OSError, AttributeError):
+            error.close()
+        return _Reply(error.code, body, error.headers.get("Retry-After") if error.headers is not None else None)
+
+
+def _within(seconds: float, call: Callable[[], _Reply]) -> _Reply:
+    """Run `call` and return what it returns or raise what it raises, unless it takes longer than `seconds`.
+
+    urllib's own timeout bounds each wait for the socket, not the whole exchange: headers that come late and a
+    body that trickles could take any time. So the call runs in a thread that is left behind when its time is up;
+    it ends with the process.
+    """
+    outcome: list[tuple[_Reply | None, BaseException | None]] = []
+
+    def run() -> None:
+        try:
+            outcome.append((call(), None))
+        except BaseException as error:  # handed to the caller, which decides what it means
+            outcome.append((None, error))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(max(seconds, 0))
+    if not outcome:
+        raise NoAnswer("the request took longer than the time one model has")
+    reply, error = outcome[0]
+    if error is not None:
+        raise error
+    return reply
+
+
+def _reason(reply: _Reply, key: str) -> str:
+    """The status and the server's own code and message, on one line, cut, and without the key."""
+    reason = f"HTTP {reply.status}"
+    try:
+        detail = json.loads(reply.body)["error"]
         code, message = detail.get("code"), detail.get("message")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return reason
     if isinstance(code, str) and WORD.fullmatch(code):
         reason += f", {code}"
@@ -529,50 +592,74 @@ def _reason(error: urllib.error.HTTPError, key: str) -> str:
     return reason
 
 
-def _wait(headers: object) -> float:
+def _wait(retry_after: str | None) -> float:
     """The seconds the server asks for in `Retry-After`, up to a minute; the usual wait when it names none."""
     try:
-        named = float(headers.get("Retry-After"))
-    except (AttributeError, TypeError, ValueError):
+        named = float(retry_after)
+    except (TypeError, ValueError):
         return RETRY_SECONDS
     return min(named, MAX_RETRY_SECONDS) if 0 < named < float("inf") else RETRY_SECONDS
 
 
 def send(body: Mapping, key: str, *, opener: Callable = DEFAULT_OPENER,
-         sleep: Callable[[float], None] = time.sleep) -> object:
-    """Post the request and return the decoded response. A redirect is never followed, so the key stays with the API."""
+         sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> object:
+    """Post the request and return the decoded response. A redirect is never followed, so the key stays with the API.
+
+    Every attempt together takes at most MODEL_SECONDS by the clock, so that one model's slow failures leave the
+    next model its own time: an attempt is given up when that time is over, and a second attempt is made only
+    while enough of it is left.
+    """
     data = json.dumps(body).encode("utf-8")
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    deadline = clock() + MODEL_SECONDS
     for attempt in range(1, ATTEMPTS + 1):
         request = urllib.request.Request(API_URL, data=data, headers=headers, method="POST")
+        left = deadline - clock()
         try:
-            with contextlib.closing(opener(request, timeout=TIMEOUT_SECONDS)) as response:
-                status = response.status
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
-        except urllib.error.HTTPError as error:
-            if error.code in RETRIED and attempt < ATTEMPTS:
-                sleep(_wait(error.headers))
-                continue
-            raise NoAnswer(_reason(error, key)) from None
+            exchange = functools.partial(_exchange, request, min(TIMEOUT_SECONDS, left), opener, attempt == ATTEMPTS)
+            reply = _within(left, exchange)
         except (OSError, ValueError, http.client.HTTPException) as error:  # ValueError: a URL urllib cannot use
             raise NoAnswer(f"the request did not get through ({type(error).__name__})") from None
-        if status != 200:
-            raise NoAnswer(f"HTTP {status}")
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise NoAnswer("the response is too long")
-        try:
-            return json.loads(raw)
-        except (ValueError, RecursionError):
-            raise NoAnswer("the response is not JSON") from None
-    raise AssertionError("unreachable: the last attempt returns or raises")
+        if reply.status == 200:
+            break
+        wait = _wait(reply.retry_after)
+        if reply.status in RETRIED and attempt < ATTEMPTS and deadline - clock() - wait >= MIN_ATTEMPT_SECONDS:
+            sleep(wait)
+            continue
+        raise NoAnswer(_reason(reply, key))
+    if len(reply.body) > MAX_RESPONSE_BYTES:
+        raise NoAnswer("the response is too long")
+    try:
+        return json.loads(reply.body)
+    except (ValueError, RecursionError):
+        raise NoAnswer("the response is not JSON") from None
 
 
-def _usage(response: object) -> str:
+def _tokens(response: object) -> str:
+    """What the provider counted for a response, in words; empty when the response does not say."""
     usage = response.get("usage") if isinstance(response, dict) else None
     counts = [usage.get(name) if isinstance(usage, dict) else None for name in ("input_tokens", "output_tokens")]
     if not all(isinstance(count, int) and not isinstance(count, bool) for count in counts):
-        return "answered"
-    return f"answered: {counts[0]} input tokens, {counts[1]} output tokens"
+        return ""
+    return f"{counts[0]} input tokens, {counts[1]} output tokens"
+
+
+def _checked(answer: str) -> str:
+    """The answer when the report will take it; one that it would discard is no answer, so the next model is asked.
+
+    The problems named never repeat the answer's own text, so they may stand in the log.
+    """
+    size = len(answer.encode("utf-8", "replace"))
+    if size > MAX_ANSWER_BYTES:
+        raise NoAnswer(f"the answer is {size:,} bytes, more than the {MAX_ANSWER_BYTES:,} that are passed on")
+    try:
+        problems = report.validate(json.loads(answer))
+    except (ValueError, RecursionError):
+        problems = ["it is not JSON"]
+    if problems:
+        more = f", and {len(problems) - 1} more" if len(problems) > 1 else ""
+        raise NoAnswer(f"the answer is not of the form asked for: {problems[0]}{more}")
+    return answer
 
 
 def _review(args: argparse.Namespace, opener: Callable, sleep: Callable[[float], None]) -> tuple[str, str]:
@@ -587,14 +674,16 @@ def _review(args: argparse.Namespace, opener: Callable, sleep: Callable[[float],
     schema = json.loads((HERE / "schema.json").read_text(encoding="utf-8"))
     prompt = instructions(material.kind, token)
     for model in dict.fromkeys(name for name in (args.model, args.fallback_model) if name):
+        response = None
         try:
             body = request_body(model, args.effort, prompt, material.text, schema)
             response = send(body, key, opener=opener, sleep=sleep)
-            answer = answer_of(response)
+            answer = _checked(answer_of(response))
         except NoAnswer as error:
-            print(f"{model} gave no answer: {error}")
+            counted = f" ({_tokens(response)} were counted)" if _tokens(response) else ""
+            print(f"{model} gave no answer: {error}{counted}")
             continue
-        print(f"{model} {_usage(response)}")
+        print(f"{model} answered: {_tokens(response)}" if _tokens(response) else f"{model} answered")
         return answer, model
     raise NoAnswer("no model answered")
 

@@ -1,11 +1,14 @@
 """Tests for the request that asks the review model about a pull request."""
 
 import contextlib
+import http.client
 import io
 import json
 import os
 import re
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -14,6 +17,7 @@ from unittest import mock
 from factory.github_api import NoRedirect
 from factory.review import ask
 from factory.tests.fakes import FakeOpener
+from factory.tests.fakes import message as headers
 from factory.tests.gitrepo import SUBMODULE_MODE, Repo
 
 TOKEN = "0123456789abcdef"
@@ -577,12 +581,87 @@ class SendTests(unittest.TestCase):
                 self.send(opener)
                 self.assertEqual(self.waits, [waited])
 
+    def timed_send(self, opener: FakeOpener, durations: list[float]) -> tuple[object, list[float]]:
+        """Send with a clock that every request and wait moves on; return the outcome and each request's time limit."""
+        now = [1000.0]
+        limits: list[float] = []
+
+        def timed(request, timeout=None):
+            limits.append(timeout)
+            now[0] += durations.pop(0)
+            return opener(request, timeout=timeout)
+
+        def wait(seconds: float) -> None:
+            self.waits.append(seconds)
+            now[0] += seconds
+
+        try:
+            return ask.send(self.BODY, KEY, opener=timed, sleep=wait, clock=lambda: now[0]), limits
+        except ask.NoAnswer as error:
+            return error, limits
+
+    def test_a_request_may_take_the_whole_time_of_one_request(self) -> None:
+        answer, limits = self.timed_send(FakeOpener([("POST", "/v1/responses", 200, {}, response())]), [1])
+        self.assertEqual(answer, response())
+        self.assertEqual(limits, [ask.TIMEOUT_SECONDS])
+
+    def test_a_second_request_gets_only_what_is_left_of_the_models_time(self) -> None:
+        opener = FakeOpener([("POST", "/v1/responses", 504, {}, api_error("timeout", "slow")),
+                             ("POST", "/v1/responses", 200, {}, response())])
+        answer, limits = self.timed_send(opener, [540, 1])
+        self.assertEqual(answer, response())
+        self.assertEqual(limits, [ask.TIMEOUT_SECONDS, ask.MODEL_SECONDS - 540 - ask.RETRY_SECONDS])
+
+    def test_a_failure_that_leaves_too_little_of_the_models_time_is_not_tried_again(self) -> None:
+        late = ask.MODEL_SECONDS - ask.RETRY_SECONDS - ask.MIN_ATTEMPT_SECONDS + 1
+        opener = FakeOpener([("POST", "/v1/responses", 504, {}, api_error("timeout", "slow"))])
+        answer, limits = self.timed_send(opener, [late])
+        self.assertIsInstance(answer, ask.NoAnswer)
+        self.assertEqual(len(limits), 1)
+        self.assertEqual(self.waits, [])
+
+    def test_a_server_error_whose_body_breaks_off_is_still_asked_once_more(self) -> None:
+        class BreaksOff(io.BytesIO):
+            def read(self, *amount: int) -> bytes:
+                raise http.client.IncompleteRead(b"")
+
+        busy = urllib.error.HTTPError(ask.API_URL, 503, "busy", headers({"Retry-After": "3"}), BreaksOff())
+        opener = FakeOpener([("POST", "/v1/responses", busy, {}, b""), ("POST", "/v1/responses", 200, {}, response())])
+        self.assertEqual(self.send(opener), response())
+        self.assertEqual(self.waits, [3])
+
+    def test_a_busy_server_is_asked_again_without_waiting_for_its_explanation(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class Stalls(io.BytesIO):
+            def read(self, *amount: int) -> bytes:
+                release.wait(30)
+                return b""
+
+        busy = urllib.error.HTTPError(ask.API_URL, 503, "busy", headers({"Retry-After": "3"}), Stalls())
+        opener = FakeOpener([("POST", "/v1/responses", busy, {}, b""), ("POST", "/v1/responses", 200, {}, response())])
+        started = time.monotonic()
+        self.assertEqual(self.send(opener), response())
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(self.waits, [3])
+
+    def test_a_refusal_whose_body_breaks_off_still_gives_its_status(self) -> None:
+        class BreaksOff(io.BytesIO):
+            def read(self, *amount: int) -> bytes:
+                raise http.client.IncompleteRead(b"")
+
+        refused = urllib.error.HTTPError(ask.API_URL, 400, "bad", headers({}), BreaksOff())
+        with self.assertRaises(ask.NoAnswer) as caught:
+            self.send(FakeOpener([("POST", "/v1/responses", refused, {}, b"")]))
+        self.assertEqual(str(caught.exception), "HTTP 400")
+
     def test_a_second_failure_is_no_answer(self) -> None:
         opener = FakeOpener([("POST", "/v1/responses", 503, {}, api_error("server_is_overloaded", "busy"))] * 2)
         with self.assertRaises(ask.NoAnswer) as caught:
             self.send(opener)
         self.assertEqual(len(opener.requests), 2)
-        self.assertIn("503", str(caught.exception))
+        self.assertEqual(str(caught.exception), "HTTP 503, server_is_overloaded: busy")  # the last failure is explained
 
     def test_a_refused_request_is_not_repeated_and_says_why(self) -> None:
         refusal = api_error("codex_byok_restricted", "This organization\ncannot be used.")
@@ -619,6 +698,33 @@ class SendTests(unittest.TestCase):
                     self.send(opener)
                 self.assertEqual(str(caught.exception), f"the request did not get through ({type(error).__name__})")
                 self.assertEqual(len(opener.requests), 1)
+
+    def test_a_request_that_outlasts_the_models_time_is_given_up(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class NeverEnds:
+            status = 200
+
+            def read(self, amount: int = -1) -> bytes:  # headers came, the body never ends
+                release.wait(30)
+                return b""
+
+            def close(self) -> None:
+                pass
+
+        def hangs_before_the_headers(request, timeout=None):
+            release.wait(30)
+            raise TimeoutError("released by the test")
+
+        for name, opener in (("before the headers", hangs_before_the_headers),
+                             ("in the body", lambda request, timeout=None: NeverEnds())):
+            started = time.monotonic()
+            with (self.subTest(name), mock.patch.object(ask, "MODEL_SECONDS", 0.2),
+                  self.assertRaises(ask.NoAnswer) as caught):
+                ask.send(self.BODY, KEY, opener=opener, sleep=self.waits.append)
+            self.assertEqual(str(caught.exception), "the request took longer than the time one model has")
+            self.assertLess(time.monotonic() - started, 10)
 
     def test_a_redirect_is_no_answer(self) -> None:
         opener = FakeOpener([("POST", "/v1/responses", 302, {"Location": "https://elsewhere.example/"}, b"")])
@@ -719,9 +825,61 @@ class MainTests(RepositoryCase):
         incomplete = response(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
         cut = ("POST", "/v1/responses", 200, {}, incomplete)
         opener = FakeOpener([cut, self.answered()])
-        status, _ = self.run_main(opener, "--fallback-model", "gpt-second")
+        status, printed = self.run_main(opener, "--fallback-model", "gpt-second")
         self.assertEqual(status, 0)
         self.assertEqual(self.model_out.read_text(encoding="utf-8"), "gpt-second")
+        self.assertIn("gpt-first gave no answer: the response is incomplete (max_output_tokens) "
+                      "(1200 input tokens, 340 output tokens were counted)", printed)
+
+    def test_a_first_model_that_never_answers_leaves_the_fallback_its_turn(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+        answering = FakeOpener([self.answered()])
+
+        def opener(request, timeout=None):
+            if json.loads(request.data)["model"] == "gpt-first":
+                release.wait(30)
+                raise TimeoutError("released by the test")
+            return answering(request, timeout=timeout)
+
+        with mock.patch.object(ask, "MODEL_SECONDS", 0.2):
+            status, printed = self.run_main(opener, "--fallback-model", "gpt-second")
+        self.assertEqual(status, 0)
+        self.assertEqual(self.model_out.read_text(encoding="utf-8"), "gpt-second")
+        self.assertIn("gpt-first gave no answer: the request took longer than the time one model has", printed)
+
+    def test_an_answer_of_another_form_than_asked_for_goes_to_the_fallback(self) -> None:
+        too_long = json.dumps({"summary": "x" * 2001, "findings": []})
+        opener = FakeOpener([self.answered(too_long), self.answered()])
+        status, printed = self.run_main(opener, "--fallback-model", "gpt-second")
+        self.assertEqual(status, 0)
+        self.assertEqual(self.answer_out.read_text(encoding="utf-8"), ANSWER)
+        self.assertEqual(self.model_out.read_text(encoding="utf-8"), "gpt-second")
+        self.assertIn("gpt-first gave no answer: the answer is not of the form asked for: summary must be 1 to 2000 "
+                      "characters (1200 input tokens, 340 output tokens were counted)", printed)
+
+    def test_an_answer_too_large_to_pass_on_to_the_report_goes_to_the_fallback(self) -> None:
+        finding = {"severity": "minor", "file": "a.py", "line": 1, "title": "Long", "detail": "é" * 2000}
+        large = json.dumps({"summary": "Fine.", "findings": [finding] * 30}, ensure_ascii=False)
+        size = len(large.encode("utf-8"))
+        self.assertGreater(size, ask.MAX_ANSWER_BYTES)  # and still an answer the report would take
+        opener = FakeOpener([self.answered(large), self.answered()])
+        status, printed = self.run_main(opener, "--fallback-model", "gpt-second")
+        self.assertEqual(status, 0)
+        self.assertEqual(self.answer_out.read_text(encoding="utf-8"), ANSWER)
+        self.assertEqual(self.model_out.read_text(encoding="utf-8"), "gpt-second")
+        self.assertIn(f"gpt-first gave no answer: the answer is {size:,} bytes, more than the "
+                      f"{ask.MAX_ANSWER_BYTES:,} that are passed on", printed)
+
+    def test_an_answer_that_is_no_json_or_breaks_several_rules_is_no_answer(self) -> None:
+        broken = json.dumps({"summary": "", "findings": [{"severity": "huge"}]})
+        for name, text, reason in (("no JSON", "It looks fine to me.", "it is not JSON"),
+                                   ("several rules", broken, "summary must be 1 to 2000 characters, and 5 more")):
+            with self.subTest(name):
+                status, printed = self.run_main(FakeOpener([self.answered(text)]))
+                self.assertEqual(status, 1)
+                self.assertFalse(self.answer_out.exists())
+                self.assertIn(f"gpt-first gave no answer: the answer is not of the form asked for: {reason}", printed)
 
     def test_no_answer_from_either_model_writes_no_answer_and_names_the_first_model(self) -> None:
         opener = FakeOpener([self.refused(), self.refused()])
@@ -812,11 +970,18 @@ class FilesTests(unittest.TestCase):
                 self.assertIn("in the order of the `changed files` list", text)
                 self.assertNotIn("Only context is ever left out", text)
 
-    def test_the_module_needs_only_the_git_reader_and_the_redirect_rule_of_the_factory(self) -> None:
+    def test_the_design_names_the_limits_past_which_a_change_gets_no_review(self) -> None:
+        design = (REVIEW_DIR.parents[1] / "docs" / "factory" / "DESIGN.md").read_text(encoding="utf-8")
+        text = " ".join(design.split())
+        self.assertIn(f"sections of its changed files together hold more than {ask.MAX_CHANGE:,} characters", text)
+        self.assertIn(f"a diff or a new file that would be given is alone more than {ask.MAX_CHANGE:,} bytes", text)
+        self.assertIn(f"touches more than {ask.MAX_FILES} files", text)
+
+    def test_the_module_needs_only_the_git_reader_the_redirect_rule_and_the_report_of_the_factory(self) -> None:
         source = (REVIEW_DIR / "ask.py").read_text(encoding="utf-8")
         imports = [line.split()[1] for line in source.splitlines() if line.startswith(("import ", "from "))]
         own = sorted(name for name in imports if name.startswith("factory"))
-        self.assertEqual(own, ["factory", "factory.github_api"])
+        self.assertEqual(own, ["factory", "factory.github_api", "factory.review"])
 
 
 if __name__ == "__main__":

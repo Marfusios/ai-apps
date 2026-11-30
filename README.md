@@ -13,7 +13,7 @@ keyword search and an AI evidence search.
 | --- | --- | --- |
 | Agent harness | The instructions, skills, subagents and hooks every agent session loads, with the issue forms, labels and GitHub rulesets | Built |
 | Small-change track | A trusted person labels an issue `factory:fix`; the factory answers with a draft pull request or with questions | Built and running |
-| Checks and review | Per-app checks in CI, a second-model review of every pull request, automatic fix rounds, the hand-off from draft to ready, revise runs from a person's review | Built and running. The second-model review itself says "could not run" on this repository until its OpenAI key is one that allows Codex |
+| Checks and review | Per-app checks in CI, a second-model review of every pull request, automatic fix rounds, the hand-off from draft to ready, revise runs from a person's review | Built and running. The second-model review asks an OpenAI model through its Responses API; the [host guide](docs/factory/HOST_SETUP.md) says what the key and the models must be |
 | Epic track | A design pull request, a plan pull request, then one step issue and one pull request per plan step, and a summary | Built and running |
 | Service containers, sandbox deployment | Temporary databases for an app's tests; a deployment where a person can try a change | Not built: later |
 
@@ -200,8 +200,9 @@ sequenceDiagram
 
 - **The checks.** Three hosted workflows run on every new head: the repository checks; App checks,
   which runs the `setup` and `check` commands of each app the change touches, read from the app's
-  `factory.toml`; and a review by a second model, Codex. The review reads the change with a
-  read-only profile and posts its findings as a comment. A blocker or a major finding fails it.
+  `factory.toml`; and a review by a second model, one of another provider. The review sends the
+  change and its context to that model in one API request and posts the findings as a comment. A
+  blocker or a major finding fails it.
 - **Fix rounds.** When a check fails, a fix run starts on the same branch, with the end of each
   failed job's log and the review's findings quoted in its context. The
   [factory-fix](.claude/skills/factory-fix/SKILL.md) skill verifies each item before it acts and
@@ -356,9 +357,12 @@ design or plan. Text from a plan, such as a step's title in its issue, is neutra
 way.
 
 **A review the pull request cannot steer.** The second-model review runs in two jobs. The one that
-holds the API key can only read, and takes its prompt and its answer schema from the base commit,
-so a pull request cannot change how it is reviewed. The one that posts the comment holds no secret
-and runs only the base commit's code. A check's log and the review's findings reach the next run
+holds the API key can only read. It checks out the base commit, never the pull request, reads the
+change from git objects without running any of it, and takes the request, its prompt and its
+answer schema from the base commit, so the files of a pull request cannot change how it is
+reviewed. The workflow file itself is the exception, because GitHub runs a pull request's own copy
+of it: the factory's App cannot push a workflow file, and a person who can push a branch is
+trusted. The one that posts the comment holds no secret and runs only the base commit's code. A check's log and the review's findings reach the next run
 only as quotes under headings the dispatcher writes, cut to a fixed size.
 
 **Guard rails inside the agent's session.** Four hooks guard every factory run; the first three

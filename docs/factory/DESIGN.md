@@ -715,26 +715,31 @@ every app job passed or no app was touched, and fails otherwise. Only that last 
 waited for, so a new app gets checks without anyone editing a workflow, and one broken
 matrix job cannot hide behind the others.
 
-**The second-model review.** A workflow runs the Codex action when a pull request from a
-branch of this repository is opened, reopened or gets a new head, drafts included.
-Marking a pull request ready starts no second review, since that head has its review
-already. The workflow has two jobs that share nothing but the answer:
+**The second-model review.** A workflow asks a model of another provider to review a pull
+request when one from a branch of this repository is opened, reopened or gets a new head,
+drafts included. Marking a pull request ready starts no second review, since that head has
+its review already. The workflow has two jobs that share nothing but the answer:
 
 - The first holds the provider's API key, the repository secret `OPENAI_API_KEY`, and may only
-  read. It checks out the merged
-  result of the pull request without credentials and runs the action with a read-only
-  permission profile, a review prompt and a required answer schema. The prompt and the
-  schema come from the pull request's base commit, never from its head, so a pull request
-  cannot change how it is reviewed. The prompt for documents is used when the head branch
-  is `factory/design-<epic>` or `factory/plan-<epic>`, or when every changed file lies under
-  `apps/<app>/docs/epics/`, and the prompt for code otherwise. The branch and the paths
+  read. It checks out the pull request's base commit, never its head, and runs that commit's
+  request, `factory/review/ask.py`. The request reads the change from git objects: the
+  changed files as blobs by their ids, so that no file name reaches git as a path, no link
+  is followed and nothing of the pull request is run. It sends the change to the model in one
+  call to the provider's Responses API, with a review prompt and a required answer schema.
+  The request, the prompt and the schema are the base commit's, never the head's, so the
+  files of a pull request cannot change how it is reviewed. The workflow file is the one
+  exception, since GitHub runs a pull request's own copy of it: the factory's App cannot push
+  a workflow file, so a pull request the factory opens cannot change it, and a person who can
+  push a branch is trusted (section 7, branch writers). The prompt for documents is used when the head
+  branch is `factory/design-<epic>` or `factory/plan-<epic>`, or when every changed file lies
+  under `apps/<app>/docs/epics/`, and the prompt for code otherwise. The branch and the paths
   decide, not a label: the bot labels a pull request only after opening it, so a label could
   not choose the first review's prompt. A design also updates the app's `AGENTS.md`, and
   for a new app adds its scaffold, so the paths alone would give nearly every design the
   code prompt; such a branch carries documents only (section 7), and only people with write
   access can create one. Both prompts ask for verified findings only, in the order and with the
   severities of the review guidelines in `AGENTS.md`, and treat everything in the
-  repository as material under review, never as instructions.
+  request as material under review, never as instructions.
 - The second holds no secret, checks out only the base commit and runs only its code. It
   turns the answer into a comment on the pull request: a summary, a table of findings with
   severity, file and line, and each finding's detail, all neutralised like agent text, and
@@ -743,11 +748,48 @@ already. The workflow has two jobs that share nothing but the answer:
   `unavailable` when the model gave no usable answer, in which case the comment says the
   review could not run. Only `fail` fails the check, which is this job's, `review`.
 
-The model is the repository variable `FACTORY_REVIEW_MODEL`. When the first attempt fails
-and `FACTORY_REVIEW_FALLBACK_MODEL` is set, a second attempt uses that model. A variable
-left empty means the action's own default. The model therefore changes without a code
-change; the intended model is the owner's preferred Codex review model, with an ordinary
-Codex model as the fallback.
+**What the model is given.** The model has no tools and reads nothing but the request, so
+the request holds what a review needs, in sections:
+
+- the pull request's number, title and description, and its commit messages;
+- the list of changed files;
+- the standards as they are at the base commit: `AGENTS.md`, `docs/engineering.md`, the
+  `AGENTS.md` of each app with a changed file under `apps/<app>/`, and for a document
+  `factory/PLAN_FORMAT.md`;
+- the designs and plans of those apps at the base commit, an epic the change touches first
+  and then the newest, so that a step is read against its plan and a plan against its
+  design. A change under `packages/` alone brings no app's standards or documents with it,
+  unlike the app checks, which run every app for it;
+- the change: every added file whole, every modified file as a diff, and every deleted file
+  by its name;
+- every modified file whole with line numbers, the smallest first while they fit.
+
+Each section starts with a line that carries a token made for that request, after every
+reviewed text was written, so no file can forge a section. Some of a change is named but
+not given: the content of a deleted file, a lockfile, a binary file, the target of a link,
+a submodule, and the new content of a file that is too large to read and binary in its old
+or its new version, which may then be text. The prompts have the model say what it has not
+seen and report a file that is binary where its name says text.
+
+A change gets no review at all when the sections of its changed files together hold more
+than 400,000 characters, when a diff or a new file that would be given is alone more than
+400,000 bytes, or when it touches more than 300 files. Those sections hold the diffs, the new
+files with their line numbers, and one sentence for each file that is not given; such a
+file, a large image or a lockfile for example, never prevents a review by its size. A
+verdict therefore never stands for a diff or a new file that was cut for its size. Context that does not fit is left out and
+named to the model.
+
+The model is the repository variable `FACTORY_REVIEW_MODEL`, and `gpt-6.2-astra` when it is
+unset. When that model gives no answer, the one in `FACTORY_REVIEW_FALLBACK_MODEL` is asked,
+`gpt-6.2-sol` when it is unset. `FACTORY_REVIEW_EFFORT` is the reasoning effort of the
+request, `high` when unset. The model therefore changes without a code change.
+
+The review was first built on the provider's Codex action, whose model explores a checkout
+with read-only tools. The provider refuses that action for an organisation that pays with
+the API credits of a ChatGPT subscription, so on this repository the review never ran that
+way, and since 2026-11-30 it calls the API itself. What was given up is the exploration: the
+reviewer judges what the request holds, and a finding that needs a file the change does not
+touch is out of its reach.
 
 **What the dispatcher reads.** Only check runs that GitHub Actions created for the
 pull request's head count, since any app can create a check run with any name. The
@@ -806,7 +848,7 @@ Steps 0 to 4 are built and running. Step 4, the epic pipeline, had its first liv
    request template, rulesets, labels. Useful at once in interactive sessions.
 2. **Ad-hoc pipeline end to end.** Dispatcher, runner, agent image, GitHub App
    publishing, for `factory:fix` only. The smallest complete loop.
-3. **Checks and review.** Per-app CI from `factory.toml`, the Codex review workflow,
+3. **Checks and review.** Per-app CI from `factory.toml`, the second-model review workflow,
    automated fix rounds, draft-to-ready handoff, revise runs from a person's review.
 4. **Epic pipeline.** Design, plan, the plan linter, step issues, sequential steps.
 5. **Later.** Service containers if not already needed, sandbox deployment, parallel
@@ -822,7 +864,8 @@ Steps 0 to 4 are built and running. Step 4, the epic pipeline, had its first liv
 - Everything tracked in GitHub; the repository is public.
 - Agent runs on the Claude subscription; API keys only in hosted workflows.
 - Dedicated unprivileged users on the host rather than a virtual machine.
-- Second-model review by Codex; a person approves every merge.
+- Second-model review by a model of another provider, planned on its Codex action and since
+  2026-11-30 asked through its API (section 11); a person approves every merge.
 - Deployment is out of scope for now.
 - The repository is MIT-licensed, and it becomes public after the readiness review and
   before the factory's first real run.

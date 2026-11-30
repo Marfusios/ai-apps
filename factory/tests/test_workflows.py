@@ -4,6 +4,8 @@ import re
 import unittest
 from pathlib import Path
 
+from factory.review import ask
+
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
 PINNED_ACTION = re.compile(r"^\s*(?:-\s+)?uses:\s*\S+@[0-9a-f]{40}\s+# v\d")
 
@@ -152,16 +154,31 @@ class ChecksWorkflowTests(unittest.TestCase):
 
 
 SAME_REPOSITORY = "github.event.pull_request.head.repo.full_name == github.repository"
-CODEX_ACTION = "openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14"
+CHECKOUT = "uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
+
+
+def step_blocks(block: str) -> list[str]:
+    """Return the text of each step of a job, in order; two steps alike are two entries."""
+    return re.split(r"\n      - (?=\S)", block)[1:]
 
 
 def steps(block: str) -> dict[str, str]:
-    """Return each step's text of a job, keyed by its id (or its name when it has none)."""
+    """Return each step's text of a job, keyed by its id (or its name when it has none).
+
+    Two steps with the same key, such as two unnamed uses of one action, leave one entry: count with `step_blocks`.
+    """
     found: dict[str, str] = {}
-    for chunk in re.split(r"\n      - (?=\S)", block)[1:]:
+    for chunk in step_blocks(block):
         key = re.search(r"^\s*id:\s*(\S+)", chunk, re.M) or re.search(r"^(?:name:\s*)?(.+)$", chunk, re.M)
         found[key.group(1)] = chunk
     return found
+
+
+class StepReadingTests(unittest.TestCase):
+    def test_two_unnamed_uses_of_one_action_are_two_steps(self) -> None:
+        block = f"    steps:\n      - {CHECKOUT}\n      - {CHECKOUT}\n        with:\n          ref: x\n      - run: true"
+        self.assertEqual(len([step for step in step_blocks(block) if "actions/checkout@" in step]), 2)
+        self.assertEqual(len(steps(block)), 2)  # which is why a count must not go through the dictionary
 
 
 class ReviewWorkflowTests(unittest.TestCase):
@@ -170,7 +187,7 @@ class ReviewWorkflowTests(unittest.TestCase):
         self.jobs = jobs(self.text)
 
     def test_runs_on_pull_requests_with_no_permissions_by_default(self) -> None:
-        self.assertEqual(set(self.jobs), {"codex", "review"})
+        self.assertEqual(set(self.jobs), {"ask", "review"})
         self.assertRegex(self.text, r"(?m)^permissions: \{\}$")
         self.assertNotRegex(self.text, r"(?m)^permissions:\s*$")
         self.assertRegex(self.text, r"types: \[opened, synchronize, reopened\]")
@@ -185,123 +202,124 @@ class ReviewWorkflowTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertRegex(block, rf"(?m)^    if: .*{re.escape(SAME_REPOSITORY)}")
 
-    def test_the_api_key_is_in_the_job_that_only_reads_and_nowhere_else(self) -> None:
-        codex = self.jobs["codex"]
-        self.assertEqual(permission_lines(codex), ["contents: read"])
-        self.assertNotIn("write", codex)
-        self.assertEqual(self.text.count("secrets."), 2)
-        lines = [line.strip() for line in codex.splitlines() if "secrets.OPENAI_API_KEY" in line]
-        self.assertEqual(lines, ["openai-api-key: ${{ secrets.OPENAI_API_KEY }}"] * 2)
+    def test_the_api_key_reaches_one_step_of_the_job_that_only_reads(self) -> None:
+        ask = self.jobs["ask"]
+        self.assertEqual(permission_lines(ask), ["contents: read"])
+        self.assertNotIn("write", ask)
+        self.assertEqual(self.text.count("secrets."), 1)
+        holders = [key for key, step in steps(ask).items() if "secrets." in step]
+        self.assertEqual(holders, ["ask"])
+        self.assertIn("OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}", steps(ask)["ask"])
+
+    def test_each_job_checks_out_once_and_only_the_base_commit(self) -> None:
+        self.assertNotIn("refs/pull", self.text)
+        for name, block in self.jobs.items():
+            with self.subTest(name):
+                checkouts = [step for step in step_blocks(block) if "actions/checkout@" in step]  # named or not
+                self.assertEqual(len(checkouts), 1)
+                self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", checkouts[0])
+                self.assertIn("persist-credentials: false", checkouts[0])
+
+    def test_no_action_of_a_model_provider_is_used(self) -> None:
+        used = sorted(set(re.findall(r"uses:\s*(\S+)@", self.text)))
+        self.assertEqual(used, ["actions/checkout", "actions/setup-python"])
+        self.assertNotIn("codex", self.text.lower())
+
+    def test_the_ask_job_has_the_whole_history_and_the_head_commit_as_objects(self) -> None:
+        found = steps(self.jobs["ask"])
+        self.assertIn("fetch-depth: 0", found[CHECKOUT])
+        fetch = found["Fetch the head commit"]
+        self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}", fetch)
+        self.assertEqual(run_blocks(fetch), ['git fetch --no-tags origin "$HEAD_SHA"'])
+
+    def test_both_jobs_run_python_3_11(self) -> None:
+        for name, block in self.jobs.items():
+            with self.subTest(name):
+                self.assertIn('python-version: "3.11"', block)
+
+    def test_the_request_is_the_base_commits_and_reads_the_event_file(self) -> None:
+        script = run_blocks(steps(self.jobs["ask"])["ask"])[0]
+        self.assertIn('python -m factory.review.ask --event "$GITHUB_EVENT_PATH"', script)
+        for argument in ('--model "$MODEL"', '--fallback-model "$FALLBACK_MODEL"', '--effort "$EFFORT"',
+                         '--answer-out "$RUNNER_TEMP/answer.json"', '--model-out "$RUNNER_TEMP/model.txt"'):
+            with self.subTest(argument):
+                self.assertIn(argument, script)
+
+    def test_a_base_without_the_request_asks_nothing(self) -> None:
+        script = run_blocks(steps(self.jobs["ask"])["ask"])[0]
+        self.assertIn("if [ ! -f factory/review/ask.py ]; then", script)
+        self.assertLess(script.index("exit 0"), script.index("python -m factory.review.ask"))
+
+    def test_the_models_and_the_effort_are_variables_with_a_default_each(self) -> None:
+        step = steps(self.jobs["ask"])["ask"]
+        self.assertIn("MODEL: ${{ vars.FACTORY_REVIEW_MODEL || 'gpt-6.2-astra' }}", step)
+        self.assertIn("FALLBACK_MODEL: ${{ vars.FACTORY_REVIEW_FALLBACK_MODEL || 'gpt-6.2-sol' }}", step)
+        self.assertIn("EFFORT: ${{ vars.FACTORY_REVIEW_EFFORT || 'high' }}", step)
+
+    def test_the_design_and_the_host_guide_name_the_same_defaults(self) -> None:
+        defaults = dict(re.findall(r"vars\.(FACTORY_REVIEW_[A-Z_]+) \|\| '([^']+)'", steps(self.jobs["ask"])["ask"]))
+        self.assertEqual(len(defaults), 3)
+        for name in ("DESIGN.md", "HOST_SETUP.md"):
+            text = " ".join((WORKFLOWS.parents[1] / "docs" / "factory" / name).read_text(encoding="utf-8").split())
+            for variable, default in defaults.items():
+                with self.subTest(document=name, variable=variable):
+                    self.assertRegex(text, rf"`{variable}`.{{0,120}}?`{re.escape(default)}`")
+
+    def test_a_failed_or_hung_request_ends_inside_its_step_so_the_report_still_runs(self) -> None:
+        step = steps(self.jobs["ask"])["ask"]
+        self.assertIn("continue-on-error: true", step)
+        self.assertIn("timeout-minutes: 25", step)
+        self.assertRegex(self.jobs["ask"], r"(?m)^    timeout-minutes: 30$")
+
+    def test_the_step_leaves_both_models_their_whole_time(self) -> None:
+        minutes = int(re.search(r"timeout-minutes: (\d+)", steps(self.jobs["ask"])["ask"]).group(1))
+        gathering = 120  # seconds, far more than reading the change from git takes
+        self.assertGreaterEqual(minutes * 60, 2 * ask.MODEL_SECONDS + gathering)
+
+    def test_the_review_job_is_the_check_other_programs_wait_for(self) -> None:
+        block = self.jobs["review"]
+        self.assertRegex(block, r"(?m)^    needs: ask$")
+        # `!cancelled()` and not `always()`: a run that a newer push superseded must not post "could not run" for
+        # the old head. The expression is wrapped, since a plain value cannot start with `!` in YAML.
+        self.assertRegex(block, r"(?m)^    if: \$\{\{ !cancelled\(\) && ")
+        self.assertNotIn("always()", block)
+
+    def test_the_answer_step_is_the_last_and_runs_unless_the_run_was_cancelled(self) -> None:
+        found = steps(self.jobs["ask"])
+        self.assertEqual(list(found)[-1], "answer")
+        self.assertRegex(found["answer"], r"(?m)^        if: \$\{\{ !cancelled\(\) \}\}$")
+        self.assertNotIn("always()", found["answer"])
+
+    def test_the_job_passes_on_a_small_enough_answer_and_the_model_that_gave_it(self) -> None:
+        block = self.jobs["ask"]
+        self.assertIn("answer: ${{ steps.answer.outputs.answer }}", block)
+        self.assertIn("model: ${{ steps.answer.outputs.model }}", block)
+        script = run_blocks(steps(block)["answer"])[0]
+        self.assertIn('size=$(wc -c < "$RUNNER_TEMP/answer.json")', script)
+        self.assertIn('if [ "$size" -gt 0 ] && [ "$size" -le 100000 ]; then', script)
+        self.assertEqual(ask.MAX_ANSWER_BYTES, 100000)  # the request holds itself to what this step passes on
+        self.assertIn('cat "$RUNNER_TEMP/answer.json"', script)
+        self.assertIn('echo "answer<<$delimiter"', script)
+        self.assertIn("/dev/urandom", script)
+        self.assertIn(">> \"$GITHUB_OUTPUT\"", script)
+        # The name is the request's own argument, already checked; it is still cut down to a model name's characters.
+        self.assertIn("tr -cd 'A-Za-z0-9._:-' < \"$RUNNER_TEMP/model.txt\"", script)
+        self.assertIn('echo "model=$model"', script)
+
+    def test_an_answer_too_large_to_pass_on_is_said_in_the_log_and_not_in_the_output(self) -> None:
+        script = run_blocks(steps(self.jobs["ask"])["answer"])[0]
+        self.assertIn('if [ "$size" -gt 100000 ]; then', script)
+        warning = re.search(r'echo "::warning::[^"`]+"', script)
+        self.assertIsNotNone(warning, "the dropped answer is reported by a warning line")
+        self.assertIn("$size bytes", warning.group(0))
+        self.assertLess(warning.start(), script.index("{"))  # before the lines that go to the output file
 
     def test_the_job_that_comments_holds_no_secret_and_runs_only_base_code(self) -> None:
         block = self.jobs["review"]
         self.assertEqual(permission_lines(block), ["contents: read", "pull-requests: write"])
         self.assertNotIn("secrets.", block)
         self.assertNotIn("OPENAI", block)
-        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", block)
-        self.assertNotIn("refs/pull", block)
-        self.assertIn("persist-credentials: false", block)
-        self.assertIn("python-version: \"3.11\"", block)
-
-    def test_the_review_job_is_the_check_other_programs_wait_for(self) -> None:
-        block = self.jobs["review"]
-        self.assertRegex(block, r"(?m)^    needs: codex$")
-        # `!cancelled()` and not `always()`: a run that a newer push superseded must not post "could not run" for
-        # the old head. The expression is wrapped, since a plain value cannot start with `!` in YAML.
-        self.assertRegex(block, r"(?m)^    if: \$\{\{ !cancelled\(\) && ")
-        self.assertNotIn("always()", block)
-
-    def test_the_answer_step_runs_unless_the_run_was_cancelled(self) -> None:
-        step = steps(self.jobs["codex"])["answer"]
-        self.assertRegex(step, r"(?m)^        if: \$\{\{ !cancelled\(\) \}\}$")
-        self.assertNotIn("always()", step)
-
-    def test_the_codex_checkout_is_the_merge_ref_without_credentials(self) -> None:
-        checkout = steps(self.jobs["codex"])["uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"]
-        self.assertIn("ref: refs/pull/${{ github.event.pull_request.number }}/merge", checkout)
-        self.assertIn("persist-credentials: false", checkout)
-
-    def test_prompt_and_schema_come_from_the_base_commit_outside_the_checkout(self) -> None:
-        script = run_blocks(steps(self.jobs["codex"])["prepare"])[0]
-        self.assertIn('git show "$BASE_SHA:factory/review/$prompt" > "$RUNNER_TEMP/prompt.md"', script)
-        self.assertIn('git show "$BASE_SHA:factory/review/schema.json" > "$RUNNER_TEMP/schema.json"', script)
-        self.assertNotIn("LABELS", steps(self.jobs["codex"])["prepare"])
-        self.assertNotIn("labels", self.text)
-        # Without rename detection a file moved into an epic's documents still lists its old path, so it reads as code.
-        self.assertIn('git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA"', script)
-        self.assertIn(r'rb"apps/[^/]+/docs/epics/.+"', script)
-        self.assertIn("prompt=document.md", script)
-        self.assertIn("prompt=code.md", script)
-        for value in ("BASE_SHA", "HEAD_SHA", "PR_NUMBER"):
-            self.assertRegex(script, rf"printf '[^']*%s\\n' \"\${value}\"")
-
-    def test_a_design_or_plan_branch_gets_the_document_prompt_whatever_its_files(self) -> None:
-        step = steps(self.jobs["codex"])["prepare"]
-        self.assertIn("HEAD_REF: ${{ github.event.pull_request.head.ref }}", step)
-        script = run_blocks(step)[0]
-        found = re.search(r'"\$HEAD_REF" =~ \^(.+)\$ \]\]', script)
-        self.assertIsNotNone(found, "the branch is matched from both ends")
-        for ref, expected in (
-            ("factory/design-12", True), ("factory/plan-7", True), ("factory/design-12x", False),
-            ("xfactory/plan-1", False), ("factory/plan-", False), ("factory/step-3", False),
-            ("factory/fix-3", False), ("factory/design-1/more", False), ("factory/plan-1\n", False),
-        ):
-            with self.subTest(ref=ref):
-                self.assertEqual(re.fullmatch(found.group(1), ref) is not None, expected)
-        self.assertLess(script.index("HEAD_REF"), script.index("git diff"))
-        self.assertIn(r'rb"apps/[^/]+/docs/epics/.+"', script)  # the path rule is the second way in
-
-    def test_a_base_without_the_prompt_makes_the_model_steps_skip(self) -> None:
-        found = steps(self.jobs["codex"])
-        self.assertIn('echo "ready=false" >> "$GITHUB_OUTPUT"', found["prepare"])
-        self.assertIn("steps.prepare.outputs.ready == 'true'", found["first"])
-
-    def test_both_model_steps_use_the_pinned_action_read_only_and_may_fail(self) -> None:
-        found = steps(self.jobs["codex"])
-        for key, model in (("first", "FACTORY_REVIEW_MODEL"), ("fallback", "FACTORY_REVIEW_FALLBACK_MODEL")):
-            with self.subTest(key):
-                step = found[key]
-                self.assertIn(f"uses: {CODEX_ACTION}", step)
-                self.assertIn("continue-on-error: true", step)
-                self.assertIn('permission-profile: ":read-only"', step)
-                self.assertIn("prompt-file: ${{ runner.temp }}/prompt.md", step)
-                self.assertIn("output-schema-file: ${{ runner.temp }}/schema.json", step)
-                self.assertIn(f"model: ${{{{ vars.{model} }}}}", step)
-                self.assertIn("allow-bot-users: mk-factory", step)
-
-    def test_a_hung_model_call_ends_inside_its_step_so_the_report_still_runs(self) -> None:
-        found = steps(self.jobs["codex"])
-        for key in ("first", "fallback"):
-            self.assertIn("timeout-minutes: 12", found[key], key)
-        self.assertRegex(self.jobs["codex"], r"(?m)^    timeout-minutes: 30$")
-
-    def test_the_codex_cli_is_pinned(self) -> None:
-        found = steps(self.jobs["codex"])
-        for key in ("first", "fallback"):
-            self.assertIn('codex-version: "0.172.0"', found[key], key)
-
-    def test_the_answer_step_is_the_last_one_of_the_codex_job(self) -> None:
-        self.assertEqual(list(steps(self.jobs["codex"]))[-1], "answer")
-
-    def test_the_fallback_runs_only_after_a_failure_and_when_it_is_configured(self) -> None:
-        self.assertIn("if: steps.first.outcome == 'failure' && vars.FACTORY_REVIEW_FALLBACK_MODEL != ''",
-                      steps(self.jobs["codex"])["fallback"])
-
-    def test_the_job_answers_with_the_fallback_when_it_succeeded_else_the_first(self) -> None:
-        block = self.jobs["codex"]
-        step = steps(block)["answer"]
-        self.assertIn("answer: ${{ steps.answer.outputs.answer }}", block)
-        self.assertIn("FALLBACK: ${{ steps.fallback.outputs.final-message }}", step)
-        self.assertIn("FIRST: ${{ steps.first.outputs.final-message }}", step)
-        script = run_blocks(step)[0]
-        self.assertIn("answer=${FALLBACK:-$FIRST}", script)
-        self.assertIn("wc -c", script)
-        self.assertIn("-le 100000", script)
-        self.assertIn('echo "answer<<$delimiter"', script)
-        self.assertIn("/dev/urandom", script)
-        self.assertIn(">> \"$GITHUB_OUTPUT\"", script)
-        self.assertIn("model: ${{ steps.fallback.outcome == 'success' && vars.FACTORY_REVIEW_FALLBACK_MODEL"
-                      " || vars.FACTORY_REVIEW_MODEL }}", block)
+        self.assertNotIn("fetch-depth", block)
 
     def test_the_report_runs_from_the_base_and_posts_before_it_exits_with_its_status(self) -> None:
         script = run_blocks(steps(self.jobs["review"])["Report the verdict as a comment"])[0]
@@ -312,7 +330,8 @@ class ReviewWorkflowTests(unittest.TestCase):
         self.assertIn('if [ -s "$RUNNER_TEMP/comment.md" ]; then', script)
         self.assertLess(script.index("gh api"), script.index('exit "$status"'))
         self.assertIn("GH_TOKEN: ${{ github.token }}", self.jobs["review"])
-        self.assertIn("ANSWER: ${{ needs.codex.outputs.answer }}", self.jobs["review"])
+        self.assertIn("ANSWER: ${{ needs.ask.outputs.answer }}", self.jobs["review"])
+        self.assertIn("MODEL: ${{ needs.ask.outputs.model }}", self.jobs["review"])
 
     def test_a_comment_that_cannot_be_posted_is_a_warning_and_never_the_check(self) -> None:
         script = run_blocks(steps(self.jobs["review"])["Report the verdict as a comment"])[0]

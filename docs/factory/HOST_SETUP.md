@@ -332,15 +332,42 @@ settings, under Secrets and variables, Actions:
 
 | Name | Kind | Value |
 | --- | --- | --- |
-| `OPENAI_API_KEY` | Repository secret | An OpenAI API key that may use the review model. Without it the review cannot run: its check passes, and its comment says so. |
-| `FACTORY_REVIEW_MODEL` | Repository variable, optional | The model of the first attempt. Empty or unset, the Codex action picks its default. |
-| `FACTORY_REVIEW_FALLBACK_MODEL` | Repository variable, optional | The model of a second attempt when the first fails. Empty or unset, there is no second attempt. |
+| `OPENAI_API_KEY` | Repository secret | An OpenAI API key that may call the Responses API with the review model. Without it the review cannot run: its check passes, and its comment says so. |
+| `FACTORY_REVIEW_MODEL` | Repository variable, optional | The model that is asked first. Empty or unset: `gpt-6.2-astra`. |
+| `FACTORY_REVIEW_FALLBACK_MODEL` | Repository variable, optional | The model that is asked when the first gives no answer. Empty or unset: `gpt-6.2-sol`. |
+| `FACTORY_REVIEW_EFFORT` | Repository variable, optional | The reasoning effort of the request. Empty or unset: `high`. |
 
-The review's comment names the model that answered, or `unknown` when the variable is empty. The
-Codex action runs only for an account with write access to the repository, or for a bot listed in
-its `allow-bot-users` input, and `.github/workflows/review.yml` lists this repository's App there
-by its slug. In a fork, a person puts the slug of the fork's own App there, with a commit to
-`main`.
+A review is usually one request to the provider's Responses API that holds the change and its
+context (design section 11), and costs the provider's price for that many tokens. It can be more
+than one: a request is sent once more after a server error, and again to the fallback model when
+the first gives no answer, and the provider may count the tokens of an attempt that failed. A plan
+step of this repository's first epic is about 145,000 characters of material; the first review,
+of the pull request that made this change, sent 381,000 characters, which the provider counted as
+100,000 input tokens and answered in two minutes. The review's comment names
+the model that answered, or the first model when none did. When a review could not run, the Review
+workflow's run says why. Look in this order:
+
+1. A step of the `ask` job that ended with an error before any request: the head commit could not
+   be fetched, or a variable holds a value the request refuses, which the step's log names.
+2. In the log of the step that asks, the line "nothing is asked": the base commit does not hold
+   the request yet, which is so only for the pull request that adds it.
+3. In the same log, a line `<model> gave no answer:` for each model that was asked: with the
+   provider's own code and message when the request failed, or with what was wrong with the
+   answer when it was not of the form asked for or too large to pass on. A line that starts with
+   `no answer:` with no such line before it means that nothing was sent, for example because the
+   change is too large.
+4. A warning on the `ask` job that an answer was too large to pass on, which is a last guard
+   behind the same check in the request.
+
+An answer that reaches the `review` job is cut until it fits one comment, findings from the end if
+it must be, so the size of a comment is not a reason of its own.
+
+The `ask` log also says how many characters were sent and how many tokens the provider counted for
+each response it completed; a request that failed outright has no count.
+
+The key must belong to an organisation the provider lets call the Responses API. The monthly API
+credits of a ChatGPT subscription pay for such calls; they do not pay for the provider's Codex
+action, which is why the review does not use it.
 
 ## 6. The Claude token
 
