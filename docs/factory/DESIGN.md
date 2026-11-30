@@ -754,10 +754,12 @@ the request holds what a review needs, in sections:
 - the pull request's number, title and description, and its commit messages;
 - the list of changed files;
 - the standards as they are at the base commit: `AGENTS.md`, `docs/engineering.md`, the
-  `AGENTS.md` of each app the change touches, and for a document `factory/PLAN_FORMAT.md`;
-- the designs and plans of the touched apps at the base commit, an epic the change touches
-  first and then the newest, so that a step is read against its plan and a plan against its
-  design;
+  `AGENTS.md` of each app with a changed file under `apps/<app>/`, and for a document
+  `factory/PLAN_FORMAT.md`;
+- the designs and plans of those apps at the base commit, an epic the change touches first
+  and then the newest, so that a step is read against its plan and a plan against its
+  design. A change under `packages/` alone brings no app's standards or documents with it,
+  unlike the app checks, which run every app for it;
 - the change: every added file whole, every modified file as a diff, and every deleted file
   by its name;
 - every modified file whole with line numbers, the smallest first while they fit.
@@ -767,8 +769,11 @@ reviewed text was written, so no file can forge a section. Some of a change is n
 not given: the content of a deleted file, a lockfile, a binary file, the target of a link,
 a submodule, and the new content of a file that is too large to read and binary in its old
 or its new version, which may then be text. The prompts have the model say what it has not
-seen and report a file that is binary where its name says text. A change of more than 400,000 characters of diffs and
-new files, or of more than 300 files, gets no review at all, so a verdict never stands for a
+seen and report a file that is binary where its name says text.
+
+A change gets no review at all when its diffs and new files, as they are given with their
+line numbers, come to more than 400,000 characters, when one of them alone is more than
+400,000 bytes, or when it touches more than 300 files. A verdict therefore never stands for a
 diff or a new file that was cut for its size. Context that does not fit is left out and
 named to the model.
 

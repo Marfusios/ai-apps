@@ -344,11 +344,18 @@ the first gives no answer, and the provider may count the tokens of an attempt t
 step of this repository's first epic is about 145,000 characters of material; the first review,
 of the pull request that made this change, sent 381,000 characters, which the provider counted as
 100,000 input tokens and answered in two minutes. The review's comment names
-the model that answered, or the first model when none did. When a review could not run, the log of
-the `ask` job of the Review workflow says why: a line `<model> gave no answer:` for each model
-that was asked, with the provider's own code and message, or a line that starts with `no answer:`
-when nothing was sent. The log also says how many characters were sent and, for a model that
-answered, how many tokens the provider counted; it has no count for an attempt that failed.
+the model that answered, or the first model when none did. When a review could not run, the Review
+workflow's run says why, in one of three places:
+
+- The log of the `ask` job has a line `<model> gave no answer:` for each model that was asked: with
+  the provider's own code and message when the request failed, or with the rule the answer broke
+  when it was not of the form asked for. A line that starts with `no answer:` with no such line
+  before it means that nothing was sent, for example because the change is too large.
+- A warning on the `ask` job says that a model's answer was too large to pass on to the report.
+- When neither is there, the `review` job could not fit the answer into one comment.
+
+The `ask` log also says how many characters were sent and how many tokens the provider counted for
+each response it completed; a request that failed outright has no count.
 
 The key must belong to an organisation the provider lets call the Responses API. The monthly API
 credits of a ChatGPT subscription pay for such calls; they do not pay for the provider's Codex

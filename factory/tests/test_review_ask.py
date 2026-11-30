@@ -6,6 +6,8 @@ import json
 import os
 import re
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -659,6 +661,33 @@ class SendTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception), f"the request did not get through ({type(error).__name__})")
                 self.assertEqual(len(opener.requests), 1)
 
+    def test_a_request_that_outlasts_the_models_time_is_given_up(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class NeverEnds:
+            status = 200
+
+            def read(self, amount: int = -1) -> bytes:  # headers came, the body never ends
+                release.wait(30)
+                return b""
+
+            def close(self) -> None:
+                pass
+
+        def hangs_before_the_headers(request, timeout=None):
+            release.wait(30)
+            raise TimeoutError("released by the test")
+
+        for name, opener in (("before the headers", hangs_before_the_headers),
+                             ("in the body", lambda request, timeout=None: NeverEnds())):
+            started = time.monotonic()
+            with (self.subTest(name), mock.patch.object(ask, "MODEL_SECONDS", 0.2),
+                  self.assertRaises(ask.NoAnswer) as caught):
+                ask.send(self.BODY, KEY, opener=opener, sleep=self.waits.append)
+            self.assertEqual(str(caught.exception), "the request took longer than the time one model has")
+            self.assertLess(time.monotonic() - started, 10)
+
     def test_a_redirect_is_no_answer(self) -> None:
         opener = FakeOpener([("POST", "/v1/responses", 302, {"Location": "https://elsewhere.example/"}, b"")])
         with self.assertRaises(ask.NoAnswer):
@@ -758,9 +787,48 @@ class MainTests(RepositoryCase):
         incomplete = response(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
         cut = ("POST", "/v1/responses", 200, {}, incomplete)
         opener = FakeOpener([cut, self.answered()])
-        status, _ = self.run_main(opener, "--fallback-model", "gpt-second")
+        status, printed = self.run_main(opener, "--fallback-model", "gpt-second")
         self.assertEqual(status, 0)
         self.assertEqual(self.model_out.read_text(encoding="utf-8"), "gpt-second")
+        self.assertIn("gpt-first gave no answer: the response is incomplete (max_output_tokens) "
+                      "(1200 input tokens, 340 output tokens were counted)", printed)
+
+    def test_a_first_model_that_never_answers_leaves_the_fallback_its_turn(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+        answering = FakeOpener([self.answered()])
+
+        def opener(request, timeout=None):
+            if json.loads(request.data)["model"] == "gpt-first":
+                release.wait(30)
+                raise TimeoutError("released by the test")
+            return answering(request, timeout=timeout)
+
+        with mock.patch.object(ask, "MODEL_SECONDS", 0.2):
+            status, printed = self.run_main(opener, "--fallback-model", "gpt-second")
+        self.assertEqual(status, 0)
+        self.assertEqual(self.model_out.read_text(encoding="utf-8"), "gpt-second")
+        self.assertIn("gpt-first gave no answer: the request took longer than the time one model has", printed)
+
+    def test_an_answer_of_another_form_than_asked_for_goes_to_the_fallback(self) -> None:
+        too_long = json.dumps({"summary": "x" * 2001, "findings": []})
+        opener = FakeOpener([self.answered(too_long), self.answered()])
+        status, printed = self.run_main(opener, "--fallback-model", "gpt-second")
+        self.assertEqual(status, 0)
+        self.assertEqual(self.answer_out.read_text(encoding="utf-8"), ANSWER)
+        self.assertEqual(self.model_out.read_text(encoding="utf-8"), "gpt-second")
+        self.assertIn("gpt-first gave no answer: the answer is not of the form asked for: summary must be 1 to 2000 "
+                      "characters (1200 input tokens, 340 output tokens were counted)", printed)
+
+    def test_an_answer_that_is_no_json_or_breaks_several_rules_is_no_answer(self) -> None:
+        broken = json.dumps({"summary": "", "findings": [{"severity": "huge"}]})
+        for name, text, reason in (("no JSON", "It looks fine to me.", "it is not JSON"),
+                                   ("several rules", broken, "summary must be 1 to 2000 characters, and 5 more")):
+            with self.subTest(name):
+                status, printed = self.run_main(FakeOpener([self.answered(text)]))
+                self.assertEqual(status, 1)
+                self.assertFalse(self.answer_out.exists())
+                self.assertIn(f"gpt-first gave no answer: the answer is not of the form asked for: {reason}", printed)
 
     def test_no_answer_from_either_model_writes_no_answer_and_names_the_first_model(self) -> None:
         opener = FakeOpener([self.refused(), self.refused()])
@@ -853,14 +921,16 @@ class FilesTests(unittest.TestCase):
 
     def test_the_design_names_the_limits_past_which_a_change_gets_no_review(self) -> None:
         design = (REVIEW_DIR.parents[1] / "docs" / "factory" / "DESIGN.md").read_text(encoding="utf-8")
-        self.assertIn(f"more than {ask.MAX_CHANGE:,} characters of diffs and new files, or of more than "
-                      f"{ask.MAX_FILES} files", " ".join(design.split()))
+        text = " ".join(design.split())
+        self.assertIn(f"come to more than {ask.MAX_CHANGE:,} characters", text)
+        self.assertIn(f"one of them alone is more than {ask.MAX_CHANGE:,} bytes", text)
+        self.assertIn(f"touches more than {ask.MAX_FILES} files", text)
 
-    def test_the_module_needs_only_the_git_reader_and_the_redirect_rule_of_the_factory(self) -> None:
+    def test_the_module_needs_only_the_git_reader_the_redirect_rule_and_the_report_of_the_factory(self) -> None:
         source = (REVIEW_DIR / "ask.py").read_text(encoding="utf-8")
         imports = [line.split()[1] for line in source.splitlines() if line.startswith(("import ", "from "))]
         own = sorted(name for name in imports if name.startswith("factory"))
-        self.assertEqual(own, ["factory", "factory.github_api"])
+        self.assertEqual(own, ["factory", "factory.github_api", "factory.review"])
 
 
 if __name__ == "__main__":
