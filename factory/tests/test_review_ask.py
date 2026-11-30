@@ -18,7 +18,7 @@ from factory.github_api import NoRedirect
 from factory.review import ask
 from factory.tests.fakes import FakeOpener
 from factory.tests.fakes import message as headers
-from factory.tests.gitrepo import SUBMODULE_MODE, Repo
+from factory.tests.gitrepo import SUBMODULE_MODE, Repo, Tree
 
 TOKEN = "0123456789abcdef"
 MARK = re.compile(rf"^===== {TOKEN} (.*) =====$")
@@ -152,6 +152,17 @@ class ChangeTests(RepositoryCase):
         with mock.patch.object(ask, "MAX_CHANGE", 1000):
             found = self.sections(head, base=base)
         self.assertEqual(found['change to "apps/shop/entry"'], "A binary file, changed; its content is not shown.")
+
+    def test_a_text_file_is_not_taken_for_a_binary_one_whose_name_reads_the_same(self) -> None:
+        # Two names that are no UTF-8 and differ in one byte: both are shown with the replacement character.
+        entries = (f"100644 blob {self.repo.blob('text here\n')}\t".encode() + b"\xff.txt\0"
+                   + f"100644 blob {self.repo.blob(b'\x89PNG\x00\x01')}\t".encode() + b"\xfe.txt\0")
+        files = layout(BASE_FILES)
+        files["apps"]["shop"]["odd"] = Tree(self.repo.git("mktree", "-z", input=entries))
+        found = self.sections(self.repo.commit_tree(self.repo.tree(files), [self.base]))
+        shown = json.dumps("apps/shop/odd/�.txt", ensure_ascii=False)
+        self.assertEqual(found[f"added file {shown}, with line numbers"], "1| text here")
+        self.assertEqual(found[f"change to {shown}"], "A binary file, added; its content is not shown.")
 
     def test_a_link_that_is_now_a_file_too_large_to_read_gets_no_review(self) -> None:
         base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})

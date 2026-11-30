@@ -106,10 +106,14 @@ class PullRequest:
 
 @dataclass(frozen=True)
 class Change:
-    """One changed path: what happened to it, and its mode and blob on each side (zeros where there is none)."""
+    """One changed path: what happened to it, and its mode and blob on each side (zeros where there is none).
+
+    `path` is for showing. Two names that are no UTF-8 can read the same, so `raw` is what tells paths apart.
+    """
 
     status: str
     path: str
+    raw: bytes
     old_mode: str
     new_mode: str
     old: str
@@ -178,7 +182,7 @@ def _changes(repo: Path, merge_base: str, head: str) -> list[Change]:
         if entry is None:
             raise NoAnswer("git listed the change in a form the review does not know")
         old_mode, new_mode, old, new, status = (group.decode("ascii") for group in entry.groups())
-        found.append(Change(status, path.decode("utf-8", "replace"), old_mode, new_mode, old, new))
+        found.append(Change(status, path.decode("utf-8", "replace"), path, old_mode, new_mode, old, new))
     if len(fields) % 2:
         raise NoAnswer("git listed the change in a form the review does not know")
     return found
@@ -196,8 +200,8 @@ def _is_binary(data: bytes) -> bool:
     return b"\0" in data[:BINARY_PREFIX]
 
 
-def _binary_paths(repo: Path, merge_base: str, head: str) -> frozenset[str]:
-    """The changed paths git takes for binary on either side.
+def _binary_paths(repo: Path, merge_base: str, head: str) -> frozenset[bytes]:
+    """The changed paths, as git has them, that git takes for binary on either side.
 
     For an added file, and for one that was a link or a submodule before, that is the new content's own nature. It
     is asked of git so that a large binary file, such as an image, is never read to find it out.
@@ -205,8 +209,7 @@ def _binary_paths(repo: Path, merge_base: str, head: str) -> frozenset[str]:
     counts = _git(repo, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", merge_base, head,
                   max_output=MAX_LISTING_BYTES)
     marked = b"-\t-\t"  # where the counts of added and removed lines would stand
-    return frozenset(record.removeprefix(marked).decode("utf-8", "replace")
-                     for record in counts.split(b"\0") if record.startswith(marked))
+    return frozenset(record.removeprefix(marked) for record in counts.split(b"\0") if record.startswith(marked))
 
 
 def _decoded(data: bytes) -> str:
@@ -273,7 +276,7 @@ def _unshown(change: Change, repo: Path) -> str | None:
     return None
 
 
-def _show(repo: Path, change: Change, new_binary: frozenset[str]) -> _Shown:
+def _show(repo: Path, change: Change, new_binary: frozenset[bytes]) -> _Shown:
     path = _quoted(change.path)
     if change.status == "D":
         return _Shown(f"deleted file {path}", "The file was removed.")
@@ -291,7 +294,7 @@ def _show(repo: Path, change: Change, new_binary: frozenset[str]) -> _Shown:
         return _Shown(f"change to {path}", mode + hunks, context=True, whole=None if data is None else _decoded(data))
     # No diff of text can be given, so the new content is the change: it is given whole unless it is binary.
     binary = _Shown(f"change to {path}", f"A binary file, {HAPPENED[change.status]}; its content is not shown.")
-    if not was_file and change.path in new_binary:  # known from git alone, so a large image is never read for it
+    if not was_file and change.raw in new_binary:  # known from git alone, so a large image is never read for it
         return binary
     data = _blob(repo, change.new, MAX_CHANGE)
     if data is None and was_file:  # git gave no hunk, so one side is binary; this one is too large to say which
@@ -423,7 +426,7 @@ def _add_whole_files(sections: _Sections, shown: Sequence[tuple[Change, _Shown]]
 
 
 def _shown_changes(repo: Path, changes: Sequence[Change],
-                   new_binary: frozenset[str]) -> Iterator[tuple[Change, _Shown]]:
+                   new_binary: frozenset[bytes]) -> Iterator[tuple[Change, _Shown]]:
     used = 0
     for change in changes:
         given = _show(repo, change, new_binary)
