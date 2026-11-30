@@ -77,9 +77,12 @@ LINK_MODE = "120000"
 SUBMODULE_MODE = "160000"
 BINARY_PREFIX = 8000  # git's own rule: a NUL byte in a file's first 8,000 bytes makes it binary
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git knows the empty tree without storing it
-# Git takes the directory it runs in for the work tree and reads `.gitattributes` there even for a diff of two
-# blobs, where `* -diff` would hide every diff. Attributes are read from the empty tree instead (git 2.43 and later).
-NO_ATTRIBUTES = ("-c", f"attr.tree={EMPTY_TREE}")
+# Two settings keep a diff of two blobs a diff of their text. Git takes the directory it runs in for the work tree
+# and reads `.gitattributes` there, where `* -diff` would hide every diff: attributes are read from the empty tree
+# instead (git 2.43 and later). And git calls a file past `core.bigFileThreshold` binary whatever it holds: the
+# threshold is put far above anything the review reads, whatever the repository's own configuration says.
+TEXT_DIFFS = ("-c", f"attr.tree={EMPTY_TREE}", "-c", "core.bigFileThreshold=2g")
+LONE_SURROGATE = re.compile(f"[{chr(0xD800)}-{chr(0xDFFF)}]")
 NO_COMMON_COMMIT = 1  # the exit status of `merge-base` for two commits that share none
 RAW_ENTRY = re.compile(rb":([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([ADMT])")
 HAPPENED = {"A": "added", "M": "changed", "T": "changed"}
@@ -109,8 +112,8 @@ class PullRequest:
 class Change:
     """One changed path: what happened to it, and its mode and blob on each side (zeros where there is none).
 
-    A byte of the path that is no UTF-8 stands in `path` as a backslash, an `x` and its two hexadecimal digits, so
-    that two such names still read differently.
+    A byte of the path that is no UTF-8 stands in `path` as a lone surrogate, as Python's `surrogateescape` has it,
+    so that every name stays its own. Such a path is only ever shown through `_quoted`, which writes it in ASCII.
     """
 
     status: str
@@ -157,7 +160,7 @@ def kind_of(head_ref: str, paths: Sequence[str]) -> str:
 
 def _git(repo: Path, *args: str, max_output: int) -> bytes:
     """Run git on the repository's objects alone: neither a replace ref nor an attributes file changes what is read."""
-    return gitops.run_git(repo, gitops.NO_REPLACE, *NO_ATTRIBUTES, *args, max_output=max_output)
+    return gitops.run_git(repo, gitops.NO_REPLACE, *TEXT_DIFFS, *args, max_output=max_output)
 
 
 def _merge_base(repo: Path, base: str, head: str) -> str:
@@ -183,7 +186,7 @@ def _changes(repo: Path, merge_base: str, head: str) -> list[Change]:
         if entry is None:
             raise NoAnswer("git listed the change in a form the review does not know")
         old_mode, new_mode, old, new, status = (group.decode("ascii") for group in entry.groups())
-        found.append(Change(status, path.decode("utf-8", "backslashreplace"), old_mode, new_mode, old, new))
+        found.append(Change(status, path.decode("utf-8", "surrogateescape"), old_mode, new_mode, old, new))
     if len(fields) % 2:
         raise NoAnswer("git listed the change in a form the review does not know")
     return found
@@ -223,8 +226,13 @@ def _numbered(text: str) -> str:
 
 
 def _quoted(path: str) -> str:
-    """The path as a JSON string, so that no file name can start a line or a section."""
-    return json.dumps(path, ensure_ascii=False)
+    """The path as a JSON string, so that no file name can start a line or a section.
+
+    A byte of the name that is no UTF-8 is written as the escape of the surrogate that stands for it, `\\udcff`
+    for the byte ff. No valid name reads like that, since a backslash of its own is written as two.
+    """
+    quoted = json.dumps(path, ensure_ascii=False)
+    return LONE_SURROGATE.sub(lambda found: f"\\u{ord(found.group()):04x}", quoted)
 
 
 def _too_large() -> NoAnswer:

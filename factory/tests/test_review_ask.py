@@ -168,10 +168,11 @@ class ChangeTests(RepositoryCase):
     def test_only_the_start_of_a_binary_file_is_ever_read(self) -> None:
         image = b"\x89PNG\x00" + b"\x03" * 200_000
         head = self.repo.commit({"apps/shop/new.png": image})
-        with mock.patch.object(ask.gitops, "run_git", wraps=ask.gitops.run_git) as run:
+        with (mock.patch.object(ask.gitops, "run_git", wraps=ask.gitops.run_git) as whole,
+              mock.patch.object(ask.gitops, "read_blob_prefix", wraps=ask.gitops.read_blob_prefix) as start):
             self.gather(head)
-        read_whole = [call for call in run.call_args_list if self.repo.blob(image) in call.args]
-        self.assertEqual(read_whole, [])
+        self.assertEqual([call for call in whole.call_args_list if self.repo.blob(image) in call.args], [])
+        start.assert_called_once_with(self.git_dir, self.repo.blob(image), ask.BINARY_PREFIX)
 
     def test_git_taking_a_large_text_file_for_binary_does_not_let_it_pass_unread(self) -> None:
         self.repo.git("config", "core.bigFileThreshold", "100")  # past it git calls any file binary, text or not
@@ -180,6 +181,15 @@ class ChangeTests(RepositoryCase):
         self.assertIn("1| x = 1\n2| x = 1", self.sections(head, base=base)['change to "apps/shop/entry"'])
         with mock.patch.object(ask, "MAX_CHANGE", 300), self.assertRaises(ask.NoAnswer):
             self.gather(head, base=base)
+
+    def test_a_small_change_to_a_text_file_past_gits_own_threshold_is_still_a_diff(self) -> None:
+        self.repo.git("config", "core.bigFileThreshold", "100")
+        lines = [f"line {number}\n" for number in range(300)]
+        base = self.repo.commit({"apps/shop/src/long.py": "".join(lines)})
+        head = self.repo.commit({"apps/shop/src/long.py": "".join([*lines[:150], "changed\n", *lines[151:]])})
+        with mock.patch.object(ask, "MAX_CHANGE", 1000):
+            found = self.sections(head, base=base)
+        self.assertIn("-line 150\n+changed", found['change to "apps/shop/src/long.py"'])
 
     def test_a_link_that_is_a_large_binary_file_now_is_named_and_does_not_stop_the_review(self) -> None:
         base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})
@@ -190,15 +200,22 @@ class ChangeTests(RepositoryCase):
 
     def test_names_that_are_no_utf_8_are_each_shown_with_their_own_bytes(self) -> None:
         text, binary = self.repo.blob("text here\n"), self.repo.blob(b"\x89PNG\x00\x01")
-        entries = f"100644 blob {text}\t".encode() + b"\xff.txt\0" + f"100644 blob {binary}\t".encode() + b"\xfe.txt\0"
+        spelled = self.repo.blob("spelled out\n")  # a valid name that holds the very characters of the escape
+        entries = (f"100644 blob {binary}\t".encode() + b"\xfe.txt\0" + f"100644 blob {text}\t".encode() + b"\xff.txt\0"
+                   + f"100644 blob {spelled}\t".encode() + rb"\udcff.txt" + b"\0")
         files = layout(BASE_FILES)
         files["apps"]["shop"]["odd"] = Tree(self.repo.git("mktree", "-z", input=entries))
         found = self.sections(self.repo.commit_tree(self.repo.tree(files), [self.base]))
-        backslash = chr(92)  # a byte that is no UTF-8 is written as a backslash, an x and its two hex digits
-        text_name, binary_name = (json.dumps(f"apps/shop/odd/{backslash}x{byte}.txt") for byte in ("ff", "fe"))
-        self.assertEqual(found["changed files"], f"A {binary_name}\nA {text_name}")
+        escape = chr(92) + "udc"  # a byte that is no UTF-8 is written as the escape of the surrogate that stands for it
+        binary_name, text_name = (f'"apps/shop/odd/{escape}{byte}.txt"' for byte in ("fe", "ff"))
+        spelled_name = json.dumps(f"apps/shop/odd/{escape}ff.txt")  # its own backslash is escaped, so it reads apart
+        self.assertEqual(len({binary_name, text_name, spelled_name}), 3)
+        self.assertEqual(set(found["changed files"].split("\n")),
+                         {f"A {binary_name}", f"A {text_name}", f"A {spelled_name}"})
         self.assertEqual(found[f"added file {text_name}, with line numbers"], "1| text here")
+        self.assertEqual(found[f"added file {spelled_name}, with line numbers"], "1| spelled out")
         self.assertEqual(found[f"change to {binary_name}"], "A binary file, added; its content is not shown.")
+        self.gather(self.repo.head).text.encode("utf-8")  # nothing in it that UTF-8 cannot hold
 
     def test_a_link_with_a_long_target_that_is_a_large_binary_file_now_does_not_stop_the_review(self) -> None:
         target = "a" * (ask.MAX_LINK_BYTES + 1000)  # longer than what is shown of a target, and still text

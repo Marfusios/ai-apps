@@ -439,6 +439,55 @@ class MirrorReadersTestCase(unittest.TestCase):
             with self.subTest(name), self.assertRaises(GitError):
                 gitops.read_blob_prefix(mirror, value, 10)
 
+    def test_read_blob_prefix_takes_the_id_of_a_blob_and_not_of_a_tag_that_names_one(self):
+        blob = self.upstream.blob(b"# Plan: One\n")
+        self.upstream.git("tag", "-a", "-m", "a tag of a blob", "tagged", blob,
+                          GIT_COMMITTER_NAME="Test Person", GIT_COMMITTER_EMAIL="person@example.com")
+        tag = self.upstream.git("rev-parse", "refs/tags/tagged")
+        mirror = self.mirror()
+        self.assertEqual(git("-C", str(mirror), "cat-file", "blob", tag), "# Plan: One")  # git itself would peel it
+        with self.assertRaises(GitError):
+            gitops.read_blob_prefix(mirror, tag, 10)
+        self.assertEqual(gitops.read_blob_prefix(mirror, blob, 6), b"# Plan")
+
+    def test_read_blob_prefix_refuses_a_length_that_is_no_count(self):
+        mirror = self.mirror()
+        for length in (-1, -8000, 1.5, True, None, "10"):
+            with self.subTest(length=length), self.assertRaises(GitError):
+                gitops.read_blob_prefix(mirror, self.upstream.blob(b"# Plan: One\n"), length)
+
+    def test_read_blob_prefix_takes_no_more_from_git_than_the_prefix_and_one_read_of_the_pipe(self):
+        content = b"z" * 5_000_000
+        self.upstream.commit({"apps/demo/huge.bin": content})
+        mirror = self.mirror()
+        taken = []
+
+        class Counting(gitops._Output):
+            def collect(self) -> None:
+                stream = self._stream
+
+                class Counted:
+                    def read(self, amount: int) -> bytes:
+                        data = stream.read(amount)
+                        taken.append(len(data))
+                        return data
+
+                    def close(self) -> None:
+                        stream.close()
+
+                self._stream = Counted()
+                super().collect()
+
+        with mock.patch.object(gitops, "_Output", Counting):
+            self.assertEqual(gitops.read_blob_prefix(mirror, self.upstream.blob(content), 8000), content[:8000])
+        self.assertLessEqual(sum(taken), 8000 + gitops.CHUNK)
+
+    def test_a_git_that_dies_of_a_signal_is_a_failure_and_no_prefix(self):
+        mirror = self.mirror()
+        died_of_a_signal = -1  # what Popen reports for a process that SIGHUP ended, where there are signals
+        with mock.patch.object(gitops, "_run", return_value=(died_of_a_signal, b"part")), self.assertRaises(GitError):
+            gitops.read_blob_prefix(mirror, self.upstream.blob(b"# Plan: One\n"), 100)
+
     def test_read_file_reads_the_blob_the_entry_names(self):
         mirror = self.mirror()
         with mock.patch("factory.gitops.run_git_status", wraps=gitops.run_git_status) as run:
