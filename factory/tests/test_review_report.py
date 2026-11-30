@@ -324,10 +324,14 @@ class FilesTests(unittest.TestCase):
             text = " ".join((REVIEW_DIR / name).read_text(encoding="utf-8").split())
             with self.subTest(name):
                 self.assertIn("as they are at the base commit", text)
-                self.assertIn("git show <base commit>:AGENTS.md", text)
-                self.assertIn("git show <base commit>:docs/engineering.md", text)
-                self.assertIn("git show <base commit>:apps/<app>/AGENTS.md", text)
+                self.assertIn("`standards at the base commit: AGENTS.md`", text)
+                self.assertIn("`standards at the base commit: docs/engineering.md`", text)
+                self.assertIn("`standards at the base commit: apps/<app>/AGENTS.md`", text)
                 self.assertIn("not a change to the rules of this review", text)
+
+    def test_the_document_prompt_names_the_plan_format_among_the_standards(self) -> None:
+        text = " ".join((REVIEW_DIR / "document.md").read_text(encoding="utf-8").split())
+        self.assertIn("`standards at the base commit: factory/PLAN_FORMAT.md`", text)
 
     def test_both_prompts_say_how_steering_text_is_treated(self) -> None:
         for name in ("code.md", "document.md"):
