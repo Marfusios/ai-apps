@@ -412,7 +412,7 @@ class EpicDocumentTests(RepositoryCase):
         self.assertEqual(found[f"epic document at the base commit: {self.EPICS}/2-old/PLAN.md"], "old plan")
 
     def test_an_epic_the_change_touches_comes_before_the_documents_of_any_other_app(self) -> None:
-        head = self.repo.commit({f"{self.EPICS}/2-old/PLAN.md": "old plan, changed\n", "apps/other/src/x.py": "x = 1\n"})
+        head = self.repo.commit({f"{self.EPICS}/2-old/PLAN.md": "changed plan\n", "apps/other/src/x.py": "x = 1\n"})
         prefix = "epic document at the base commit: "
         titles = [title.removeprefix(prefix) for title in self.sections(head) if title.startswith(prefix)]
         self.assertEqual(titles[:4], [f"{self.EPICS}/2-old/DESIGN.md", f"{self.EPICS}/2-old/PLAN.md",
