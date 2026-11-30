@@ -319,6 +319,26 @@ class ChangeTests(RepositoryCase):
         with mock.patch.object(ask, "MAX_CHANGE", 400), self.assertRaises(ask.NoAnswer):
             self.gather(head)
 
+    def removal_of(self, names: list[bytes]) -> tuple[str, str]:
+        """A base commit that holds files of these names in one directory, and a head commit that removes them."""
+        blob = self.repo.blob("gone\n")
+        entries = b"".join(f"100644 blob {blob}\t".encode() + name + b"\0" for name in names)
+        files = layout(BASE_FILES)
+        files["apps"]["shop"]["odd"] = Tree(self.repo.git("mktree", "-z", input=entries))
+        base = self.repo.commit_tree(self.repo.tree(files), [self.base])
+        return base, self.repo.commit_tree(self.repo.tree(layout(BASE_FILES)), [base])
+
+    def test_the_names_of_the_changed_files_count_towards_the_limit_as_they_are_written(self) -> None:
+        # A byte that is no UTF-8 is written six characters long. 280 names of 250 bytes are 70,000 characters as
+        # they are and 420,000 written out, while the sentence each section holds is the same short one.
+        plain, odd = ([letter * 246 + b"%04d" % number for number in range(280)] for letter in (b"a", b"\xff"))
+        base, head = self.removal_of(plain)
+        self.assertEqual(self.gather(head, base=base).files, 280)
+        base, head = self.removal_of(odd)
+        with self.assertRaises(ask.NoAnswer) as caught:
+            self.gather(head, base=base)
+        self.assertIn("larger than", str(caught.exception))
+
     def test_more_changed_files_than_the_limit_get_no_review(self) -> None:
         head = self.repo.commit({f"apps/shop/src/part{n}.py": "x = 1\n" for n in range(4)})
         with mock.patch.object(ask, "MAX_FILES", 3), self.assertRaises(ask.NoAnswer) as caught:
@@ -348,12 +368,42 @@ class ChangeTests(RepositoryCase):
         base = self.repo.commit({f"apps/shop/src/{name}.py": "x\n" for name in names})
         head = self.repo.commit({f"apps/shop/src/{name}.py": "#" * (size - 1) + "\n"
                                  for name, size in zip(names, (20, 15, 12), strict=True)})
-        with mock.patch.object(ask, "MAX_CONTENTS", 30):  # in the listing's order only the first would fit
+        with mock.patch.object(ask, "MAX_CONTENTS", 35):  # in the listing's order only the first would fit
             found = self.sections(head, base=base)
         whole = [title for title in found if title.endswith("at the head commit, with line numbers")]
         self.assertEqual(whole, ['file "apps/shop/src/b.py" at the head commit, with line numbers',
                                  'file "apps/shop/src/c.py" at the head commit, with line numbers'])
         self.assertEqual(found["not shown"], '"apps/shop/src/a.py": the whole file at the head commit, for its size')
+
+    def test_a_whole_file_counts_as_it_is_sent_with_its_line_numbers(self) -> None:
+        # Short lines grow most when they are numbered: 80 characters here, and more than 200 as they are sent.
+        base = self.repo.commit({"apps/shop/src/rows.txt": "1\n" * 40})
+        head = self.repo.commit({"apps/shop/src/rows.txt": "1\n" * 39 + "2\n"})
+        with mock.patch.object(ask, "MAX_FILE", 100):
+            found = self.sections(head, base=base)
+        self.assertIn("-1\n+2", found['change to "apps/shop/src/rows.txt"'])
+        self.assertNotIn('file "apps/shop/src/rows.txt" at the head commit, with line numbers', found)
+        self.assertEqual(found["not shown"], '"apps/shop/src/rows.txt": the whole file at the head commit, for its size')
+
+    def test_a_diff_of_two_text_files_in_which_git_gives_no_hunk_gets_no_review(self) -> None:
+        head = self.repo.commit(DOUBLED)
+        run_git = ask.gitops.run_git
+
+        def without_hunks(repo: Path, *args: str, max_output: int) -> bytes:
+            output = run_git(repo, *args, max_output=max_output)
+            return output.split(b"@@")[0] if "--text" in args else output  # the header lines alone
+
+        with mock.patch.object(ask.gitops, "run_git", side_effect=without_hunks) as run:
+            with self.assertRaises(ask.NoAnswer) as caught:
+                self.gather(head)
+        self.assertTrue(any("--text" in call.args for call in run.call_args_list))
+        self.assertIn("git could not read the pull request", str(caught.exception))
+
+    def test_a_nul_byte_makes_a_file_binary_within_its_first_8000_bytes_and_not_past_them(self) -> None:
+        last, past = (b"a" * offset + b"\0\n" for offset in (7999, 8000))  # git's rule, whatever the constant says
+        found = self.sections(self.repo.commit({"apps/shop/last.txt": last, "apps/shop/past.txt": past}))
+        self.assertEqual(found['change to "apps/shop/last.txt"'], "A binary file, added; its content is not shown.")
+        self.assertTrue(found['added file "apps/shop/past.txt", with line numbers'].startswith("1| aaaa"))
 
     def test_a_small_change_to_a_large_file_is_reviewed_without_the_whole_file(self) -> None:
         lines = [f"line {number}\n" for number in range(300)]

@@ -45,12 +45,14 @@ MAX_REASON = 300  # characters of the server's own words that reach the log
 MAX_OUTPUT_TOKENS = 64_000  # reasoning included; the largest valid answer is about a third of it
 MAX_ANSWER_BYTES = 100_000  # what the workflow passes on from this job to the report: a test holds the two together
 
-# What one request may hold, in characters. A change past its limit gets no review at all, so that a verdict never
-# stands for a diff or a new file that was cut for its size. A deleted file is given by its name alone, and what is
-# context is left out instead, and named to the model.
+# What one request may hold, in characters as they are sent. A change past its limit gets no review at all, so that
+# a verdict never stands for a diff or a new file that was cut for its size. A deleted file is given by its name
+# alone, and what is context is left out instead, and named to the model.
 MAX_FILES = 300
-MAX_CHANGE = 400_000  # the diffs and the added files together
-MAX_FILE = 100_000  # one modified file given whole
+# The sections of the changed files together, each with its title: a name may be written out far longer than it is,
+# and what bounds the titles bounds the other places that write the same names.
+MAX_CHANGE = 400_000
+MAX_FILE = 100_000  # one modified file given whole, with its line numbers
 MAX_CONTENTS = 300_000  # the modified files given whole, together
 MAX_EPIC_DOCUMENTS = 100_000
 MAX_STANDARD = 200_000  # one standards file
@@ -251,7 +253,9 @@ def _hunks(repo: Path, change: Change) -> str:
     except gitops.GitOutputTooLarge:
         raise _too_large() from None
     lines = _decoded(diff).split("\n")
-    first = next((index for index, line in enumerate(lines) if line.startswith("@@")), len(lines))
+    first = next((index for index, line in enumerate(lines) if line.startswith("@@")), None)
+    if first is None:  # two blobs that differ always give a hunk; an empty change must not pass for one that was read
+        raise gitops.GitError("diff", "output of an unexpected form")
     return "\n".join(lines[first:]).rstrip("\n")
 
 
@@ -259,7 +263,8 @@ def _hunks(repo: Path, change: Change) -> str:
 class _Shown:
     """How one change is given: its section and, for a modified text file, the whole file as context.
 
-    `context` says that the whole file is wanted; `whole` is then its text, None when it is over the limit of one file.
+    `context` says that the whole file is wanted; `whole` is then its text with line numbers, as it is sent, and
+    None when the file is over the limit of one file.
     """
 
     title: str
@@ -302,7 +307,8 @@ def _show(repo: Path, change: Change) -> _Shown:
         mode = f"The mode changed from {change.old_mode} to {change.new_mode}.\n" if mode_changed else ""
         hunks = mode + _hunks(repo, change)
         data = _blob(repo, change.new, MAX_FILE)
-        return _Shown(f"change to {path}", hunks, context=True, whole=None if data is None else _decoded(data))
+        whole = None if data is None else _numbered(_decoded(data))
+        return _Shown(f"change to {path}", hunks, context=True, whole=whole)
     # There is no text before to compare with, so the new content is the change and is given whole.
     data = _blob(repo, change.new, MAX_CHANGE)
     if data is None:
@@ -413,7 +419,10 @@ def _add_epic_documents(sections: _Sections, repo: Path, base: str, documents: S
 
 
 def _add_whole_files(sections: _Sections, shown: Sequence[tuple[Change, _Shown]]) -> None:
-    """Add the modified files whole, the smallest first while they fit, in the order of the listing."""
+    """Add the modified files whole, the smallest first while they fit, in the order of the listing.
+
+    A file's size is that of its text as it is sent: line numbers make a file of short lines several times longer.
+    """
     candidates = sorted((len(given.whole), index) for index, (_, given) in enumerate(shown) if given.whole is not None)
     room = MAX_CONTENTS
     kept = set()
@@ -423,7 +432,7 @@ def _add_whole_files(sections: _Sections, shown: Sequence[tuple[Change, _Shown]]
             kept.add(index)
     for index, (change, given) in enumerate(shown):
         if index in kept:
-            sections.add(f"file {_quoted(change.path)} at the head commit, with line numbers", _numbered(given.whole))
+            sections.add(f"file {_quoted(change.path)} at the head commit, with line numbers", given.whole)
         elif given.context:
             sections.leave_out(change.path, "the whole file at the head commit")
 
@@ -432,7 +441,7 @@ def _shown_changes(repo: Path, changes: Sequence[Change]) -> Iterator[tuple[Chan
     used = 0
     for change in changes:
         given = _show(repo, change)
-        used += len(given.body)
+        used += len(given.title) + len(given.body)
         if used > MAX_CHANGE:
             raise _too_large()
         yield change, given

@@ -774,7 +774,9 @@ A change gets no review at all when the sections of its changed files together h
 than 400,000 characters, when a diff or a new file that would be given is alone more than
 400,000 bytes, or when it touches more than 300 files. Those sections hold the diffs, the new
 files with their line numbers, and one sentence for each file that is not given; such a
-file, a large image or a lockfile for example, does not prevent a review by its size. A
+file, a large image or a lockfile for example, does not prevent a review by its size. Each
+section counts with the line that names its file, as that line is sent, and a modified file
+given whole counts with its line numbers. A
 file is told from text by a NUL byte in its first 8,000 bytes, which is git's own rule; the
 request takes no more than those and one further read from git, and stops it there. A verdict
 therefore never stands for a diff or a new
