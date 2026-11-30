@@ -77,11 +77,10 @@ LINK_MODE = "120000"
 SUBMODULE_MODE = "160000"
 BINARY_PREFIX = 8000  # git's own rule: a NUL byte in a file's first 8,000 bytes makes it binary
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git knows the empty tree without storing it
-# Two settings keep a diff of two blobs a diff of their text. Git takes the directory it runs in for the work tree
-# and reads `.gitattributes` there, where `* -diff` would hide every diff: attributes are read from the empty tree
-# instead (git 2.43 and later). And git calls a file past `core.bigFileThreshold` binary whatever it holds: the
-# threshold is put far above anything the review reads, whatever the repository's own configuration says.
-TEXT_DIFFS = ("-c", f"attr.tree={EMPTY_TREE}", "-c", "core.bigFileThreshold=2g")
+# Git takes the directory it runs in for the work tree and reads `.gitattributes` there even for two blobs.
+# Attributes are read from the empty tree instead (git 2.43 and later). What is text and what is binary is not
+# left to attributes in any case: the request reads each file's start itself and asks git for a diff of text.
+NO_ATTRIBUTES = ("-c", f"attr.tree={EMPTY_TREE}")
 LONE_SURROGATE = re.compile(f"[{chr(0xD800)}-{chr(0xDFFF)}]")
 NO_COMMON_COMMIT = 1  # the exit status of `merge-base` for two commits that share none
 RAW_ENTRY = re.compile(rb":([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([ADMT])")
@@ -160,7 +159,7 @@ def kind_of(head_ref: str, paths: Sequence[str]) -> str:
 
 def _git(repo: Path, *args: str, max_output: int) -> bytes:
     """Run git on the repository's objects alone: neither a replace ref nor an attributes file changes what is read."""
-    return gitops.run_git(repo, gitops.NO_REPLACE, *TEXT_DIFFS, *args, max_output=max_output)
+    return gitops.run_git(repo, gitops.NO_REPLACE, *NO_ATTRIBUTES, *args, max_output=max_output)
 
 
 def _merge_base(repo: Path, base: str, head: str) -> str:
@@ -240,19 +239,20 @@ def _too_large() -> NoAnswer:
                     f"{MAX_CHANGE:,} characters, or a diff or a new file alone to more than {MAX_CHANGE:,} bytes")
 
 
-def _hunks(repo: Path, change: Change) -> str | None:
-    """The hunks of a blob-to-blob diff, without git's header lines, which name only the two blob ids.
+def _hunks(repo: Path, change: Change) -> str:
+    """The hunks of a diff of two text blobs, without git's header lines, which name only the two blob ids.
 
-    None when git gives no hunk, which it does when one of the two blobs is binary.
+    The caller has seen that both blobs are text, so git is told to take them for text: neither an attribute nor
+    a file's size then makes git call one binary and give no hunk.
     """
     try:
-        diff = _git(repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=5", change.old, change.new,
-                    max_output=MAX_CHANGE)
+        diff = _git(repo, "diff", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=5",
+                    change.old, change.new, max_output=MAX_CHANGE)
     except gitops.GitOutputTooLarge:
         raise _too_large() from None
     lines = _decoded(diff).split("\n")
-    first = next((index for index, line in enumerate(lines) if line.startswith("@@")), None)
-    return None if first is None else "\n".join(lines[first:]).rstrip("\n")
+    first = next((index for index, line in enumerate(lines) if line.startswith("@@")), len(lines))
+    return "\n".join(lines[first:]).rstrip("\n")
 
 
 @dataclass(frozen=True)
@@ -294,17 +294,16 @@ def _show(repo: Path, change: Change) -> _Shown:
         # Only between two regular files does the same blob mean that the mode alone changed: a link's target is a
         # blob too, and the file that holds the same bytes is new content to be read.
         return _Shown(f"change to {path}", f"The mode changed from {change.old_mode} to {change.new_mode}.")
-    was_file = change.status != "A" and change.old_mode not in (LINK_MODE, SUBMODULE_MODE)
-    hunks = _hunks(repo, change) if was_file else None
-    if hunks is not None:
+    if _starts_binary(repo, change.new):  # asked of the file itself, before anything is asked of git about the pair
+        return _Shown(f"change to {path}", f"A binary file, {HAPPENED[change.status]}; its content is not shown.")
+    was_file = change.old_mode in gitops.REGULAR_FILE_MODES
+    if was_file and not _starts_binary(repo, change.old):
         mode_changed = change.old_mode != change.new_mode
         mode = f"The mode changed from {change.old_mode} to {change.new_mode}.\n" if mode_changed else ""
+        hunks = mode + _hunks(repo, change)
         data = _blob(repo, change.new, MAX_FILE)
-        return _Shown(f"change to {path}", mode + hunks, context=True, whole=None if data is None else _decoded(data))
-    # No diff of text can be given, so the new content is the change: it is given whole unless it is binary.
-    binary = _Shown(f"change to {path}", f"A binary file, {HAPPENED[change.status]}; its content is not shown.")
-    if _starts_binary(repo, change.new):
-        return binary
+        return _Shown(f"change to {path}", hunks, context=True, whole=None if data is None else _decoded(data))
+    # There is no text before to compare with, so the new content is the change and is given whole.
     data = _blob(repo, change.new, MAX_CHANGE)
     if data is None:
         raise _too_large()

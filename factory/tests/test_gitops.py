@@ -460,16 +460,17 @@ class MirrorReadersTestCase(unittest.TestCase):
         content = b"z" * 5_000_000
         self.upstream.commit({"apps/demo/huge.bin": content})
         mirror = self.mirror()
-        taken = []
+        taken: list[list[int]] = []  # for each git that ran, the sizes of what was read from its output
 
         class Counting(gitops._Output):
             def collect(self) -> None:
-                stream = self._stream
+                stream, sizes = self._stream, []
+                taken.append(sizes)
 
                 class Counted:
                     def read(self, amount: int) -> bytes:
                         data = stream.read(amount)
-                        taken.append(len(data))
+                        sizes.append(len(data))
                         return data
 
                     def close(self) -> None:
@@ -480,7 +481,10 @@ class MirrorReadersTestCase(unittest.TestCase):
 
         with mock.patch.object(gitops, "_Output", Counting):
             self.assertEqual(gitops.read_blob_prefix(mirror, self.upstream.blob(content), 8000), content[:8000])
-        self.assertLessEqual(sum(taken), 8000 + gitops.CHUNK)
+        asked_the_type, read_the_content = (sum(sizes) for sizes in taken)
+        self.assertEqual(asked_the_type, len(b"blob\n"))
+        self.assertGreaterEqual(read_the_content, 8000)  # the count is of the blob's own bytes
+        self.assertLessEqual(read_the_content, 8000 + gitops.CHUNK)
 
     def test_a_git_that_dies_of_a_signal_is_a_failure_and_no_prefix(self):
         mirror = self.mirror()

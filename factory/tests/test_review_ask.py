@@ -174,6 +174,28 @@ class ChangeTests(RepositoryCase):
         self.assertEqual([call for call in whole.call_args_list if self.repo.blob(image) in call.args], [])
         start.assert_called_once_with(self.git_dir, self.repo.blob(image), ask.BINARY_PREFIX)
 
+    def test_a_modified_binary_file_is_named_without_git_comparing_its_two_versions(self) -> None:
+        old, new = b"\x89PNG\x00" + b"\x01" * 200_000, b"\x89PNG\x00" + b"\x02" * 200_000
+        base = self.repo.commit({"apps/shop/logo.png": old})
+        head = self.repo.commit({"apps/shop/logo.png": new})
+        with mock.patch.object(ask.gitops, "run_git", wraps=ask.gitops.run_git) as run:
+            found = self.sections(head, base=base)
+        self.assertEqual(found['change to "apps/shop/logo.png"'], "A binary file, changed; its content is not shown.")
+        self.assertEqual([call for call in run.call_args_list if self.repo.blob(new) in call.args], [])
+
+    def test_the_repositorys_own_attributes_decide_neither_what_is_text_nor_what_is_binary(self) -> None:
+        attributes = self.git_dir / "info" / "attributes"  # read by git whatever tree the attributes come from
+        attributes.parent.mkdir(exist_ok=True)
+        base = self.repo.commit({"apps/shop/logo.png": b"\x89PNG\x00\x01"})
+        head = self.repo.commit({"apps/shop/logo.png": b"\x89PNG\x00\x02", **DOUBLED})
+        for rule in ("* -diff\n", "* diff\n", "* binary\n", "* text\n"):
+            attributes.write_text(rule, encoding="utf-8")
+            with self.subTest(rule.strip()):
+                found = self.sections(head, base=base)
+                self.assertIn("+    return sum(items) * 2", found['change to "apps/shop/src/cart.py"'])
+                self.assertEqual(found['change to "apps/shop/logo.png"'],
+                                 "A binary file, changed; its content is not shown.")
+
     def test_git_taking_a_large_text_file_for_binary_does_not_let_it_pass_unread(self) -> None:
         self.repo.git("config", "core.bigFileThreshold", "100")  # past it git calls any file binary, text or not
         base = self.repo.commit({"apps/shop/entry": "src/cart.py"}, mode={"apps/shop/entry": "120000"})
