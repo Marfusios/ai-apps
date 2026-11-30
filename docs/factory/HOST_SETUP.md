@@ -332,15 +332,21 @@ settings, under Secrets and variables, Actions:
 
 | Name | Kind | Value |
 | --- | --- | --- |
-| `OPENAI_API_KEY` | Repository secret | An OpenAI API key that may use the review model. Without it the review cannot run: its check passes, and its comment says so. |
-| `FACTORY_REVIEW_MODEL` | Repository variable, optional | The model of the first attempt. Empty or unset, the Codex action picks its default. |
-| `FACTORY_REVIEW_FALLBACK_MODEL` | Repository variable, optional | The model of a second attempt when the first fails. Empty or unset, there is no second attempt. |
+| `OPENAI_API_KEY` | Repository secret | An OpenAI API key that may call the Responses API with the review model. Without it the review cannot run: its check passes, and its comment says so. |
+| `FACTORY_REVIEW_MODEL` | Repository variable, optional | The model that is asked first. Empty or unset: `gpt-6.2-astra`. |
+| `FACTORY_REVIEW_FALLBACK_MODEL` | Repository variable, optional | The model that is asked when the first gives no answer. Empty or unset: `gpt-6.2-sol`. |
+| `FACTORY_REVIEW_EFFORT` | Repository variable, optional | The reasoning effort of the request. Empty or unset: `high`. |
 
-The review's comment names the model that answered, or `unknown` when the variable is empty. The
-Codex action runs only for an account with write access to the repository, or for a bot listed in
-its `allow-bot-users` input, and `.github/workflows/review.yml` lists this repository's App there
-by its slug. In a fork, a person puts the slug of the fork's own App there, with a commit to
-`main`.
+Each review is one request to the provider's Responses API that holds the change and its context
+(design section 11), so a review costs the provider's price for that many tokens. A plan step of
+this repository's first epic is about 145,000 characters of material. The review's comment names
+the model that answered, or the first model when none did. When a review could not run, the log of
+the `ask` job of the Review workflow says why, in a line that starts with `no answer:`, and it
+says how many characters were sent and how many tokens the provider counted.
+
+The key must belong to an organisation the provider lets call the Responses API. The monthly API
+credits of a ChatGPT subscription pay for such calls; they do not pay for the provider's Codex
+action, which is why the review does not use it.
 
 ## 6. The Claude token
 

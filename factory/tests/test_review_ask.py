@@ -812,6 +812,11 @@ class FilesTests(unittest.TestCase):
                 self.assertIn("in the order of the `changed files` list", text)
                 self.assertNotIn("Only context is ever left out", text)
 
+    def test_the_design_names_the_limits_past_which_a_change_gets_no_review(self) -> None:
+        design = (REVIEW_DIR.parents[1] / "docs" / "factory" / "DESIGN.md").read_text(encoding="utf-8")
+        self.assertIn(f"more than {ask.MAX_CHANGE:,} characters of diffs and new files, or of more than "
+                      f"{ask.MAX_FILES} files", " ".join(design.split()))
+
     def test_the_module_needs_only_the_git_reader_and_the_redirect_rule_of_the_factory(self) -> None:
         source = (REVIEW_DIR / "ask.py").read_text(encoding="utf-8")
         imports = [line.split()[1] for line in source.splitlines() if line.startswith(("import ", "from "))]

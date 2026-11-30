@@ -346,6 +346,13 @@ here. The other differences that matter:
   pinned, each model call has its own time limit so the report still runs, an answer over
   100,000 bytes is passed on as none, and the comment is cut by construction to stay within
   GitHub's size limit.
+- **The review without the Codex action (2026-11-30).** The Codex action never ran on this
+  repository: the provider refuses it for an organisation that pays with the monthly API credits
+  of a ChatGPT subscription. The `codex` job is now `ask`. It checks out the base commit and runs
+  `factory/review/ask.py`, which reads the change from git objects and sends it with its context
+  in one request to the provider's Responses API; the prompts were rewritten for a reviewer that
+  reads only what the request holds. Section 11 of the design describes it, and the text of Task 2
+  above stays as the record of the first plan.
 - **GitHub client.** A redirect to a malformed location is refused, a rate limit on the first
   request of a download raises `RateLimited`, and a GraphQL answer that reports errors raises
   `GraphQLRefused`, which tells an object that does not exist from other refusals.
@@ -375,6 +382,9 @@ here. The other differences that matter:
 
 Known limits, each a candidate for later work:
 
+- The review model has no tools. It judges what its one request holds, so a finding that needs a
+  file the change does not touch is out of its reach, and a change of more than 400,000 characters
+  of diffs and new files gets no review.
 - Checks that stay pending for good, after a cancelled workflow run or one that never started, get
   no notice. The pull request's own page shows them. The same holds for a commit with more than
   100 check runs, which reads as pending.

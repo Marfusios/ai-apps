@@ -938,4 +938,5 @@ Follow-ups the run leaves, besides the three the agent reported on its pull requ
 - Leave a job of an earlier phase out of the settle wait, with another guard for a usage limit.
 - Decide whether a pull request that changes only an app's documents needs the app's whole check:
   it costs three minutes on each design and plan, and it ties a document to the app's tests.
-- Give the review a key of an organisation that allows Codex, or another second model.
+- Give the review a key of an organisation that allows Codex, or another second model. Done on
+  2026-11-30 in another way: the review now calls the provider's API itself (design section 11).
