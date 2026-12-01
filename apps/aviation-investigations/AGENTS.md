@@ -23,7 +23,9 @@ older name `aviation-casebook`). For anything beyond this file read `README.md` 
     browser API, which an override in `.oxlintrc.json` enforces.
   - `web/src/lib/use-copy-text.ts` (`useCopyText`) copies a string to the clipboard and holds
     the copy outcome (`idle`, `copied`, `failed` with the text). It imports React only and knows
-    nothing about cases.
+    nothing about cases. `CopyReference` and the case number's "Copy" in the case footer
+    (`CopyCaseNumber` in `web/src/features/case/CaseStory.tsx`, issue #30) use it, each with its
+    own status line.
   - `web/src/features/case/CopyReference.tsx` is the copy action (button, status line, and the
     text to copy by hand after a failure). The page gives its label, its messages and a
     `reference` callback returning `{ text }` or `{ notReady }`; the case page ("Copy reference")

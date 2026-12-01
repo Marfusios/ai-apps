@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode, type Ref } from 'react';
+import { Fragment, useEffect, useRef, type ReactNode, type Ref } from 'react';
 import { Link } from 'react-router';
 import type { AircraftDetail, CaseDetail, Finding, Section } from '../../../../shared/contracts/cases';
 import type { Snippet } from '../../../../shared/contracts/search';
@@ -11,6 +11,7 @@ import { SectionHead } from '../../components/SectionHead';
 import { StatusBadge } from '../../components/StatusBadge';
 import { cx } from '../../lib/cx';
 import { formatDate } from '../../lib/format';
+import { useCopyText } from '../../lib/use-copy-text';
 import { EvidenceSection, type DrawerEvidence } from '../evidence/EvidenceSection';
 import { foldProbableCauses, type Mark } from '../evidence/fold';
 import { MatchedText } from '../evidence/MatchedText';
@@ -361,24 +362,29 @@ function AircraftFacts({ detail }: { detail: CaseDetail }) {
   );
 }
 
+/**
+ * The case number with a "Copy" button, for a case whose report link is a search page. It copies
+ * through `useCopyText` and announces each outcome in a polite status line; after a failed copy
+ * the number stays selectable as a whole, to copy by hand.
+ */
 function CopyCaseNumber({ ntsbNo }: { ntsbNo: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async (): Promise<void> => {
-    try {
-      await navigator.clipboard.writeText(ntsbNo);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setCopied(false);
-    }
-  };
+  const { outcome, copy } = useCopyText();
+  const message = outcome.state === 'copied' ? 'Case number copied.' : outcome.state === 'failed' ? 'Copy did not work. Select the case number and copy it.' : '';
   return (
     <>
       <span className="font-mono text-ink select-all">{ntsbNo}</span>{' '}
-      <button type="button" onClick={copy} className="cursor-pointer text-blue hover:underline" data-print="hide">
-        {copied ? 'Copied' : 'Copy'}
-        <span className="sr-only"> case number</span>
-      </button>
+      <button
+        type="button"
+        onClick={() => void copy(ntsbNo)}
+        aria-label="Copy case number"
+        className="cursor-pointer text-blue hover:underline"
+        data-print="hide"
+      >
+        Copy
+      </button>{' '}
+      <span role="status" className="text-ink" data-print="hide">
+        {message}
+      </span>
     </>
   );
 }

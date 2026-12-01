@@ -59,6 +59,8 @@ Contradiction:
   "Copy details": a polite status announces success and failure, and on failure the reference is
   shown as selectable text so the reader can copy it by hand. `CopyCaseNumber`'s silent failure
   is left as a follow-up, since the epic does not ask to change it (Open questions, decision 4).
+  Issue #30 later fixed it: `CopyCaseNumber` now copies through `useCopyText` and announces
+  each outcome in its own status line.
 
 ## Stack
 

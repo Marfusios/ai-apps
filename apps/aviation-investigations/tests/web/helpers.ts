@@ -38,3 +38,11 @@ export function stubColorScheme(dark: boolean): { set(dark: boolean): void } {
     },
   };
 }
+
+/** Sets `navigator.clipboard` to `{ writeText }`, or removes it as a browser without a clipboard does. */
+export function stubClipboard(writeText: ReturnType<typeof vi.fn> | null): void {
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: writeText ? { writeText } : undefined,
+  });
+}

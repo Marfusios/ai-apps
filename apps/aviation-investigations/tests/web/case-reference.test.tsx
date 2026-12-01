@@ -4,25 +4,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CopyReference } from '../../web/src/features/case/CopyReference';
 import { caseReference, caseReferences } from '../../web/src/features/case/reference';
 import { mockCorpus } from '../../web/src/mocks/handlers';
+import { stubClipboard } from './helpers';
 import { renderApp, setupMockApi } from './render-app';
 
 /**
  * "Copy reference" on the case page and "Copy references" on Compare (epic #14, docs/epics/14-copy-a-case-reference-for-lesson/DESIGN.md).
- * The clipboard is a `vi.fn` set with `Object.defineProperty`, as tests/web/admin-imports.test.tsx
- * does; MSW answers every request.
+ * The clipboard is a `vi.fn` set by `stubClipboard`; MSW answers every request.
  */
 
 const server = setupMockApi();
 
 const COPIED = 'Reference copied.';
 const FAILED = 'Copy did not work. Select the reference below and copy it.';
-
-function stubClipboard(writeText: ReturnType<typeof vi.fn> | null) {
-  Object.defineProperty(navigator, 'clipboard', {
-    configurable: true,
-    value: writeText ? { writeText } : undefined,
-  });
-}
 
 afterEach(() => {
   vi.useRealTimers();
@@ -44,6 +37,12 @@ async function openCase(path = '/cases/DFW08TA066') {
   return screen.findByRole('button', { name: 'Copy reference' }, { timeout: 5000 });
 }
 
+/** The status line of "Copy reference", apart from the case number's in the footer. */
+function referenceStatus(): HTMLElement {
+  const button = screen.getByRole('button', { name: 'Copy reference' });
+  return within(button.parentElement as HTMLElement).getByRole('status');
+}
+
 describe('Copy reference on the case page', () => {
   it('sits after "Print for class" in the actions row, inside an element that does not print', async () => {
     const button = await openCase();
@@ -59,7 +58,7 @@ describe('Copy reference on the case page', () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     stubClipboard(writeText);
     fireEvent.click(await openCase());
-    const status = await screen.findByRole('status');
+    const status = referenceStatus();
     await waitFor(() => expect(status.textContent).toBe(COPIED));
     expect(writeText).toHaveBeenCalledTimes(1);
     expect(writeText).toHaveBeenCalledWith(expectedReference('DFW08TA066'));
@@ -87,7 +86,7 @@ describe('Copy reference on the case page', () => {
     stubClipboard(writeText);
     const button = await openCase();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const status = screen.getByRole('status');
+    const status = referenceStatus();
 
     await act(async () => fireEvent.click(button));
     expect(status.textContent).toBe(COPIED);
@@ -111,7 +110,7 @@ describe('Copy reference on the case page', () => {
     stubClipboard(writeText);
     const button = await openCase();
     fireEvent.click(button);
-    const status = screen.getByRole('status');
+    const status = referenceStatus();
     await waitFor(() => expect(status.textContent).toBe(FAILED));
     const box = screen.getByRole('textbox', { name: 'Reference text' }) as HTMLTextAreaElement;
     const reference = expectedReference('DFW08TA066');
@@ -132,7 +131,7 @@ describe('Copy reference on the case page', () => {
   it('fails the same way in a browser without navigator.clipboard', async () => {
     stubClipboard(null);
     fireEvent.click(await openCase());
-    await waitFor(() => expect(screen.getByRole('status').textContent).toBe(FAILED));
+    await waitFor(() => expect(referenceStatus().textContent).toBe(FAILED));
     expect((screen.getByRole('textbox', { name: 'Reference text' }) as HTMLTextAreaElement).value).toBe(expectedReference('DFW08TA066'));
   });
 
@@ -146,7 +145,7 @@ describe('Copy reference on the case page', () => {
     const button = await openCase();
     fireEvent.click(button);
     fireEvent.click(button);
-    const status = screen.getByRole('status');
+    const status = referenceStatus();
     await waitFor(() => expect(status.textContent).toBe(COPIED));
     await act(async () => refuseFirst(new Error('late')));
     expect(status.textContent).toBe(COPIED);
