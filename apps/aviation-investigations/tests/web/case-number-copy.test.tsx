@@ -55,6 +55,7 @@ describe('Copy case number in the case footer', () => {
 
   it('announces the failure in a browser without navigator.clipboard', async () => {
     stubClipboard(null);
+    expect('clipboard' in navigator).toBe(false);
     const { button, status } = await openCaseNumber();
     fireEvent.click(button);
     await waitFor(() => expect(status.textContent).toBe(FAILED));
