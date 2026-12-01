@@ -1,5 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { caseQuery } from '../../web/src/api';
 import { stubClipboard } from './helpers';
 import { renderApp, setupMockApi } from './render-app';
 
@@ -12,6 +13,7 @@ import { renderApp, setupMockApi } from './render-app';
 setupMockApi();
 
 const NTSB_NO = 'DFW08TA066';
+const OTHER_NTSB_NO = 'ANC15LA005';
 const COPIED = 'Case number copied.';
 const FAILED = 'Copy did not work. Select the case number and copy it.';
 
@@ -20,14 +22,14 @@ afterEach(() => {
   stubClipboard(null);
 });
 
-/** Opens the case page and returns the case number's copy button and its status line. */
+/** Opens the case page and returns the case number's copy button and its status line, with the app's router and query cache. */
 async function openCaseNumber() {
-  renderApp(`/cases/${NTSB_NO}`);
+  const { router, client } = renderApp(`/cases/${NTSB_NO}`);
   await screen.findByRole('button', { name: 'Copy reference' }, { timeout: 5000 });
   const footer = screen.getByText(NTSB_NO, { selector: 'footer span' }).closest('footer') as HTMLElement;
   const button = within(footer).getByRole('button', { name: 'Copy case number' });
   const status = within(footer).getByRole('status');
-  return { button, status, footer };
+  return { button, status, footer, router, client };
 }
 
 describe('Copy case number in the case footer', () => {
@@ -71,5 +73,22 @@ describe('Copy case number in the case footer', () => {
     expect(status.textContent).toBe(COPIED);
     await act(async () => vi.advanceTimersByTime(500));
     expect(status.textContent).toBe('');
+  });
+
+  it('starts a cached next case with an empty status line, even when the earlier write settles after the switch', async () => {
+    let settle: () => void = () => {};
+    stubClipboard(vi.fn().mockRejectedValueOnce(new Error('refused')).mockReturnValueOnce(new Promise<void>((resolve) => (settle = resolve))));
+    const { button, status, router, client } = await openCaseNumber();
+    fireEvent.click(button);
+    await waitFor(() => expect(status.textContent).toBe(FAILED));
+    // A cached case replaces the shown one without unmounting the page, as going back to a visited case does.
+    await client.prefetchQuery(caseQuery(OTHER_NTSB_NO));
+    fireEvent.click(button);
+    await act(() => router.navigate(`/cases/${OTHER_NTSB_NO}`));
+    const footer = (await screen.findByText(OTHER_NTSB_NO, { selector: 'footer span' })).closest('footer') as HTMLElement;
+    const next = within(footer).getByRole('status');
+    expect(next.textContent).toBe('');
+    await act(async () => settle());
+    expect(next.textContent).toBe('');
   });
 });

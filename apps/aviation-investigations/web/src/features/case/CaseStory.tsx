@@ -365,7 +365,9 @@ function AircraftFacts({ detail }: { detail: CaseDetail }) {
 /**
  * The case number with a "Copy" button, for a case whose report link is a search page. It copies
  * through `useCopyText` and announces each outcome in a polite status line; after a failed copy
- * the number stays selectable as a whole, to copy by hand.
+ * the number stays selectable as a whole, to copy by hand. It is keyed by the case number, so a
+ * cached case shown in its place starts with an empty status line and an earlier write's late
+ * result is dropped with the old instance.
  */
 function CopyCaseNumber({ ntsbNo }: { ntsbNo: string }) {
   const { outcome, copy } = useCopyText();
@@ -402,7 +404,7 @@ function Provenance({ detail }: { detail: CaseDetail }) {
         </p>
       ) : (
         <p>
-          {report.note}. Case number <CopyCaseNumber ntsbNo={detail.ntsbNo} /> ·{' '}
+          {report.note}. Case number <CopyCaseNumber key={detail.ntsbNo} ntsbNo={detail.ntsbNo} /> ·{' '}
           <a href={report.url} target="_blank" rel="noopener noreferrer" className="link">
             {report.label} ↗
           </a>{' '}
