@@ -38,3 +38,12 @@ export function stubColorScheme(dark: boolean): { set(dark: boolean): void } {
     },
   };
 }
+
+/**
+ * Sets `navigator.clipboard` to `{ writeText }`, or with `null` deletes it, so that `navigator` has
+ * no `clipboard` at all, as in a browser without one (jsdom defines none of its own).
+ */
+export function stubClipboard(writeText: ReturnType<typeof vi.fn> | null): void {
+  if (writeText) Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  else Reflect.deleteProperty(navigator, 'clipboard');
+}
